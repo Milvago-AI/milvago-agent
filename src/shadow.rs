@@ -42,6 +42,7 @@ fn quarantine_reasons(state: &mut State, entries: &[(Uuid, String)]) {
         } else { true }
     });
     crate::browser_queue_quota::prune(state);
+    crate::shadow_delivery::prune(state);
     let excess = state.rejected_events.len().saturating_sub(100);
     state.rejected_events.drain(..excess);
 }
@@ -61,6 +62,7 @@ fn valid_queued_event(event: &ShadowEvent) -> bool {
         && event.session.as_deref().is_none_or(valid_session)
         && event.user.as_deref().is_none_or(|u| u.len() <= 128 && u.trim() == u && !u.chars().any(char::is_control))
         && event.dlp.as_ref().is_none_or(|t|t.valid())
+        && event.delivery_intent_valid()
         && event.policy_revision > 0
         && event.files.len() <= 20
         && (event.files.is_empty() || event.kind == "prompt")
@@ -120,6 +122,11 @@ pub struct ShadowPolicy {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowEvent {
+    /// Original browser intent, separate from the principal-bound fact identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_intent: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_format: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dlp: Option<dlp_transport::Trace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -185,6 +192,20 @@ pub struct ShadowEvent {
 }
 fn characters_known_default() -> bool { true }
 impl ShadowEvent {
+    pub(crate) fn delivery_intent_valid(&self) -> bool {
+        let format_valid=match self.delivery_format {
+            None=>true,
+            Some(2)=>self.delivery_intent.is_some_and(|intent|self.id.as_bytes()[..6]==intent.as_bytes()[..6]),
+            _=>false,
+        };
+        format_valid && self.delivery_intent.is_none_or(|intent|
+            self.source == "browser"
+                && self.id.get_version() == Some(uuid::Version::Custom)
+                && self.id.get_variant() == uuid::Variant::RFC4122
+                && intent.get_version() == Some(uuid::Version::SortRand)
+                && intent.get_variant() == uuid::Variant::RFC4122)
+    }
+
     pub fn discard_content(&mut self) {
         if let Some(mut s) = self.prompt.take() {
             s.zeroize();
@@ -377,9 +398,10 @@ fn same_identity(a: &State, b: &State) -> bool {
         && a.server_url == b.server_url && a.public_key == b.public_key
 }
 
-fn removed_ids<I>(before: Vec<Uuid>, remaining: I) -> HashSet<Uuid>
+fn removed_ids<T,I>(before: Vec<T>, remaining: I) -> HashSet<T>
 where
-    I: IntoIterator<Item = Uuid>,
+    T: Eq + std::hash::Hash,
+    I: IntoIterator<Item = T>,
 {
     let remaining: HashSet<_> = remaining.into_iter().collect();
     before.into_iter().filter(|id| !remaining.contains(id)).collect()
@@ -404,14 +426,15 @@ fn network_pass(home: &std::path::Path, policy: bool, legacy: bool, cooldown: ch
         if policy { state.shadow_synced_at = Some(now); }
         else { state.shadow_flushed_at = Some(now); }
         discard_unpermitted(&mut state);
+        if !policy && !legacy {let _=prepare_delivery(&mut state)?;}
         store.save(&state)?;
         state
     };
     let policy_attempt = snapshot.shadow_synced_at;
     let generation = snapshot.authorization_generation;
-    let before: Vec<_> = snapshot.shadow_queue.iter().map(|e| e.id).collect();
+    let before: Vec<_> = snapshot.shadow_queue.iter().map(crate::shadow_delivery::capture).collect();
     let before_legacy: Vec<_> = snapshot.queue.iter().map(|e| e.id).collect();
-    let before_completions: Vec<_> = snapshot.shadow_completions.iter().map(|c| c.id).collect();
+    let before_completions=snapshot.shadow_completions.clone();
     let outcome = if policy && legacy {
         let result = crate::refresh(&mut snapshot).map(|_| 0);
         snapshot.shadow_online = result.is_ok();
@@ -447,23 +470,26 @@ fn network_pass(home: &std::path::Path, policy: bool, legacy: bool, cooldown: ch
             current.shadow_synced_at = snapshot.shadow_synced_at;
         }
     }
-    let removed = removed_ids(before, snapshot.shadow_queue.iter().map(|event| event.id));
+    let removed = removed_ids(before, snapshot.shadow_queue.iter().map(crate::shadow_delivery::capture));
+    let removed_current:HashSet<_>=current.shadow_queue.iter()
+        .filter(|event|removed.contains(&crate::shadow_delivery::capture(event))).map(|event|event.id).collect();
     let rejected: Vec<_> = snapshot
         .rejected_events
         .iter()
-        .filter(|event| removed.contains(&event.id))
+        .filter(|event| removed_current.contains(&event.id))
         .map(|event| (event.id, event.reason.clone()))
         .collect();
     quarantine_reasons(&mut current, &rejected);
-    current.shadow_queue.retain(|e| !removed.contains(&e.id));
+    current.shadow_queue.retain(|e| !removed.contains(&crate::shadow_delivery::capture(e)));
+    crate::shadow_delivery::prune(&mut current);
     crate::browser_queue_quota::prune(&mut current);
-    // A completion this pass placed leaves the reloaded queue too; one queued while
-    // the pass was running stays, because it was never part of the batch.
+    // Acknowledgement consumes only the exact projection sent. Enrichment merged
+    // during HTTP stays queued, including when it names the same capture.
     let placed = removed_ids(
         before_completions,
-        snapshot.shadow_completions.iter().map(|completion| completion.id),
+        snapshot.shadow_completions.iter().cloned(),
     );
-    current.shadow_completions.retain(|c| !placed.contains(&c.id));
+    current.shadow_completions.retain(|c| !placed.contains(c));
     let removed_legacy = removed_ids(before_legacy, snapshot.queue.iter().map(|event| event.id));
     current.queue.retain(|event| !removed_legacy.contains(&event.id));
     discard_unpermitted(&mut current);
@@ -753,12 +779,15 @@ pub fn enqueue_refusal(state: &mut State, tool: &str, text: &str, characters: u3
         return Err("collection is disabled".into());
     }
     service(&p, provider)?;
-    let id = Uuid::new_v4();
+    let occurred_at = Utc::now();
+    let id = crate::fact_identity::new(occurred_at)?;
     let mut event = ShadowEvent {
         dlp: None,
         id,
         kind: "prompt".into(),
-        occurred_at: Utc::now(),
+        delivery_intent: None,
+        delivery_format: None,
+        occurred_at,
         provider: provider.into(),
         source: "native".into(),
         tool: tool.into(),
@@ -785,13 +814,14 @@ detector:None,catalog_revision:None,input_tokens:None,output_tokens:None,body_by
     };
     let size = fit_event(&mut event)?;
     crate::config::current().queue.check(state, 1, size)?;
+    crate::shadow_delivery::restore(state)?;
     state.shadow_queue.push(event);
     Ok(id)
 }
 pub(crate) fn browser_event(p: &ShadowPolicy, catalog_revision: u64, mut input: Value) -> Result<ShadowEvent> {
     if !p.config["collection"]["enabled"].as_bool().unwrap_or(false) { return Err("collection is disabled".into()); }
     let object = input.as_object_mut().ok_or("event must be an object")?;
-    if object.contains_key("dlp") || object.contains_key("id") || object.contains_key("occurred_at") {
+    if object.contains_key("dlp") || object.contains_key("id") || object.contains_key("occurred_at") || object.contains_key("delivery_intent") || object.contains_key("delivery_format") {
         return Err("event identity is assigned locally".into());
     }
     let id = Uuid::new_v4();
@@ -951,6 +981,7 @@ pub fn enqueue_browser(state: &mut State, input: Value) -> Result<Uuid> {
     let size = fit_event(&mut event)?;
     crate::config::current().queue.check(state, 1, size)?;
     let id = event.id;
+    crate::shadow_delivery::restore(state)?;
     state.shadow_queue.push(event);
     Ok(id)
 }
@@ -961,7 +992,7 @@ pub fn enqueue_browser(state: &mut State, input: Value) -> Result<Uuid> {
 /// once the request itself is on the wire. They arrive afterwards, as a completion
 /// against the event already stored. A completion only ever fills what is still
 /// empty: it never revises a value already recorded, and never creates an event.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowCompletion {
     /// Assigned locally, like the event's own identity: the browser names the send it
@@ -969,6 +1000,10 @@ pub struct ShadowCompletion {
     /// into the event it recorded.
     #[serde(default)]
     pub id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_intent: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_format: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -995,7 +1030,7 @@ impl ShadowCompletion {
     /// is stamped here, never accepted from the caller.
     pub fn parse_for(id: Uuid, value: &Value) -> Result<Self> {
         let mut completion = Self::read(value)?;
-        if !completion.id.is_nil() {
+        if !completion.id.is_nil() || completion.delivery_intent.is_some() || completion.delivery_format.is_some() {
             return Err("completion identity refused".into());
         }
         completion.id = id;
@@ -1014,6 +1049,7 @@ impl ShadowCompletion {
     /// column past this: only what a request can legitimately tell us is accepted.
     fn read(value: &Value) -> Result<Self> {
         let completion: Self = serde_json::from_value(value.clone())?;
+        if !completion.binding_valid() {return Err("invalid completion capture binding".into());}
         if [
             &completion.model,
             &completion.effort,
@@ -1047,7 +1083,12 @@ impl ShadowCompletion {
     /// Fill only what is empty, on both queues, exactly as the server does. Keeping
     /// the rule identical in every place a completion lands is what makes a replay
     /// harmless wherever it arrives.
-    pub fn apply(&self, event: &mut ShadowEvent) {
+    pub(crate) fn targets(&self,event:&ShadowEvent)->bool {
+        self.binding_valid() && self.id==event.id && self.delivery_format==event.delivery_format
+            && (self.delivery_format!=Some(2) || self.delivery_intent==event.delivery_intent)
+    }
+    pub fn apply(&self, event: &mut ShadowEvent) -> bool {
+        if !self.targets(event) {return false;}
         for (target, value) in [
             (&mut event.model, &self.model),
             (&mut event.effort, &self.effort),
@@ -1080,28 +1121,43 @@ impl ShadowCompletion {
                 event.platform_id = Some(platform.clone());
             }
         }
+        true
+    }
+    fn binding_valid(&self)->bool {
+        match (self.delivery_format,self.delivery_intent) {
+            (None,None)=>true,
+            (Some(2),Some(intent))=>self.id.get_version_num()==8 && self.id.get_variant()==uuid::Variant::RFC4122
+                && intent.get_version()==Some(uuid::Version::SortRand) && intent.get_variant()==uuid::Variant::RFC4122
+                && self.id.as_bytes()[..6]==intent.as_bytes()[..6],
+            _=>false,
+        }
+    }
+    pub(crate) fn bind_capture(&mut self,intent:Uuid)->Result<()> {
+        self.delivery_format=Some(2);self.delivery_intent=Some(intent);
+        if !self.binding_valid(){return Err("invalid completion capture binding".into());}Ok(())
     }
 }
-/// Route a completion to wherever its event still is. An event awaiting delivery is
-/// completed in place, so nothing extra travels; one already accepted by the server
-/// is completed there. An identity that matches neither designates nothing and is
-/// dropped — a completion never fabricates an event.
+/// Enrich a known unoffered fact in place. After reservation, queue enrichment
+/// separately until its fact leaves custody. A completion never fabricates a fact.
 pub fn complete(state: &mut State, completion: ShadowCompletion) -> Result<bool> {
     if let Some(index) = state.shadow_queue.iter().position(|event| event.id == completion.id) {
-        let before = state.shadow_queue[index].clone();
-        completion.apply(&mut state.shadow_queue[index]);
-        let allowed = (|| -> Result<()> {
-            if serialized_size(&state.shadow_queue[index])? > serialized_size(&before)? {
-                crate::browser_queue_quota::check_growth(state, completion.id)?;
+        if !completion.targets(&state.shadow_queue[index]) {return Ok(false);}
+        if !crate::shadow_delivery::was_offered(state,&state.shadow_queue[index]) {
+            let before = state.shadow_queue[index].clone();
+            if !completion.apply(&mut state.shadow_queue[index]) {return Ok(false);}
+            let allowed = (|| -> Result<()> {
+                if serialized_size(&state.shadow_queue[index])? > serialized_size(&before)? {
+                    crate::browser_queue_quota::check_growth(state, completion.id)?;
+                }
+                Ok(())
+            })();
+            if allowed.is_err() {
+                // A refused enrichment never loses or changes earlier durable custody.
+                state.shadow_queue[index] = before;
+                return Ok(false);
             }
-            Ok(())
-        })();
-        if allowed.is_err() {
-            // A refused enrichment never loses or changes earlier durable custody.
-            state.shadow_queue[index] = before;
-            return Ok(false);
+            return Ok(true);
         }
-        return Ok(true);
     }
     // The server completes no decision: a seal whose event already left is not placed,
     // and the browser records the refusal on its own.
@@ -1113,6 +1169,7 @@ pub fn complete(state: &mut State, completion: ShadowCompletion) -> Result<bool>
         .iter_mut()
         .find(|c| c.id == completion.id)
     {
+        if queued.delivery_format!=completion.delivery_format || queued.delivery_intent!=completion.delivery_intent {return Ok(false);}
         // Same rule again: the first answer about an exchange is the one kept.
         for (target, value) in [
             (&mut queued.model, &completion.model),
@@ -1129,19 +1186,21 @@ pub fn complete(state: &mut State, completion: ShadowCompletion) -> Result<bool>
         }
         return Ok(true);
     }
+    if state.shadow_completions.len()>=COMPLETION_LIMIT {return Ok(false);}
     state.shadow_completions.push(completion);
-    let excess = state.shadow_completions.len().saturating_sub(COMPLETION_LIMIT);
-    state.shadow_completions.drain(..excess);
     Ok(true)
 }
-/// Hand queued completions to the server. Every one of them names an event the
-/// server has already accepted — `complete` keeps an event still in the queue local —
-/// so the order that matters is guaranteed before anything is sent.
+/// A completion cannot outrun a fact still awaiting acknowledgement. Unknown or
+/// purged captures apply to no server record; a completion never recreates them.
 fn deliver_completions(state: &mut State) -> Result<()> {
     if state.shadow_completions.is_empty() {
         return Ok(());
     }
-    let batch: Vec<_> = state.shadow_completions.iter().take(100).cloned().collect();
+    let pending:HashSet<_>=state.shadow_queue.iter().map(crate::shadow_delivery::capture).collect();
+    let batch:Vec<_>=state.shadow_completions.iter()
+        .filter(|completion|!pending.contains(&crate::shadow_delivery::completion_capture(completion)))
+        .take(100).cloned().collect();
+    if batch.is_empty(){return Ok(());}
     let response = crate::client()?
         .post(crate::api_url(state, "/v2/events/complete")?)
         .bearer_auth(&state.credential)
@@ -1174,12 +1233,29 @@ pub fn flush(state: &mut State) -> Result<usize> {
     }
     events
 }
-fn flush_events(state: &mut State) -> Result<usize> {
+// Wire negotiation never mutates durable custody. An older server may reject
+// unknown event members even though the new agent can retain them locally.
+fn event_wire_batch(state: &State, events: &[ShadowEvent]) -> Result<Value> {
+    let supported = cached(state).is_ok_and(|policy|
+        policy.config["ingestion"]["delivery_intent"].as_u64() == Some(1));
+    let mut wire = serde_json::to_value(events)?;
+    if !supported {
+        for event in wire.as_array_mut().ok_or("invalid event batch")? {
+            // A persisted temporal fact must never be silently downgraded on retry.
+            if event.get("delivery_format").is_none() {
+                event.as_object_mut().ok_or("invalid event record")?.remove("delivery_intent");
+            }
+        }
+    }
+    Ok(wire)
+}
+
+pub fn prepare_delivery(state:&mut State)->Result<Vec<ShadowEvent>> {
     discard_unpermitted(state);
     let invalid: Vec<_> = state.shadow_queue.iter().filter(|e| !valid_queued_event(e)).map(|e| e.id).collect();
     quarantine(state, &invalid, "invalid_metadata");
     if state.shadow_queue.is_empty() {
-        return Ok(0);
+        crate::shadow_delivery::restore(state)?;return Ok(Vec::new());
     }
     let mut batch = Vec::new();
     let mut size = 32;
@@ -1194,16 +1270,38 @@ fn flush_events(state: &mut State) -> Result<usize> {
     if batch.is_empty() {
         return Err("queued event exceeds batch limit".into());
     }
+    crate::shadow_delivery::reserve(state)?;
+    Ok(batch)
+}
+fn flush_events(state:&mut State)->Result<usize> {
+    let batch=prepare_delivery(state)?;
+    if batch.is_empty(){return Ok(0);}
     let response = crate::client()?
         .post(crate::api_url(state, "/v2/events")?)
         .bearer_auth(&state.credential)
-        .json(&json!({"events":batch}))
+        .json(&json!({"events":event_wire_batch(state,&batch)?}))
         .send()?;
     if matches!(response.status().as_u16(), 401 | 403) {
         revoke_authorization(state);
         return Err("installation authorization refused".into());
     }
     if response.status().as_u16() == 409 {
+        let mut raw=Vec::new();response.take(16385).read_to_end(&mut raw)?;
+        let identity_conflict=raw.len()<=16384 && serde_json::from_slice::<Value>(&raw)
+            .is_ok_and(|value|value["error"]=="event_identity_conflict");
+        if identity_conflict {
+            #[derive(Deserialize)]
+            struct Conflict {rejected_ids:Vec<Uuid>}
+            if let Ok(conflict)=serde_json::from_slice::<Conflict>(&raw) {
+                let offered:HashSet<_>=batch.iter().filter(|event|event.delivery_format==Some(2))
+                    .map(|event|event.id).collect();
+                if !conflict.rejected_ids.is_empty() && conflict.rejected_ids.len()<=batch.len()
+                    && conflict.rejected_ids.iter().all(|id|offered.contains(id)) {
+                    quarantine(state,&conflict.rejected_ids,"server_identity_conflict");
+                }
+            }
+            return Err("event identity conflict; valid events retained".into());
+        }
         let _ = refresh(state);
         discard_unpermitted(state);
         return Err("content policy changed; refreshed for retry".into());
@@ -1245,6 +1343,7 @@ fn flush_events(state: &mut State) -> Result<usize> {
     let accepted: HashSet<_> = ack.accepted_ids.into_iter().collect();
     state.shadow_queue.retain(|event| !accepted.contains(&event.id));
     crate::browser_queue_quota::prune(state);
+    crate::shadow_delivery::prune(state);
     Ok(before - state.shadow_queue.len())
 }
 
@@ -1356,6 +1455,125 @@ mod delivery_tests {
             for request in requests { request.join().unwrap(); }
         });
         (url, thread)
+    }
+
+
+
+    #[test]
+    fn permanent_identity_conflict_quarantines_only_the_named_temporal_fact_and_keeps_progress() {
+        let mut state=authorized();enqueue_browser(&mut state,event()).unwrap();enqueue_browser(&mut state,event()).unwrap();
+        let token=crate::fact_identity::new(Utc::now()).unwrap();let mut bytes=*token.as_bytes();bytes[6]=(bytes[6]&15)|0x80;
+        let first=Uuid::from_bytes(bytes);state.shadow_queue[0].id=first;state.shadow_queue[0].delivery_intent=Some(token);state.shadow_queue[0].delivery_format=Some(2);
+        let second=state.shadow_queue[1].id;
+        let (url,server)=http(move |body|{assert_eq!(body["events"].as_array().unwrap().len(),2);(409,json!({"error":"event_identity_conflict","rejected_ids":[first]}))});
+        state.server_url=url;assert!(flush(&mut state).is_err());server.join().unwrap();
+        assert_eq!(state.shadow_queue.len(),1,"a permanent server conflict blocked valid neighbors");assert_eq!(state.shadow_queue[0].id,second);
+        assert_eq!(state.rejected_events.len(),1);assert_eq!(state.rejected_events[0].id,first);assert_eq!(state.rejected_events[0].reason,"server_identity_conflict");
+        let home=tempfile::tempdir().unwrap();Store::open(home.path()).unwrap().save(&state).unwrap();let mut reopened=Store::open(home.path()).unwrap().load().unwrap();
+        let (url,server)=http(move |body|{let events=body["events"].as_array().unwrap();assert_eq!(events.len(),1);assert_eq!(events[0]["id"],second.to_string());(200,json!({"accepted_ids":[second]}))});
+        reopened.server_url=url;assert_eq!(flush(&mut reopened).unwrap(),1);assert!(reopened.shadow_queue.is_empty());server.join().unwrap();
+        assert_eq!(reopened.rejected_events[0].id,first);
+    }
+
+    #[test]
+    fn malformed_or_foreign_identity_rejects_never_authorize_queue_deletion() {
+        for mode in 0..5 {
+            let mut state=authorized();enqueue_browser(&mut state,event()).unwrap();enqueue_browser(&mut state,event()).unwrap();
+            let token=crate::fact_identity::new(Utc::now()).unwrap();let mut bytes=*token.as_bytes();bytes[6]=(bytes[6]&15)|0x80;
+            let first=Uuid::from_bytes(bytes);state.shadow_queue[0].id=first;state.shadow_queue[0].delivery_intent=Some(token);state.shadow_queue[0].delivery_format=Some(2);
+            let second=state.shadow_queue[1].id;let foreign=Uuid::new_v4();
+            let ids=match mode {0=>json!([]),1=>json!([foreign]),2=>json!([first,foreign]),3=>json!([second]),_=>json!({"image":"synthetic"})};
+            let expected:Vec<_>=state.shadow_queue.iter().map(|row|row.id).collect();
+            let (url,server)=http(move |_|(409,json!({"error":"event_identity_conflict","rejected_ids":ids})));
+            state.server_url=url;assert!(flush(&mut state).is_err());server.join().unwrap();
+            assert_eq!(state.shadow_queue.iter().map(|row|row.id).collect::<Vec<_>>(),expected);assert!(state.rejected_events.is_empty());
+        }
+    }
+
+    #[test]
+    fn browser_delivery_intent_is_broker_owned_and_server_negotiated() {
+        for (supported,temporal) in [(false,false),(true,false),(false,true),(true,true)] {
+            let mut state=authorized();
+            let token=crate::fact_identity::new(Utc::now()).unwrap();
+            let mut bytes=*Uuid::parse_str("be9c9735-5048-8a3e-aeb1-23dbe93e0472").unwrap().as_bytes();
+            if temporal {bytes[..6].copy_from_slice(&token.as_bytes()[..6]);}
+            let fact=Uuid::from_bytes(bytes);
+            let mut forged=event();forged["delivery_intent"]=json!(token);
+            assert!(enqueue_browser(&mut state,forged).is_err());
+            assert!(state.shadow_queue.is_empty());
+            enqueue_browser(&mut state,event()).unwrap();
+            state.shadow_queue[0].id=fact;
+            state.shadow_queue[0].delivery_intent=Some(token);
+            state.shadow_queue[0].delivery_format=temporal.then_some(2);
+            assert!(valid_queued_event(&state.shadow_queue[0]));
+            let mut invalid=state.shadow_queue[0].clone();
+            invalid.delivery_intent=Some(Uuid::new_v4());assert!(!valid_queued_event(&invalid));
+            invalid=state.shadow_queue[0].clone();invalid.source="native".into();assert!(!valid_queued_event(&invalid));
+            invalid=state.shadow_queue[0].clone();invalid.id=Uuid::new_v4();assert!(!valid_queued_event(&invalid));
+            let key=SigningKey::from_bytes(&[73;32]);
+            let envelope=state.shadow_policy.as_ref().unwrap();
+            let mut policy:Value=serde_json::from_slice(&STANDARD.decode(&envelope.payload).unwrap()).unwrap();
+            // Device capabilities echoed by old servers are not server feature negotiation.
+            policy["capabilities"]=json!(["delivery-intent-v1"]);
+            if supported {policy["config"]["ingestion"]=json!({"delivery_intent":1});}
+            let raw=serde_json::to_vec(&policy).unwrap();
+            state.shadow_policy=Some(Envelope {payload:STANDARD.encode(&raw),signature:STANDARD.encode(key.sign(&raw).to_bytes())});
+            let calls=std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));let seen=calls.clone();
+            let (url,server)=http_many(2,move |body| {
+                let events=body["events"].as_array().unwrap();assert_eq!(events.len(),1);
+                assert_eq!(events[0]["id"],fact.to_string());
+                assert_eq!(events[0].get("delivery_format"),temporal.then(||json!(2)).as_ref());
+                if supported||temporal {assert_eq!(events[0]["delivery_intent"],token.to_string());}
+                else {assert!(events[0].get("delivery_intent").is_none());}
+                if seen.fetch_add(1,std::sync::atomic::Ordering::SeqCst)==0 {(200,json!({}))}
+                else {(200,json!({"accepted_ids":[fact]}))}
+            });
+            state.server_url=url;
+            assert!(flush(&mut state).is_err());
+            assert_eq!(state.shadow_queue[0].delivery_intent,Some(token));
+            let home=tempfile::tempdir().unwrap();Store::open(home.path()).unwrap().save(&state).unwrap();
+            let mut reopened=Store::open(home.path()).unwrap().load().unwrap();
+            assert_eq!(reopened.shadow_queue[0].id,fact);
+            assert_eq!(reopened.shadow_queue[0].delivery_intent,Some(token));
+            assert_eq!(flush(&mut reopened).unwrap(),1);assert!(reopened.shadow_queue.is_empty());
+            server.join().unwrap();assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst),2);
+        }
+    }
+
+    #[test]
+    fn uuidv7_legacy_wire_retry_reuses_ciphertext_custody_identity() {
+        let key = SigningKey::from_bytes(&[73; 32]);
+        let now = Utc::now();
+        let policy = crate::Policy { version:1, revision:1, issued_at:now,
+            expires_at:now+chrono::Duration::minutes(10), rules:vec![],
+            collection:crate::Collection { prompt_content:false } };
+        let raw = serde_json::to_vec(&policy).unwrap();
+        let mut state = State { credential:"fixture-device-credential".into(),
+            public_key:STANDARD.encode(key.verifying_key().as_bytes()),
+            policy:Some(Envelope {payload:STANDARD.encode(&raw), signature:STANDARD.encode(key.sign(&raw).to_bytes())}),
+            ..State::default() };
+        let id = crate::enqueue(&mut state,"chatgpt.com",42).unwrap();
+        assert_eq!(id.get_version(),Some(uuid::Version::SortRand));
+        let expected = json!({"events":state.queue});
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = calls.clone();
+        let (url,server) = http_many(2,move |body| {
+            assert_eq!(body,expected);
+            if observed.fetch_add(1,std::sync::atomic::Ordering::SeqCst)==0 {
+                (200,json!({})) // An accepted request without a usable ACK retains custody.
+            } else { (200,json!({"accepted_ids":[id]})) }
+        });
+        state.server_url=url;
+        assert!(crate::flush(&mut state).is_err());
+        assert_eq!(state.queue.len(),1);
+        let directory=tempfile::tempdir().unwrap();
+        Store::open(directory.path()).unwrap().save(&state).unwrap();
+        let mut reopened=Store::open(directory.path()).unwrap().load().unwrap();
+        assert_eq!(reopened.queue[0].id,id);
+        assert_eq!(crate::flush(&mut reopened).unwrap(),1);
+        assert!(reopened.queue.is_empty());
+        server.join().unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst),2);
     }
 
     #[test]
@@ -1583,6 +1801,115 @@ mod delivery_tests {
             assert_eq!(state.shadow_queue.len(), if mode == 0 {1} else {2});
             assert_eq!(state.rejected_events.len(), if mode == 0 {1} else {0});
         }
+    }
+
+    #[test]
+    fn failed_fact_offers_keep_the_original_payload_and_hold_completions_until_ack() {
+        use std::sync::{Arc,Mutex,atomic::{AtomicUsize,Ordering}};
+        for temporal in [false,true] {
+            let dir=tempfile::tempdir().unwrap();let home=dir.path().to_path_buf();let mut state=authorized();
+            let mut id=enqueue_browser(&mut state,event()).unwrap();let token=crate::fact_identity::new(Utc::now()).unwrap();
+            if temporal {let mut bytes=*token.as_bytes();bytes[6]=(bytes[6]&15)|0x80;id=Uuid::from_bytes(bytes);
+                state.shadow_queue[0].id=id;state.shadow_queue[0].delivery_format=Some(2);state.shadow_queue[0].delivery_intent=Some(token);}
+            let attempt=AtomicUsize::new(0);let observed=Arc::new(Mutex::new(None::<Value>));let expected=observed.clone();let callback_home=home.clone();
+            let (url,server)=http_many(4,move |body| {
+                let index=attempt.fetch_add(1,Ordering::SeqCst);
+                if index==3 {
+                    assert_eq!(body["completions"].as_array().unwrap().len(),1);assert_eq!(body["completions"][0]["id"],id.to_string());
+                    assert_eq!(body["completions"][0]["model"],"synthetic-late-model");
+                    if temporal {assert_eq!(body["completions"][0]["delivery_intent"],token.to_string());assert_eq!(body["completions"][0]["delivery_format"],2);}
+                    return (200,json!({"applied_ids":[id]}));
+                }
+                assert_eq!(body["events"][0]["id"],id.to_string(),"enrichment outran its unacknowledged fact");
+                if index==0 {
+                    *expected.lock().unwrap()=Some(body.clone());
+                    let store=Store::open(&callback_home).unwrap();let mut current=store.load().unwrap();
+                    assert!(crate::shadow_delivery::was_offered(&current,&current.shadow_queue[0]),"HTTP ran before the durable offer fence");
+                    let mut late=json!({"id":id,"model":"synthetic-late-model"});if temporal {late["delivery_intent"]=json!(token);late["delivery_format"]=json!(2);}
+                    assert!(complete(&mut current,ShadowCompletion::parse(&late).unwrap()).unwrap());
+                    let mut seal=json!({"id":id,"decision_reason":"control_unavailable","platform_id":"chatgpt"});if temporal {seal["delivery_intent"]=json!(token);seal["delivery_format"]=json!(2);}
+                    assert!(!complete(&mut current,ShadowCompletion::parse(&seal).unwrap()).unwrap(),"a local-only seal revised an offered fact");
+                    assert!(current.shadow_queue[0].model.is_none());assert_eq!(current.shadow_queue[0].action,"observed");store.save(&current).unwrap();
+                } else {assert_eq!(Some(body),*expected.lock().unwrap(),"retry rewrote the first offered payload");}
+                if index<2 {(503,json!({"error":"synthetic unavailable"}))} else {(200,json!({"accepted_ids":[id]}))}
+            });
+            state.server_url=url;Store::open(&home).unwrap().save(&state).unwrap();
+            for _ in 0..2 {
+                assert!(flush_home(&home,false,chrono::Duration::zero()).is_err());
+                let current=Store::open(&home).unwrap().load().unwrap();assert_eq!(current.shadow_queue.len(),1);assert!(current.shadow_queue[0].model.is_none());
+                assert_eq!(current.shadow_completions.len(),1);assert_eq!(current.shadow_completions[0].model.as_deref(),Some("synthetic-late-model"));
+            }
+            assert_eq!(flush_home(&home,false,chrono::Duration::zero()).unwrap(),1);server.join().unwrap();
+            let current=Store::open(&home).unwrap().load().unwrap();assert!(current.shadow_queue.is_empty());assert!(current.shadow_completions.is_empty());
+            assert!(current.shadow_offered.as_ref().unwrap().is_empty());assert!(observed.lock().unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn first_fact_ack_never_loses_completion_received_during_its_http_offer() {
+        for temporal in [false,true] {
+            let dir=tempfile::tempdir().unwrap();let home=dir.path().to_path_buf();let mut state=authorized();
+            let mut id=enqueue_browser(&mut state,event()).unwrap();
+            let token=crate::fact_identity::new(Utc::now()).unwrap();
+            if temporal {let mut bytes=*token.as_bytes();bytes[6]=(bytes[6]&15)|0x80;id=Uuid::from_bytes(bytes);
+                state.shadow_queue[0].id=id;state.shadow_queue[0].delivery_intent=Some(token);state.shadow_queue[0].delivery_format=Some(2);}
+            let callback_home=home.clone();
+            let (url,server)=http(move |body| {
+                assert_eq!(body["events"][0]["id"],id.to_string());
+                assert!(body["events"][0].get("model").is_none());assert!(body["events"][0].get("conversation_id").is_none());
+                let store=Store::open(&callback_home).unwrap();let mut current=store.load().unwrap();
+                let mut late=json!({"id":id,"model":"synthetic-late-model","conversation_id":"synthetic-late-fact-thread"});
+                if temporal {late["delivery_intent"]=json!(token);late["delivery_format"]=json!(2);}
+                assert!(complete(&mut current,ShadowCompletion::parse(&late).unwrap()).unwrap());store.save(&current).unwrap();
+                (200,json!({"accepted_ids":[id]}))
+            });
+            state.server_url=url;Store::open(&home).unwrap().save(&state).unwrap();
+            assert_eq!(flush_home(&home,false,chrono::Duration::zero()).unwrap(),1);server.join().unwrap();
+            let mut current=Store::open(&home).unwrap().load().unwrap();assert!(current.shadow_queue.is_empty());
+            assert_eq!(current.shadow_completions.len(),1,"a first fact ACK lost metadata that arrived after its HTTP body was sent");
+            assert_eq!(current.shadow_completions[0].model.as_deref(),Some("synthetic-late-model"));
+            assert_eq!(current.shadow_completions[0].conversation_id.as_deref(),Some("synthetic-late-fact-thread"));
+            let (url,server)=http(move |body| {
+                assert_eq!(body["completions"][0]["id"],id.to_string());assert_eq!(body["completions"][0]["model"],"synthetic-late-model");
+                assert_eq!(body["completions"][0]["conversation_id"],"synthetic-late-fact-thread");
+                if temporal {assert_eq!(body["completions"][0]["delivery_format"],2);assert_eq!(body["completions"][0]["delivery_intent"],token.to_string());}
+                (200,json!({"applied_ids":[id]}))
+            });
+            current.server_url=url;Store::open(&home).unwrap().save(&current).unwrap();
+            assert_eq!(flush_home(&home,false,chrono::Duration::zero()).unwrap(),0);server.join().unwrap();
+            assert!(Store::open(&home).unwrap().load().unwrap().shadow_completions.is_empty());
+        }
+    }
+
+    #[test]
+    fn completion_wire_keeps_capture_binding_and_inflight_enrichment_is_never_lost() {
+        let dir=tempfile::tempdir().unwrap();let home=dir.path().to_path_buf();let mut state=authorized();
+        let token=crate::fact_identity::new(Utc::now()).unwrap();let mut bytes=*token.as_bytes();bytes[6]=(bytes[6]&15)|0x80;let id=Uuid::from_bytes(bytes);
+        let initial=json!({"id":id,"delivery_intent":token,"delivery_format":2,"model":"synthetic-first-model"});
+        assert!(complete(&mut state,ShadowCompletion::parse(&initial).unwrap()).unwrap());
+        let callback_home=home.clone();let expected=initial.clone();
+        let (url,server)=http(move |body| {
+            assert_eq!(body["completions"],json!([expected]));
+            // The network pass released the real encrypted Store. Another observation
+            // legitimately completes the same capture before its earlier ACK returns.
+            let store=Store::open(&callback_home).unwrap();let mut current=store.load().unwrap();
+            let late=json!({"id":id,"delivery_intent":token,"delivery_format":2,"conversation_id":"synthetic-late-thread"});
+            assert!(complete(&mut current,ShadowCompletion::parse(&late).unwrap()).unwrap());store.save(&current).unwrap();
+            (200,json!({"applied_ids":[id]}))
+        });
+        state.server_url=url;Store::open(&home).unwrap().save(&state).unwrap();
+        assert_eq!(flush_home(&home,false,chrono::Duration::zero()).unwrap(),0);server.join().unwrap();
+        let mut current=Store::open(&home).unwrap().load().unwrap();
+        assert_eq!(current.shadow_completions.len(),1,"an ACK erased enrichment that was never in its HTTP request");
+        assert_eq!(current.shadow_completions[0].conversation_id.as_deref(),Some("synthetic-late-thread"));
+        let (url,server)=http(move |body| {
+            assert_eq!(body["completions"][0]["delivery_intent"],token.to_string());assert_eq!(body["completions"][0]["delivery_format"],2);
+            assert_eq!(body["completions"][0]["model"],"synthetic-first-model");assert_eq!(body["completions"][0]["conversation_id"],"synthetic-late-thread");
+            (200,json!({"applied_ids":[id]}))
+        });
+        current.server_url=url;Store::open(&home).unwrap().save(&current).unwrap();
+        assert_eq!(flush_home(&home,false,chrono::Duration::zero()).unwrap(),0);server.join().unwrap();
+        assert!(Store::open(&home).unwrap().load().unwrap().shadow_completions.is_empty());
     }
 
     #[test]

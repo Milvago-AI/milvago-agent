@@ -35,6 +35,7 @@ pub fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
     output
 }
 
+mod fact_identity;
 pub mod bootstrap;
 pub mod config;
  pub mod detection;
@@ -61,6 +62,7 @@ pub mod native;
 pub mod model_access;
 pub mod session_user;
 pub mod shadow;
+pub mod shadow_delivery;
 #[cfg(test)]
 mod shadow_tests;
 pub mod update;
@@ -80,7 +82,7 @@ pub mod cache_peer;
 pub mod cache_service;
 pub mod watch;
 // Keep queued data readable after a configured capacity decrease.
-const STATE_LIMIT: usize = (config::MAX_QUEUE_SIZE_MB + 16) * 1024 * 1024;
+const STATE_LIMIT: usize = (config::MAX_QUEUE_SIZE_MB + 16) * 1024 * 1024 + shadow_delivery::MAX_METADATA_BYTES;
 pub const QUEUE_LIMIT: usize = 10000;
 const AAD: &[u8] = b"milvago.browser-state.v1";
 
@@ -187,12 +189,16 @@ pub struct State {
     pub browsers: std::collections::BTreeMap<String, chrono::DateTime<chrono::Utc>>,
     #[serde(default)]
     pub shadow_queue: Vec<shadow::ShadowEvent>,
+    /// None denotes inherited uncertain custody; an empty set denotes tracked, unoffered rows.
+    /// This bounded control metadata is never serialized into event telemetry.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub shadow_offered: Option<std::collections::BTreeSet<shadow_delivery::Capture>>,
     /// Internal kernel-principal quota ownership, never a telemetry identity.
     #[serde(default)]
     pub browser_queue_owners: std::collections::BTreeMap<Uuid, String>,
     /// Completions waiting for the server: what an outgoing request said about an
-    /// exchange the server has already accepted. An event still in `shadow_queue` is
-    /// completed there instead, so nothing here can outrun the event it names.
+    /// exchange already handed off or awaiting its fact ACK. The sender excludes
+    /// every capture still in `shadow_queue`, so enrichment cannot outrun its fact.
     #[serde(default)]
     pub shadow_completions: Vec<shadow::ShadowCompletion>,
     /// Bounded diagnostics for permanently invalid events, never their contents.
@@ -553,7 +559,7 @@ impl Store {
     pub fn load(&self) -> Result<State> {
         let p = self.dir.join("state.bin");
         if !p.exists() {
-            return Ok(State::default());
+            let mut state=State::default();shadow_delivery::restore(&mut state)?;return Ok(state);
         }
         let raw = read_regular(&p, STATE_LIMIT)?;
         if raw.len() < 13 || raw[0] != 1 {
@@ -573,9 +579,11 @@ impl Store {
         plain.zeroize();
         let mut state = parsed?;
         browser_queue_quota::prune(&mut state);
+        shadow_delivery::restore(&mut state)?;
         Ok(state)
     }
     pub fn save(&self, state: &State) -> Result<()> {
+        shadow_delivery::validate(state)?;
         let mut plain = serde_json::to_vec(state)?;
         if plain.len() > STATE_LIMIT - 64 {
             return Err("state is full".into());
@@ -705,10 +713,11 @@ pub fn enqueue(state: &mut State, provider: &str, characters: u32) -> Result<Uui
     } else {
         "observed"
     };
-    let id = Uuid::new_v4();
+    let occurred_at = Utc::now();
+    let id = fact_identity::new(occurred_at)?;
     let event = Event {
         id,
-        occurred_at: Utc::now(),
+        occurred_at,
         provider: provider.to_string(),
         action: action.to_string(),
         source: "browser".to_string(),
@@ -895,6 +904,33 @@ mod tests {
         assert!(store.load().is_err());
     }
     #[test]
+    fn first_creation_identity_survives_encrypted_store_with_legacy_records() {
+        let (policy, public_key) = signed(1);
+        let mut state = State { public_key, policy: Some(policy), ..State::default() };
+        let id = enqueue(&mut state, "chatgpt.com", 42).unwrap();
+        assert_eq!(id.get_version(), Some(uuid::Version::SortRand));
+        let at = state.queue[0].occurred_at;
+        let (seconds, nanos) = id.get_timestamp().unwrap().to_unix();
+        assert_eq!(seconds * 1000 + u64::from(nanos) / 1_000_000, at.timestamp_millis() as u64);
+        let legacy_id = Uuid::parse_str("680adf40-910c-4004-b497-84be78885d60").unwrap();
+        let mut legacy = state.queue[0].clone();
+        legacy.id = legacy_id;
+        legacy.occurred_at -= chrono::Duration::days(31);
+        state.queue.push(legacy);
+        let expected = serde_json::to_value(&state.queue).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        Store::open(directory.path()).unwrap().save(&state).unwrap();
+        let raw = fs::read(directory.path().join("state.bin")).unwrap();
+        assert!(!String::from_utf8_lossy(&raw).contains("chatgpt.com"));
+        let loaded = Store::open(directory.path()).unwrap().load().unwrap();
+        assert_eq!(serde_json::to_value(&loaded.queue).unwrap(), expected);
+        assert_eq!(loaded.queue[0].id, id);
+        assert_eq!(loaded.queue[1].id, legacy_id);
+        Store::open(directory.path()).unwrap().save(&loaded).unwrap();
+        assert_eq!(serde_json::to_value(Store::open(directory.path()).unwrap().load().unwrap().queue).unwrap(), expected);
+    }
+
+    #[test]
     fn no_unsigned_offline_capture() {
         let mut state = State::default();
         assert!(enqueue(&mut state, "chatgpt.com", 4).is_err());
@@ -933,3 +969,8 @@ mod tests {
 
 #[cfg(test)]
 mod browser_broker_tests;
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../chrome-webstore-build.rs"]
+mod webstore_build_tests;

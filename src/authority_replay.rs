@@ -109,7 +109,7 @@ impl Target for Authority {
     fn reconcile_external(&mut self,operation:&Operation,expected:&Self::Token,request:&Value,reply:&Reply)->Result<Option<Value>>{
         let Operation::Maintenance{owner:Some(owner),..}=operation else{return Ok(None)};
         let Reply::Value(answer)=reply else{return Ok(None)};
-        if request["op"]!="broker_event"||answer["ok"]!=true||answer["durable"]!=true
+        if request["op"]!="broker_event"||answer["durable"]!=true
             ||answer["id"]!=json!(owner.id)||request["installation"]!=self.stored.journal.pin.installation
             ||request["sequence"]!=owner.sequence||!expected.same_pin(&self.stored.journal)
             ||self.selected_row()?.as_ref()!=Some(owner){return Ok(None);}
@@ -118,7 +118,7 @@ impl Target for Authority {
         // This is custody acknowledgement, never an authorization grant. A newer
         // outage/refusal must survive, but cannot make an already handed-off row
         // look locally owned again. Its principal gate excludes new enrichment.
-        if owner.health{self.stored.queue.health.remove(0);}else{self.stored.queue.pending.remove(0);}
+        if self.stored.queue.acknowledge_transfer(&self.stored.journal,owner.sequence,owner.id,answer).is_err(){return Ok(None);}
         self.save()?;Ok(Some(Value::Null))
     }
     fn observe(&mut self, operation: &Operation, request: &Value, reply: &Reply, ticket: Option<u64>) -> Result<()> {

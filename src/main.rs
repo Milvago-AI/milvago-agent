@@ -377,6 +377,8 @@ fn run() -> Result<()> {
             let policy = milvago_browser_agent::shadow::refresh(&mut state);
             store.save(&state)?;
             policy?;
+            let _=milvago_browser_agent::shadow::prepare_delivery(&mut state)?;
+            store.save(&state)?;
             let count = milvago_browser_agent::shadow::flush(&mut state);
             store.save(&state)?;
             println!("Signed policy v2 verified; {} events acknowledged.", count?);

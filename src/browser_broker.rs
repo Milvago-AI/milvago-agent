@@ -12,8 +12,10 @@ use serde_json::{Value, json};
 pub const PROTOCOL: u32 = 2;
 pub fn capabilities() -> Value {
     json!({"version":env!("CARGO_PKG_VERSION"),"edition":crate::extension_update::EDITION,
-    "browser_protocol":PROTOCOL,"model_control":cfg!(feature="model-control")})
+    "browser_protocol":PROTOCOL,"model_control":cfg!(feature="model-control"),
+    "browser_identity":crate::native::browser_identity()})
 }
+
 pub const MAX_EVENTS: usize = 1000;
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 // Only the actual serialized true markers receive this bounded format allowance.
@@ -57,6 +59,8 @@ pub struct Request {
     pub event: Option<Value>,
     #[serde(default)]
     pub delivery_id: Option<String>,
+    #[serde(default)]
+    pub delivery_format: Option<u8>,
     #[serde(default)]
     pub approval_id: Option<String>,
     #[serde(default)]
@@ -194,6 +198,17 @@ pub fn parse(value: &Value) -> Result<Parsed> {
             return Err("browser event fields refused".into());
         }
     }
+    if fields.get("delivery_format").is_some() {
+        if !event || request.delivery_format != Some(2) {
+            return Err("browser delivery format refused".into());
+        }
+        let raw=request.delivery_id.as_deref().ok_or("delivery identity missing")?;
+        let token=uuid::Uuid::parse_str(raw)?;
+        if token.get_version()!=Some(uuid::Version::SortRand) || token.get_variant()!=uuid::Variant::RFC4122
+            || token.to_string()!=raw {
+            return Err("temporal delivery identity refused".into());
+        }
+    }
     let user = crate::session_user::sanitize(wrapper.caller["user"].as_str().unwrap_or(""));
     if user.is_empty() {
         return Err("browser account unavailable".into());
@@ -289,7 +304,14 @@ struct Receipt {
     /// The account that earned it, for its share of the ring; empty before 0.5.49.
     #[serde(default)]
     principal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rejected: Option<TransferRejection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery_format: Option<u8>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferRejection { IdentityConflict }
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Queue {
@@ -324,6 +346,18 @@ fn stable_id(key: &str) -> uuid::Uuid {
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     uuid::Uuid::from_bytes(bytes)
 }
+// Vendor UUIDv8: the intent's 48-bit millisecond prefix and 74 digest bits.
+// The digest namespaces the random intent by installation and OS principal.
+// This is an identity, never a MAC, an authorization or a trusted clock.
+fn temporal_id(key: &str, token: uuid::Uuid) -> Option<uuid::Uuid> {
+    use sha2::{Digest,Sha256};
+    if token.get_version()!=Some(uuid::Version::SortRand) || token.get_variant()!=uuid::Variant::RFC4122 {return None;}
+    let mut hash=Sha256::new();hash.update(b"milvago.browser-fact.v2\0");hash.update(key.as_bytes());
+    let digest=hash.finalize();let mut bytes=[0u8;16];bytes.copy_from_slice(&digest[..16]);
+    bytes[..6].copy_from_slice(&token.as_bytes()[..6]);
+    bytes[6]=(bytes[6]&15)|0x80;bytes[8]=(bytes[8]&63)|0x80;
+    Some(uuid::Uuid::from_bytes(bytes))
+}
 fn delivery_key(journal: &Journal, parsed: &Parsed) -> Result<String> {
     Ok(cache::hash(&serde_json::to_vec(&json!([
         journal.pin.installation,
@@ -343,6 +377,22 @@ fn sequences_overlap(pending: &[Pending], health: &[PendingHealth]) -> bool {
     false
 }
 impl Queue {
+    // A pending transfer remains authoritative custody even after the bounded
+    // receipt ring has advanced. This lookup alone never authorizes a gesture.
+    fn durable_delivery_id(&self, key: &str, parsed: &Parsed) -> Option<uuid::Uuid> {
+        if let Some(receipt)=self.receipts.iter().find(|receipt|receipt.key==key) {
+            return receipt.rejected.is_none().then_some(receipt.id);
+        }
+        let legacy_id=stable_id(key);
+        let token=parsed.request.delivery_id.as_deref().and_then(|raw|uuid::Uuid::parse_str(raw).ok());
+        let temporal=token.and_then(|token|temporal_id(key,token));
+        self.pending.iter().find(|pending|pending.principal==parsed.principal
+            && ((pending.event.delivery_format.is_none() && pending.event.id==legacy_id)
+                || (pending.event.delivery_format==Some(2) && Some(pending.event.id)==temporal
+                    && pending.event.delivery_intent==token)))
+            .map(|pending|pending.event.id)
+    }
+
     /// Custody lookup only. It never admits an event or authorizes a user gesture.
     pub fn receipt(&self, journal: &Journal, parsed: &Parsed) -> Result<Value> {
         parsed.check_authority(journal)?;
@@ -351,9 +401,13 @@ impl Queue {
             return Err("browser receipt operation refused".into());
         }
         let key = delivery_key(journal, parsed)?;
-        Ok(match self.receipts.iter().find(|r| r.key == key) {
-            Some(receipt) => {
-                json!({"ok":true,"durable":true,"id":receipt.id,"delivery_id":parsed.request.delivery_id})
+        if let Some(receipt)=self.receipts.iter().find(|receipt|receipt.key==key && receipt.rejected.is_some()) {
+            return Ok(json!({"ok":true,"durable":false,"id":receipt.id,"delivery_id":parsed.request.delivery_id,
+                "delivery_format":2,"rejected":receipt.rejected}));
+        }
+        Ok(match self.durable_delivery_id(&key,parsed) {
+            Some(id) => {
+                json!({"ok":true,"durable":true,"id":id,"delivery_id":parsed.request.delivery_id})
             }
             None => json!({"ok":true,"durable":false,"delivery_id":parsed.request.delivery_id}),
         })
@@ -366,8 +420,68 @@ impl Queue {
         parsed.check_authority(journal)?;
         self.validate()?;
         let key = delivery_key(journal, parsed)?;
-        Ok(self.receipts.iter().find(|r| r.key == key).map(|r| r.id))
+        Ok(self.durable_delivery_id(&key,parsed))
     }
+    /// Bind enrichment from protected custody, never from fields supplied by a page.
+    pub fn completion(&self,journal:&Journal,parsed:&Parsed,value:&Value)->Result<Option<ShadowCompletion>> {
+        let mut completion=ShadowCompletion::parse_for(uuid::Uuid::nil(),value)?;
+        let Some(id)=self.completed(journal,parsed)? else{return Ok(None)};
+        completion.id=id;
+        let key=delivery_key(journal,parsed)?;
+        let token=parsed.request.delivery_id.as_deref().and_then(|raw|uuid::Uuid::parse_str(raw).ok());
+        let format=self.receipts.iter().find(|receipt|receipt.key==key).and_then(|receipt|receipt.delivery_format)
+            .or_else(||self.pending.iter().find(|row|row.event.id==id && row.principal==parsed.principal && row.event.delivery_intent==token)
+                .and_then(|row|row.event.delivery_format));
+        if format==Some(2) {completion.bind_capture(token.ok_or("completion capture intent absent")?)?;}
+        Ok(Some(completion))
+    }
+    /// Consume only an authenticated response for the currently offered head.
+    /// A rejection transfers durable failure custody, never successful event custody.
+    pub(crate) fn acknowledge_transfer(&mut self,journal:&Journal,sequence:u64,id:uuid::Uuid,answer:&Value)->Result<()> {
+        self.validate()?;
+        let health=match (self.pending.first(),self.health.first()) {
+            (None,None)=>return Err("transfer head absent".into()),
+            (None,Some(_))=>true,
+            (Some(_),None)=>false,
+            (Some(event),Some(batch))=>batch.sequence<event.sequence,
+        };
+        let (head_sequence,head_id)=if health {
+            let row=&self.health[0];(row.sequence,uuid::Uuid::parse_str(row.batch["id"].as_str().ok_or("health identity absent")?)?)
+        } else {(self.pending[0].sequence,self.pending[0].event.id)};
+        if sequence!=head_sequence || id!=head_id || answer["durable"]!=true || answer["id"]!=json!(id) {
+            return Err("transfer receipt identity refused".into());
+        }
+        if answer.get("rejected").is_none() {
+            if answer["ok"]!=true {return Err("agent durable receipt absent".into());}
+            if health {self.health.remove(0);} else {self.pending[0].event.discard_content();self.pending.remove(0);}
+            return Ok(());
+        }
+        if health || answer["ok"]!=false || answer["rejected"]!="identity_conflict"
+            || answer["installation"]!=journal.pin.installation || answer["sequence"].as_u64()!=Some(sequence)
+            || answer.as_object().is_none_or(|object|object.keys().any(|key|!matches!(key.as_str(),
+                "ok"|"durable"|"id"|"rejected"|"installation"|"sequence"|"delivery_intent"))) {
+            return Err("terminal transfer receipt refused".into());
+        }
+        let row=&self.pending[0];
+        let intent=row.event.delivery_intent.ok_or("terminal capture intent absent")?;
+        if row.event.delivery_format!=Some(2) || row.principal.is_empty() || answer["delivery_intent"]!=json!(intent) {
+            return Err("terminal capture identity refused".into());
+        }
+        crate::browser_queue_quota::broker_owner(&json!({"quota_principal":row.principal}))?;
+        let principal=row.principal.clone();
+        let key=cache::hash(&serde_json::to_vec(&json!([journal.pin.installation,principal,intent]))?);
+        let mut next=self.clone();
+        if let Some(receipt)=next.receipts.iter_mut().find(|receipt|receipt.key==key) {
+            if receipt.id!=id || receipt.principal!=principal {return Err("terminal payload receipt mismatch".into());}
+            receipt.hash.clear();receipt.rejected=Some(TransferRejection::IdentityConflict);receipt.delivery_format=Some(2);
+        } else {
+            next.keep_receipt(Receipt {key,hash:String::new(),id,principal,rejected:Some(TransferRejection::IdentityConflict),delivery_format:Some(2)});
+        }
+        next.pending[0].event.discard_content();next.pending.remove(0);next.validate()?;
+        self.pending[0].event.discard_content();*self=next;
+        Ok(())
+    }
+
     /// Complete an event still awaiting delivery, where it stands. Nothing extra
     /// travels, and an outage does not lose what the request said.
     pub fn complete(&mut self, completion: &ShadowCompletion) -> bool {
@@ -378,7 +492,7 @@ impl Queue {
         // A completion that would take the queue past its bounds is not placed: kept in
         // memory, it would fail every later save and wedge the queue for all accounts.
         let before = self.pending[index].event.clone();
-        completion.apply(&mut self.pending[index].event);
+        if !completion.apply(&mut self.pending[index].event) {return false;}
         if self.validate().is_err() {
             self.pending[index].event = before;
             return false;
@@ -410,7 +524,9 @@ impl Queue {
             return Err("browser queue invalid".into());
         }
         let marker_bytes=self.pending.iter().filter(|pending|pending.transfer_started).count().saturating_mul(TRANSFER_MARKER_BYTES).min(MAX_TRANSFER_FORMAT_BYTES);
-        if self.len() > MAX_EVENTS
+        if self.receipts.iter().any(|receipt|receipt.delivery_format.is_some_and(|format|format!=2) || (receipt.rejected.is_some() && (!receipt.hash.is_empty() || receipt.principal.is_empty())))
+            || self.pending.iter().any(|pending| !pending.event.delivery_intent_valid())
+            || self.len() > MAX_EVENTS
             || self.receipts.len() > MAX_EVENTS
             || crate::shadow::serialized_size(self)? > MAX_BYTES.saturating_add(marker_bytes)
             || self
@@ -449,7 +565,7 @@ impl Queue {
             .as_ref()
             .ok_or("browser event absent")?;
         let event = crate::shadow::browser_event(policy, journal.catalog_revision, input.clone())?;
-        self.admit_event(journal, parsed, input, event)
+        self.admit_event(journal, policy, parsed, input, event)
     }
     /// Admit only an event prepared by the privileged main agent. Browser input
     /// remains the receipt/deduplication payload; the prepared value is a separate
@@ -457,13 +573,15 @@ impl Queue {
     pub fn admit_prepared(
         &mut self,
         journal: &Journal,
+        policy: &ShadowPolicy,
         parsed: &Parsed,
         event: ShadowEvent,
     ) -> Result<uuid::Uuid> {
         parsed.check_authority(journal)?;
         self.validate()?;
         let input = parsed.request.event.as_ref().ok_or("browser event absent")?;
-        if event.id != uuid::Uuid::nil()
+        if event.delivery_format.is_some() || event.delivery_intent.is_some()
+            || event.id != uuid::Uuid::nil()
             || event.user.is_some()
             || event.policy_revision != journal.policy_revision
             || event.catalog_revision.is_some_and(|revision| revision > journal.catalog_revision)
@@ -472,22 +590,37 @@ impl Queue {
         {
             return Err("prepared browser event invalid".into());
         }
-        self.admit_event(journal, parsed, input, event)
+        self.admit_event(journal, policy, parsed, input, event)
     }
     fn admit_event(
         &mut self,
         journal: &Journal,
+        policy: &ShadowPolicy,
         parsed: &Parsed,
         input: &Value,
         mut event: ShadowEvent,
     ) -> Result<uuid::Uuid> {
         let key = delivery_key(journal, parsed)?;
+        let token=parsed.request.delivery_id.as_deref().and_then(|raw|uuid::Uuid::parse_str(raw).ok());
+        let id=match parsed.request.delivery_format {
+            None=>stable_id(&key),
+            Some(2)=>token.and_then(|token|temporal_id(&key,token)).ok_or("invalid temporal delivery identity")?,
+            _=>return Err("browser delivery format refused".into()),
+        };
         let hash = cache::hash(&serde_json::to_vec(input)?);
         if let Some(old) = self.receipts.iter().find(|r| r.key == key) {
-            if old.hash != hash {
+            if old.rejected.is_some() || old.hash != hash || old.id != id {
                 return Err("delivery identity collision".into());
             }
             return Ok(old.id);
+        }
+        if self.pending.iter().any(|pending|pending.event.id==id) || self.durable_delivery_id(&key,parsed).is_some() {
+            // Custody can still be looked up, but the evicted payload receipt
+            // cannot authorize another submit, even if its metadata looks equal.
+            return Err("delivery identity collision".into());
+        }
+        if parsed.request.delivery_format==Some(2) && policy.config["ingestion"]["fact_identity"].as_u64()!=Some(2) {
+            return Err("temporal delivery requires server support".into());
         }
         if self.len() >= MAX_EVENTS {
             return Err("browser queue full".into());
@@ -500,7 +633,12 @@ impl Queue {
             return Err("browser queue full".into());
         }
         event.user = Some(parsed.user.clone());
-        event.id = stable_id(&key);
+        event.id = id;
+        event.delivery_format = parsed.request.delivery_format;
+        event.delivery_intent = parsed.request.delivery_id.as_deref()
+            .and_then(|value| uuid::Uuid::parse_str(value).ok())
+            .filter(|id| id.get_version() == Some(uuid::Version::SortRand)
+                && id.get_variant() == uuid::Variant::RFC4122);
         let id = event.id;
         let sequence = self
             .sequence
@@ -514,7 +652,7 @@ impl Queue {
             transfer_started:false,
             principal: parsed.principal.clone(),
         });
-        next.keep_receipt(Receipt { key, hash, id, principal: parsed.principal.clone() });
+        next.keep_receipt(Receipt { key, hash, id, principal: parsed.principal.clone(), rejected:None, delivery_format:parsed.request.delivery_format });
         next.sequence = sequence;
         next.validate()?;
         *self = next;
@@ -583,7 +721,7 @@ impl Queue {
             tool: parsed.request.tool.clone(),
             principal: parsed.principal.clone(),
         });
-        next.keep_receipt(Receipt { key, hash, id, principal: parsed.principal.clone() });
+        next.keep_receipt(Receipt { key, hash, id, principal: parsed.principal.clone(), rejected:None, delivery_format:None });
         next.sequence = sequence;
         next.validate()?;
         *self = next;
@@ -632,6 +770,21 @@ pub struct AgentReceipt {
     pub installation: String,
     pub sequence: u64,
     pub id: uuid::Uuid,
+    // A bounded nonce/principal binding, never a fingerprint of retained content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal_binding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected: Option<TransferRejection>,
+}
+impl AgentReceipt {
+    fn reply(&self,intent:Option<uuid::Uuid>)->Result<Value> {
+        if let Some(rejected)=self.rejected {
+            let intent=intent.filter(|_|self.temporal_binding.is_some()).ok_or("terminal receipt binding absent")?;
+            return Ok(json!({"ok":false,"durable":true,"id":self.id,"rejected":rejected,
+                "installation":self.installation,"sequence":self.sequence,"delivery_intent":intent}));
+        }
+        Ok(json!({"ok":true,"durable":true,"id":self.id}))
+    }
 }
 /// Answers the reply and whether the state changed. A tuple rather than
 /// `Result<(Value, bool)>` on purpose: the flag has to survive the ERROR paths too.
@@ -665,7 +818,7 @@ fn receive_into(state: &mut crate::State, request: &Value, changed: &mut bool) -
                 return Err("old health authority".into());
             }
             if sequence == receipt.sequence {
-                if receipt.id != id {
+                if receipt.id != id || receipt.temporal_binding.is_some() || receipt.rejected.is_some() {
                     return Err("health sequence collision".into());
                 }
                 return Ok(json!({"ok":true,"durable":true,"id":id}));
@@ -694,11 +847,17 @@ fn receive_into(state: &mut crate::State, request: &Value, changed: &mut bool) -
             installation: installation.into(),
             sequence,
             id,
+            temporal_binding:None,
+            rejected:None,
         });
         return Ok(json!({"ok":true,"durable":true,"id":id}));
     }
     let owner = crate::browser_queue_quota::broker_owner(request)?;
     let mut event: ShadowEvent = serde_json::from_value(request["event"].clone())?;
+    if !event.delivery_intent_valid() {return Err("invalid browser delivery intent".into());}
+    let temporal_binding=if event.delivery_format==Some(2) {
+        Some(cache::hash(&serde_json::to_vec(&json!([event.delivery_intent,owner]))?))
+    } else {None};
     *changed |= crate::shadow::discard_unpermitted(state);
     if let Some(receipt) = &state.browser_broker_receipt {
         if receipt.installation != installation {
@@ -708,10 +867,10 @@ fn receive_into(state: &mut crate::State, request: &Value, changed: &mut bool) -
             return Err("old browser delivery".into());
         }
         if sequence == receipt.sequence {
-            if event.id != receipt.id {
+            if event.id != receipt.id || temporal_binding != receipt.temporal_binding {
                 return Err("browser delivery collision".into());
             }
-            return Ok(json!({"ok":true,"durable":true,"id":event.id}));
+            return receipt.reply(event.delivery_intent);
         }
     }
     let policy = crate::shadow::cached(state)?;
@@ -724,6 +883,8 @@ fn receive_into(state: &mut crate::State, request: &Value, changed: &mut bool) -
         let occurred = event.occurred_at;
         let user = event.user.clone();
         let revision = event.policy_revision;
+        let delivery_intent = event.delivery_intent;
+        let delivery_format = event.delivery_format;
         if !policy.config["collection"]["store_file_names"]
             .as_bool()
             .unwrap_or(false)
@@ -742,7 +903,7 @@ fn receive_into(state: &mut crate::State, request: &Value, changed: &mut bool) -
         }
         let mut input = serde_json::to_value(&event)?;
         let obj = input.as_object_mut().ok_or("invalid broker event")?;
-        for key in ["id", "occurred_at", "user", "dlp"] {
+        for key in ["id", "occurred_at", "user", "dlp", "delivery_intent", "delivery_format"] {
             obj.remove(key);
         }
         *changed = true;
@@ -752,17 +913,34 @@ fn receive_into(state: &mut crate::State, request: &Value, changed: &mut bool) -
         let mut narrow=policy.clone();
         if event.dlp.is_some() {narrow.config["collection"]["enabled"]=json!(true);}
         if crate::shadow::browser_event(&narrow, state.detection.revision, input.clone()).is_err() {
-            state.browser_broker_receipt = Some(AgentReceipt { installation: installation.into(), sequence, id });
+            state.browser_broker_receipt = Some(AgentReceipt { installation: installation.into(), sequence, id, temporal_binding:temporal_binding.clone(),rejected:None });
             return Ok(json!({"ok":true,"durable":true,"id":id}));
         }
         let mut prepared=crate::shadow::browser_event(&narrow,state.detection.revision,input)?;
         prepared.dlp=event.dlp.clone();
+        prepared.delivery_intent=delivery_intent;
+        prepared.delivery_format=delivery_format;
         let size=crate::shadow::fit_event(&mut prepared)?;
-        crate::config::current().queue.check(state,1,size)?;
-        if state.shadow_queue.iter().any(|queued| queued.id == id) {
-            return Err("browser queue identity collision".into());
+        if let Some(queued)=state.shadow_queue.iter().find(|queued| queued.id == id) {
+            if (queued.delivery_format==Some(2) || delivery_format==Some(2)) &&
+                (queued.delivery_format!=delivery_format || queued.delivery_intent!=delivery_intent
+                    || state.browser_queue_owners.get(&id)!=Some(&owner)) {
+                if delivery_format!=Some(2) {return Err("temporal browser custody collision".into());}
+                let receipt=AgentReceipt {installation:installation.into(),sequence,id,
+                    temporal_binding:temporal_binding.clone(),rejected:Some(TransferRejection::IdentityConflict)};
+                let answer=receipt.reply(delivery_intent)?;
+                state.browser_broker_receipt=Some(receipt);*changed=true;
+                return Ok(answer);
+            }
+            // A trusted transfer can outlive an old duplicate broker entry. Keep
+            // the first fact and its owner; acknowledging custody grants no new
+            // browser gesture and must not wedge every account's transfer FIFO.
+            state.browser_broker_receipt=Some(AgentReceipt {installation:installation.into(),sequence,id,temporal_binding:temporal_binding.clone(),rejected:None});
+            return Ok(json!({"ok":true,"durable":true,"id":id}));
         }
+        crate::config::current().queue.check(state,1,size)?;
         let generated=prepared.id;
+        crate::shadow_delivery::restore(state)?;
         state.shadow_queue.push(prepared);
         let received = state
             .shadow_queue
@@ -784,6 +962,8 @@ fn receive_into(state: &mut crate::State, request: &Value, changed: &mut bool) -
         installation: installation.into(),
         sequence,
         id: event.id,
+        temporal_binding,
+        rejected:None,
     });
     Ok(json!({"ok":true,"durable":true,"id":event.id}))
 }

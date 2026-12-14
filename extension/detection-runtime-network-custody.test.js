@@ -13,13 +13,13 @@ const catalog={providers:[{id:'synthetic',label:'Synthetic',domains:['ai.example
 const bytes=value=>new TextEncoder().encode(JSON.stringify(value)).buffer;
 const tick=()=>new Promise(resolve=>setTimeout(resolve,0));
 
-function fixture({storage={},receipt=null,durableReceipt=false,failCompletion=false,correlation=null}={}){
+function fixture({storage={},receipt=null,receiptFormat,durableReceipt=false,terminalReceipt=false,failCompletion=false,correlation=null}={}){
  const listeners={},calls=[];let currentReceipt=receipt;
  globalThis.MilvagoAdapters={resolve:()=>({id:'synthetic'}),applyCatalog:()=>{}};
  const api={
   runtime:{getManifest:()=>({version:'0.5.8',content_scripts:[]})},
   storage:{managed:{async get(){return {milvago_pin:JSON.stringify(pin)}}},local:{async get(){return structuredClone(storage);},async set(value){Object.assign(storage,structuredClone(value));}}},
-  tabs:{async sendMessage(){return {ok:true,delivery_id:currentReceipt,authority,...(correlation?{correlation_id:correlation}:{})};}},
+  tabs:{async sendMessage(){return {ok:true,delivery_id:currentReceipt,authority,...(receiptFormat===2?{delivery_format:2}:{}),...(correlation?{correlation_id:correlation}:{})};}},
   webRequest:{
    onBeforeRequest:{addListener(listener){listeners.before=listener;}},
    onHeadersReceived:{addListener(listener){listeners.headers=listener;}},
@@ -29,7 +29,7 @@ function fixture({storage={},receipt=null,durableReceipt=false,failCompletion=fa
  const bridge=async request=>{
   calls.push(structuredClone(request));
   if(request.op==='catalog'){return {revision:1,catalog_state:'ok',catalog,expires_at:'2099-01-01T00:00:00Z'};}
-  if(request.op==='event_receipt'){return {ok:true,durable:durableReceipt,delivery_id:request.delivery_id,...(durableReceipt?{id:receiptID}:{})};}
+  if(request.op==='event_receipt'){return {ok:true,durable:durableReceipt,delivery_id:request.delivery_id,...(durableReceipt?{id:receiptID}:{}),...(terminalReceipt?{durable:false,id:request.delivery_id.slice(0,14)+'8'+request.delivery_id.slice(15),delivery_format:2,rejected:'identity_conflict'}:{})};}
   if(request.op==='event_v2'){return {ok:true,durable:true,delivery_id:request.delivery_id,id:receiptID};}
   if(request.op==='event_complete'){if(failCompletion){throw new Error('completion refused');}return {ok:true,applied:true};}
   if(request.op==='detector_health'){return {accepted_health_ids:[request.batch.id]};}
@@ -134,4 +134,29 @@ test('a network prompt the DOM did not see takes the exchange its page names, ne
   const sent=f.calls.filter(call=>call.op==='event_v2');
   assert.equal(sent.length,1);assert.equal(sent[0].event.correlation_id,expected);
  }
+});
+
+
+test('a document temporal receipt keeps its original format during network resume after policy withdrawal',async()=>{
+ const id='017f22e2-79b0-7cc3-98c4-dc0c0c07398f';
+ const f=fixture({receipt:id,receiptFormat:2,durableReceipt:false});
+ await f.runtime.refresh();await network(f,'event_v2','temporal-resume');
+ const delivered=f.calls.filter(call=>call.op==='event_v2');
+ assert.equal(delivered.length,1);assert.equal(delivered[0].delivery_id,id);assert.equal(delivered[0].delivery_format,2);
+ assert.deepEqual(f.storage.detectorPending,[]);
+});
+
+
+test('a rejected temporal document receipt never completes or reemits the colliding exchange',async()=>{
+ const id='017f22e2-79b0-7cc3-98c4-dc0c0c07398f';
+ const f=fixture({receipt:id,receiptFormat:2,terminalReceipt:true});
+ await f.runtime.refresh();
+ await network(f,'event_receipt','terminal-network',{prompt:'synthetic prompt',model:'synthetic-model',conversation_id:'synthetic-private-conversation'});
+ await f.runtime.replay();
+ assert.equal(f.calls.filter(call=>call.op==='event_receipt').length,1);
+ assert.equal(f.calls.some(call=>call.op==='event_v2'||call.op==='event_complete'),false);
+ assert.deepEqual(f.storage.detectorPending,[]);
+ assert.equal(f.storage.detectorHealth.diagnostics.pending_dropped,1);
+ assert.equal(f.storage.detectorHealth.diagnostics.last_error,'broker_identity_conflict');
+ assert.equal(JSON.stringify(f.storage).includes('synthetic-private-conversation'),false);
 });

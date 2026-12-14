@@ -80,7 +80,9 @@ pub fn enqueue_native(state: &mut crate::State,tool:&str,inspection:&milvago_bro
     if !journal(&policy)||!trace.valid()||policy.config["dlp_fingerprint"]!=trace.fingerprint {return Err("DLP journal refused".into());}
     let provider=super::cli_provider(tool).ok_or("unsupported native DLP tool")?;
     let retained=policy.config["collection"]["enabled"]==true&&policy.config["collection"]["store_content"]==true;
-    let mut event:ShadowEvent=serde_json::from_value(json!({"id":uuid::Uuid::new_v4(),"occurred_at":chrono::Utc::now(),"kind":"prompt","provider":provider,"source":"native","tool":tool,"action":if inspection.action=="block"{"blocked"}else{"observed"},"characters":characters,"labels":inspection.labels,"policy_revision":policy.revision}))?;
+    let occurred_at=chrono::Utc::now();
+    let id=crate::fact_identity::new(occurred_at)?;
+    let mut event:ShadowEvent=serde_json::from_value(json!({"id":id,"occurred_at":occurred_at,"kind":"prompt","provider":provider,"source":"native","tool":tool,"action":if inspection.action=="block"{"blocked"}else{"observed"},"characters":characters,"labels":inspection.labels,"policy_revision":policy.revision}))?;
     event.dlp=Some(trace);
     if retained{event.prompt=Some(inspection.text.clone());}
     let size=super::fit_event(&mut event)?;crate::config::current().queue.check(state,1,size)?;
@@ -121,6 +123,34 @@ mod tests {
     fn trace()->Trace {
         Trace {fingerprint:"a".repeat(64),action:"block".into(),delivery:"not_sent".into(),decisions:vec![Decision{rule_id:"fixture.rule".into(),rule_revision:1,rule_name:"Frozen name".into(),mode:Mode::Active,consequence:"block".into(),condition:Truth::True,scope:Truth::True,outcome:"blocked".into(),occurrences:0}]}
     }
+    #[test]
+    fn native_dlp_creation_identity_is_durable_without_prompt_content() {
+        let p=policy();let key=SigningKey::from_bytes(&[73;32]);
+        let raw=serde_json::to_vec(&p).unwrap();
+        let mut state=crate::State { public_key:STANDARD.encode(key.verifying_key().as_bytes()),
+            shadow_revision:p.revision, shadow_policy:Some(crate::Envelope {
+                payload:STANDARD.encode(&raw),signature:STANDARD.encode(key.sign(&raw).to_bytes())}),
+            ..crate::State::default() };
+        let inspection:milvago_browser_engine::Inspection=serde_json::from_value(json!({
+            "ok":true,"action":"block","text":"synthetic-private-prompt","labels":[],"reason":"fixture",
+            "dlp":trace().decisions,"dlp_fingerprint":"a".repeat(64)})).unwrap();
+        let id=enqueue_native(&mut state,"codex",&inspection,24).unwrap();
+        assert_eq!(id.get_version(),Some(uuid::Version::SortRand));
+        let record=&state.shadow_queue[0];
+        let (seconds,nanos)=id.get_timestamp().unwrap().to_unix();
+        assert_eq!(seconds*1000+u64::from(nanos)/1_000_000,record.occurred_at.timestamp_millis() as u64);
+        assert!(record.prompt.is_none());assert!(record.response.is_none());
+        assert!(record.dlp.as_ref().unwrap().valid());
+        let expected=serde_json::to_value(&state.shadow_queue).unwrap();
+        let directory=tempfile::tempdir().unwrap();
+        crate::Store::open(directory.path()).unwrap().save(&state).unwrap();
+        let reopened=crate::Store::open(directory.path()).unwrap().load().unwrap();
+        assert_eq!(serde_json::to_value(&reopened.shadow_queue).unwrap(),expected);
+        assert_eq!(reopened.shadow_queue[0].id,id);
+        assert!(enqueue_native(&mut state,"unsupported",&inspection,24).is_err());
+        assert_eq!(state.shadow_queue.len(),1);
+    }
+
     #[test]
     fn journal_does_not_require_retaining_the_prompt() {
         let p=policy();

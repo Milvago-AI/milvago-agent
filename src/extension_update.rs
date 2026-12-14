@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 include!(concat!(env!("OUT_DIR"), "/extension_bundle.rs"));
+pub const CHROME_WEBSTORE_ID: &str = env!("MILVAGO_COMPILED_CHROME_WEBSTORE_ID");
 const REQUEST_LIMIT: usize = 8192;
 
 pub fn info() -> Result<serde_json::Value> {
@@ -25,7 +26,7 @@ pub fn info() -> Result<serde_json::Value> {
         "edition": EDITION, "version": VERSION, "origin": ORIGIN,
         "firefox_origin": FIREFOX_ORIGIN, "firefox_id": FIREFOX_ID, "firefox_version": FIREFOX_VERSION,
         "firefox_install_url": format!("{FIREFOX_ORIGIN}/ext/{FIREFOX_VERSION}/milvago.xpi"),
-        "chromium_id": CHROMIUM_ID, "embedded": true,
+        "chromium_id": CHROMIUM_ID, "chrome_webstore_id": CHROME_WEBSTORE_ID, "embedded": true,
         "crx_size": CRX.len(), "crx_sha256": crate::sha256_hex(CRX),
         "xpi_size": XPI.len(), "xpi_sha256": crate::sha256_hex(XPI),
     }))
@@ -66,6 +67,7 @@ fn missing_policies() -> Vec<&'static str> {
         return missing;
     }
     for vendor in ["Google\\Chrome", "Microsoft\\Edge", "BraveSoftware\\Brave", "Chromium", "Vivaldi", "TheBrowserCompany\\Arc"] {
+        let id = if vendor == "Google\\Chrome" && !CHROME_WEBSTORE_ID.is_empty() { CHROME_WEBSTORE_ID } else { CHROMIUM_ID };
         let path = wide(&format!(r"SOFTWARE\Policies\{vendor}\ExtensionInstallForcelist"));
         let mut key = 0isize;
         // KEY_READ | KEY_WOW64_64KEY.
@@ -78,7 +80,7 @@ fn missing_policies() -> Vec<&'static str> {
                 let status = unsafe { RegEnumValueW(key, index, name.as_mut_ptr(), &mut name_len, std::ptr::null_mut(),
                     &mut kind, data.as_mut_ptr().cast(), &mut data_len) };
                 if status == 259 { break; } // ERROR_NO_MORE_ITEMS
-                if status == 0 && kind == 1 && text(&data[..(data_len as usize / 2).min(data.len())]).starts_with(&format!("{CHROMIUM_ID};")) {
+                if status == 0 && kind == 1 && text(&data[..(data_len as usize / 2).min(data.len())]).starts_with(&format!("{id};")) {
                     found = true;
                     break;
                 }

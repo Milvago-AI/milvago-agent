@@ -48,6 +48,7 @@ use std::time::{Duration, Instant};
 
 /// Maximum supported admission budget; the store keeps independent read headroom.
 pub(crate) const MAX_QUEUE_SIZE_MB: usize = 128;
+pub(crate) const MAX_QUEUE_EVENTS: usize = 100_000;
 
 /// Certificate files are a handful of PEM blocks. Anything larger is a mistake or an
 /// attempt to make the agent read something it should not.
@@ -434,7 +435,7 @@ pub fn load(state: &Path) -> Config {
     if document.logging.retained_files > 20 {
         return Config::with("logging.retained_files must be 20 or fewer");
     }
-    if !(1..=100_000).contains(&document.queue.max_events) {
+    if !(1..=MAX_QUEUE_EVENTS).contains(&document.queue.max_events) {
         return Config::with("queue.max_events must be between 1 and 100000");
     }
     if !(1..=MAX_QUEUE_SIZE_MB).contains(&document.queue.max_size_mb) {

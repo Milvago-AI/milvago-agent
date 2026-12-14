@@ -199,6 +199,8 @@ mod tests {
     #[test]
     fn completion_growth_refuses_the_principal_share_and_preserves_custody() {
         let mut state=State::default();let a="sid:S-1-5-21-1000";
+        // Restore the empty store before admission so this row is still mutable.
+        crate::shadow_delivery::restore(&mut state).unwrap();
         for _ in 0..MAX_EVENTS {
             let mut event=row("synthetic");event.prompt=Some("x".repeat(32*1024));
             let id=event.id;state.shadow_queue.push(event);
@@ -227,6 +229,8 @@ mod tests {
     #[test]
     fn completion_growth_cannot_exceed_the_global_queue_budget() {
         let mut state=State::default();
+        // Restore the empty store before admission so this row is still mutable.
+        crate::shadow_delivery::restore(&mut state).unwrap();
         let id=admit(&mut state,"sid:S-1-5-21-1000","synthetic").unwrap();
         // An inert preexisting legacy row supplies deterministic global occupancy;
         // this fixture exercises local admission only, never network validation.

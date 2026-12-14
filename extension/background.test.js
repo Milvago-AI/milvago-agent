@@ -150,3 +150,64 @@ test('a closed popup refresh response cannot reject the worker or revoke a live 
  assert.equal(storage.status?.connected,true,'a closed popup is not an authorization failure');
  // node:test also fails this case if the rejected response escapes as unhandledRejection.
 });
+
+
+test('the managed submit persists and signs one capture contract through its final receipt',async t=>{
+ t.after(()=>{delete globalThis.chrome;});
+ let active=structuredClone(policy);active.config.ingestion={fact_identity:2};
+ const storage={};let listener;
+ const fact=id=>id.slice(0,14)+'8'+id.slice(15);
+ const bridge=managedBridge({
+  ...policyHandlers,browser_policy:()=>({online:true,policy:active}),
+  browser_submit:req=>{
+   assert.equal(storage.detectorPending[0].id,req.delivery_id);
+   assert.equal(storage.detectorPending[0].delivery_format,req.delivery_format);
+   return {ok:true,action:'observe',text:req.text,recording_required:true,durable:true,delivery_id:req.delivery_id,id:fact(req.delivery_id)};
+  },
+  browser_event:req=>({ok:true,durable:true,delivery_id:req.delivery_id,id:fact(req.delivery_id)}),
+ });
+ globalThis.chrome=fakeChrome(bridge,storage,{onMessage:fn=>{listener=fn;}});
+ await import('./background.js?case=temporal-capture-contract');await settled(storage);
+ assert.equal(storage.status?.connected,true);
+ const send=(message,sender={frameId:0,tab:{id:1},documentId:'synthetic-document',url:'https://chatgpt.com/'})=>new Promise(resolve=>listener(message,sender,resolve));
+ const submit={type:'submit',text:'synthetic hidden prompt',upload:false,event:{kind:'prompt',action:'observed',characters:23,labels:[],url:'https://chatgpt.com/'}};
+ const reply=await send(submit);assert.equal(reply.ok,true);assert.equal(reply.delivery_format,2);
+ const request=bridge.calls.find(call=>call.op==='browser_submit').message;
+ assert.equal(request.delivery_format,2);assert.match(request.delivery_id,/^[0-9a-f]{8}-[0-9a-f]{4}-7/);
+ assert.equal(reply.delivery_id,request.delivery_id);assert.deepEqual(storage.detectorPending,[]);
+ await send({type:'event',delivery_format:1,event:{kind:'response',action:'observed',characters:2}});
+ const observed=bridge.calls.find(call=>call.op==='browser_event').message;
+ assert.equal(observed.delivery_format,2,'the broker bridge lost the runtime-owned format');
+ active=structuredClone(active);delete active.config.ingestion;
+ assert.equal((await send({type:'refresh'},{})).ok,true);
+ const legacy=await send(submit);assert.equal(legacy.ok,true);assert.equal(legacy.delivery_format,undefined);
+ const last=bridge.calls.filter(call=>call.op==='browser_submit').at(-1).message;
+ assert.equal(last.delivery_format,undefined,'withdrawn negotiation was applied to a new capture');
+ assert.notEqual(last.delivery_id,request.delivery_id);
+ assert.equal(JSON.stringify(storage).includes('synthetic hidden prompt'),false);
+});
+
+
+test('the managed bridge consumes a signed terminal rejection without resending or completing the capture',async t=>{
+ t.after(()=>{delete globalThis.chrome;});
+ const active=structuredClone(policy);active.config.ingestion={fact_identity:2};
+ const storage={};let listener;
+ const bridge=managedBridge({
+  ...policyHandlers,browser_policy:()=>({online:true,policy:active}),
+  browser_event:()=>({ok:false,reason:'synthetic transfer pending'}),
+  browser_receipt:req=>({ok:true,durable:false,id:req.delivery_id.slice(0,14)+'8'+req.delivery_id.slice(15),delivery_id:req.delivery_id,delivery_format:2,rejected:'identity_conflict'}),
+ });
+ globalThis.chrome=fakeChrome(bridge,storage,{onMessage:fn=>{listener=fn;}});
+ await import('./background.js?case=terminal-identity-rejection');await settled(storage);
+ assert.equal(storage.status?.connected,true);
+ const send=(message,sender={frameId:0,tab:{id:1},documentId:'synthetic-terminal-document',url:'https://chatgpt.com/'})=>new Promise(resolve=>listener(message,sender,resolve));
+ assert.equal((await send({type:'event',event:{kind:'response',action:'observed',characters:2}})).ok,false);
+ assert.equal(storage.detectorPending.length,1);assert.equal(storage.detectorPending[0].delivery_format,2);
+ assert.equal((await send({type:'refresh'},{})).ok,true);
+ assert.deepEqual(storage.detectorPending,[]);
+ assert.equal(bridge.calls.filter(call=>call.op==='browser_event').length,1);
+ assert.equal(bridge.calls.filter(call=>call.op==='browser_complete').length,0);
+ assert.equal(bridge.calls.filter(call=>call.op==='browser_receipt').length,1);
+ assert.equal(storage.detectorHealth.diagnostics.pending_dropped,1);
+ assert.equal(storage.detectorHealth.diagnostics.last_error,'broker_identity_conflict');
+});

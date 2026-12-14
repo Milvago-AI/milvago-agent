@@ -199,7 +199,7 @@
  // from here. detection.js and detection-runtime.js keep their own literal: some
  // tests there replace globalThis.MilvagoAdapters with a partial stub (without this
  // key) on code paths that would otherwise reach it, which would make them fail.
- const RECEIPT_ID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-58][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+ const RECEIPT_ID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-578][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
  const factoryAdapters=adapters.map(a=>({...a})),factoryAliases={...aliases};
  function applyCatalog(content){

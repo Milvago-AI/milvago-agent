@@ -109,7 +109,7 @@ export function detectionRuntime(api,bridge,tool,getPolicy,waitPolicy=async()=>g
   const time=new Date(at).toISOString();if(!health.start){health.start=time;health.authority=authority;health.revision=observedRevision;health.state=observedState;}health.end=time;
  }
  async function count(id,key,observedRevision,observedState,authority){if(observedRevision===undefined){observedRevision=revision;}if(observedState===undefined){observedState=catalogState;}const at=Date.now();if(authority===undefined){authority=await currentAuthority(api);}return change(()=>{observe(at,observedRevision,observedState,authority);if(!health.providers[id]&&Object.keys(health.providers).length>=128){throw new Error('detector health providers full');}const row=health.providers[id]||={provider:id,navigations:0,prompts_network:0,prompts_dom:0,responses_dom:0,candidates:0};row[key]=Math.min(1e6,row[key]+1);});}
- const receiptID=value=>typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-58][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+ const receiptID=value=>typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-578][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 
  function metadata(event){
   // This is the only persistent event projection in the browser. Neither content,
@@ -131,9 +131,16 @@ export function detectionRuntime(api,bridge,tool,getPolicy,waitPolicy=async()=>g
  // on the wire. They are handed over here, against the event the agent already holds,
  // and never as a second event: the anti-duplicate rule of the fusion is untouched.
 
- async function replayReceipt(delivery_id,submission,authority,observed){
+ async function replayReceipt(delivery_id,submission,authority,observed,deliveryFormat){
   const receipt=await bridge({op:'event_receipt',tool,delivery_id,authority});
   if(receipt?.ok!==true||receipt.delivery_id!==delivery_id){throw new Error('Receipt lookup rejected');}
+  if(receipt.rejected!==undefined){
+   if(receipt.rejected!=='identity_conflict'||deliveryFormat!==2||receipt.delivery_format!==2||receipt.durable!==false
+    ||typeof receipt.id!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(receipt.id)
+    ||receipt.id.slice(0,14)!==delivery_id.slice(0,14)){throw new Error('Invalid terminal receipt');}
+   await requireAuthority(authority);
+   return receipt;
+  }
   if(receipt.durable===true){
    if(!receiptID(receipt.id)){throw new Error('Receipt identity absent');}
    // Completion is attempted once and is never queued: browser storage only holds
@@ -145,22 +152,25 @@ export function detectionRuntime(api,bridge,tool,getPolicy,waitPolicy=async()=>g
   if(receipt.durable!==false){throw new Error('Receipt state absent');}
   return submission?receipt:null;
  }
- async function deliver(event,delivery_id,retry,submission,authority,observed){
+ async function deliver(event,delivery_id,retry,submission,authority,observed,deliveryFormat){
   await requireAuthority(authority);
   if(retry&&authority===null){throw new Error('Legacy replay unavailable');}
-  if(retry){const receipt=await replayReceipt(delivery_id,submission,authority,observed);if(receipt){return receipt;}}
-  const result=await bridge({op:'event_v2',tool,event,delivery_id,authority});
-  if(result?.ok!==true||!receiptID(result.id)){throw new Error('Event delivery receipt absent');}
+  if(retry){const receipt=await replayReceipt(delivery_id,submission,authority,observed,deliveryFormat);if(receipt){return receipt;}}
+  const result=await bridge({op:'event_v2',tool,event,delivery_id,authority,...(deliveryFormat===2?{delivery_format:2}:{})});
+  if(result?.ok!==true||!receiptID(result.id)||result.rejected!==undefined){throw new Error('Event delivery receipt absent');}
   return result;
  }
- const fusion=new Fusion(deliver,()=>Date.now(),async entries=>{
+ const fusion=new Fusion(deliver,()=>Date.now(),async (entries,outcome)=>{
   const pending=entries.map(entry=>({...entry,event:metadata(entry.event)}));
   if(new TextEncoder().encode(JSON.stringify(pending)).length>1024*1024){throw new Error('Pending detection metadata full');}
-  await api.storage.local.set({detectorPending:pending});
- });
+  if(outcome?.rejected===true){
+   // Record a local terminal disposition in the same write that removes its capture.
+   await change(()=>{const count=Number.isSafeInteger(diagnostics.pending_dropped)&&diagnostics.pending_dropped>=0?diagnostics.pending_dropped:0;diagnostics.pending_dropped=Math.min(1e6,count+1);diagnostics.last_error='broker_identity_conflict';},{detectorPending:pending});
+  }else {await api.storage.local.set({detectorPending:pending});}
+ },authority=>authority!==null&&getPolicy()?.config.ingestion?.fact_identity===2?2:undefined);
  const pendingReady=(async()=>{const stored=await api.storage.local.get('detectorPending');let entries=stored.detectorPending||[];
   const unbound=entries.filter(entry=>!validAuthority(entry?.authority));if(unbound.length){entries=entries.filter(entry=>validAuthority(entry?.authority));await change(()=>{diagnostics.pending_dropped=(diagnostics.pending_dropped||0)+unbound.length;diagnostics.last_error='unbound_pending_authority';},{detectorPending:entries});}
-  for(const entry of entries){if(Object.keys(entry).some(key=>!['id','event','identity','source','at','attempted','submission','authority'].includes(key))){throw new Error('Unexpected pending detection field');}const clean=metadata(entry.event);if(Object.keys(entry.event).length!==Object.keys(clean).length||Object.keys(clean).some(key=>JSON.stringify(clean[key])!==JSON.stringify(entry.event[key]))){throw new Error('Pending detection contains undeclared data');}}
+  for(const entry of entries){if(Object.keys(entry).some(key=>!['id','event','identity','source','at','attempted','submission','authority','delivery_format'].includes(key))){throw new Error('Unexpected pending detection field');}const clean=metadata(entry.event);if(Object.keys(entry.event).length!==Object.keys(clean).length||Object.keys(clean).some(key=>JSON.stringify(clean[key])!==JSON.stringify(entry.event[key]))){throw new Error('Pending detection contains undeclared data');}}
   fusion.restore(entries);
  })();
  // Keep a read failure observable by every operation without an unhandled task.
@@ -276,7 +286,7 @@ export function detectionRuntime(api,bridge,tool,getPolicy,waitPolicy=async()=>g
   const paired=event.kind==='prompt'&&event.action==='observed'&&digest&&catalog?.providers.some(p=>p.id===id&&p.network.length);
   const captureId=input?.capture_id;
   if(captureId!==undefined&&!receiptID(captureId)){throw new Error('Invalid capture identity');}
-  const delivery_id=await fusion.add(event,senderIdentity(sender),digest,'dom',!paired,authority,captureId);
+  const delivery_id=await fusion.add(event,senderIdentity(sender),digest,'dom',!paired,authority,captureId,input?.delivery_format);
   schedule();return {ok:true,delivery_id};
  }
  async function resumeNetworkReceipt(event,hit,entry,provider,labelled){
@@ -290,7 +300,7 @@ export function detectionRuntime(api,bridge,tool,getPolicy,waitPolicy=async()=>g
   // completion cannot add (it never revises a record): kept as its own prompt of the same exchange, never lost.
   if(labelled&&receipt.chip===true&&receiptID(receipt.correlation_id)){event.correlation_id=receipt.correlation_id;return false;}
   if(!validAuthority(receipt.authority)){throw new Error('Document receipt authority unavailable');}
-  await fusion.resume(event,identity(entry.details,provider.id),receipt.delivery_id,receipt.authority);
+  await fusion.resume(event,identity(entry.details,provider.id),receipt.delivery_id,receipt.authority,receipt.delivery_format);
   return true;
  }
  function networkEvent(hit,provider,policy,entry){
@@ -475,5 +485,5 @@ export function detectionRuntime(api,bridge,tool,getPolicy,waitPolicy=async()=>g
   });presenceSerial=operation.catch(()=>{});
  }
  api.webRequest?.onErrorOccurred?.addListener(d=>{requests.get(d.requestId)?.headers(null);requests.delete(d.requestId);},{urls:['<all_urls>']});}catch{catalogState='missing';}
- return {refresh,dom,prepareSubmit,confirmSubmit,releaseSubmit,replay,catalog:()=>catalog};
+ return {refresh,dom,prepareSubmit,deliveryFormat:id=>fusion.deliveryFormat(id),confirmSubmit,releaseSubmit,replay,catalog:()=>catalog};
 }
