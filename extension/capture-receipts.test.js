@@ -53,3 +53,19 @@ test('the document marker queue retains at most 128 receipt identities',async()=
  let count=0;const id=n=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0');
  const f=await fixture(msg=>({ok:true,action:'observe',text:msg.text,durable:true,recording_required:true,authority:'a'.repeat(64),delivery_id:id(++count)}));try{for(let n=0;n<129;n++){await f.submit();}assert.equal(f.submissions(),129);for(let n=2;n<=129;n++){assert.deepEqual(query(),{ok:true,delivery_id:id(n),authority:'a'.repeat(64)});}assert.deepEqual(query(),{ok:true,delivery_id:null});}finally{f.close()}
 });
+
+
+test('a durable UUIDv7 capture receipt permits exactly one submit and keeps its original identity',async()=>{
+ const receipt='017f22e2-79b0-7cc3-98c4-dc0c0c07398f';
+ const f=await fixture(msg=>({ok:true,action:'observe',text:msg.text,durable:true,recording_required:true,authority:'a'.repeat(64),delivery_id:receipt}));
+ try{await f.submit();assert.equal(f.submissions(),1);assert.deepEqual(query(),{ok:true,delivery_id:receipt,authority:'a'.repeat(64)});assert.deepEqual(query(),{ok:true,delivery_id:null});}
+ finally{f.close();}
+});
+
+
+test('document receipts carry the capture contract unchanged across a worker lookup',async()=>{
+ const receipt='017f22e2-79b0-7cc3-98c4-dc0c0c07398f';
+ const f=await fixture(msg=>({ok:true,action:'observe',text:msg.text,durable:true,recording_required:true,authority:'a'.repeat(64),delivery_id:receipt,delivery_format:2}));
+ try{await f.submit();assert.equal(f.submissions(),1);assert.deepEqual(query(),{ok:true,delivery_id:receipt,authority:'a'.repeat(64),delivery_format:2});assert.deepEqual(query(),{ok:true,delivery_id:null});}
+ finally{f.close();}
+});

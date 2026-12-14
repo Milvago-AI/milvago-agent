@@ -962,6 +962,7 @@ fn a_completion_fills_its_own_event_and_never_another_account_s() {
 #[test]
 fn the_agent_completes_a_queued_event_in_place_and_queues_the_rest() {
     let mut state = State::default();
+    crate::shadow_delivery::restore(&mut state).unwrap(); // Fresh admission, not an inherited uncertain row.
     let id = uuid::Uuid::new_v4();
     state.shadow_queue.push(
         serde_json::from_value(json!({"id":id,"kind":"prompt","occurred_at":Utc::now(),
@@ -1214,7 +1215,7 @@ fn real_native_completion_receiver_reports_recoverable_quota_refusal(){
     let(journal,_,envelope,authority)=prepared();let policy=shadow::verify(&envelope,&STANDARD.encode(authority.verifying_key().as_bytes()),1,Utc::now()).unwrap();
     let base=shadow::browser_event(&policy,journal.catalog_revision,json!({"kind":"prompt","provider":"chatgpt.com","source":"browser","tool":"chrome",
         "action":"observed","characters":1,"labels":[],"prompt":"synthetic"})).unwrap();
-    let mut state=State::default();let owner="sid:S-1-5-21-1000";
+    let mut state=State::default();crate::shadow_delivery::restore(&mut state).unwrap();let owner="sid:S-1-5-21-1000";
     for _ in 0..250{
         let mut row=base.clone();row.id=uuid::Uuid::new_v4();row.prompt=Some("x".repeat(32*1024));let id=row.id;state.shadow_queue.push(row);
         if crate::browser_queue_quota::claim(&mut state,id,owner.into()).is_err(){crate::browser_queue_quota::rollback(&mut state,id);break;}
@@ -1429,4 +1430,587 @@ fn production_portable_driver_never_applies_old_refusal_to_another_pin_or_genera
         let guard=slot.lock().unwrap();let current=guard.as_ref().unwrap();
         assert!(current.journal.cache.is_some());assert!(current.journal.armed);assert_eq!(current.journal.generation,generation);
     }
+}
+
+
+#[test]
+fn uuidv7_capture_intent_preserves_namespaced_fact_and_encrypted_ack() {
+    let (journal, _, envelope, signer) = prepared();
+    let public = STANDARD.encode(signer.verifying_key().as_bytes());
+    let policy = shadow::verify(&envelope, &public, 1, Utc::now()).unwrap();
+    let delivery = uuid::Uuid::parse_str("017f22e2-79b0-7cc3-98c4-dc0c0c07398f").unwrap();
+    let parsed = broker::parse(&event_for_principal("S-1-5-21-701", delivery, 3)).unwrap();
+    let mut queue = broker::Queue::default();
+    let fact = queue.admit(&journal, &policy, &parsed).unwrap();
+    assert_eq!(fact.get_version_num(), 8, "the existing principal-bound fact namespace must not be relabeled");
+    assert_eq!(queue.pending.len(), 1);
+    let original = queue.pending[0].event.clone();
+    assert_eq!(original.delivery_intent, Some(delivery));
+    let bytes = serde_json::to_vec(&queue).unwrap();
+    let mut reopened: broker::Queue = serde_json::from_slice(&bytes).unwrap();
+    reopened.validate().unwrap();
+    assert_eq!(reopened.admit(&journal, &policy, &parsed).unwrap(), fact);
+    assert_eq!(reopened.pending.len(), 1);
+    let different = broker::parse(&event_for_principal("S-1-5-21-702", delivery, 3)).unwrap();
+    assert_ne!(reopened.admit(&journal, &policy, &different).unwrap(), fact);
+    let changed = broker::parse(&event_for_principal("S-1-5-21-701", delivery, 4)).unwrap();
+    assert!(reopened.admit(&journal, &policy, &changed).is_err());
+
+    // Receipt eviction must not turn this capture into a different fact.
+    let mut evicted = serde_json::to_value(&reopened).unwrap();
+    evicted["pending"] = json!([]);
+    evicted["receipts"] = json!([]);
+    let mut evicted: broker::Queue = serde_json::from_value(evicted).unwrap();
+    evicted.validate().unwrap();
+    assert_eq!(evicted.admit(&journal, &policy, &parsed).unwrap(), fact);
+
+    let mut state = State { public_key: public, shadow_policy: Some(envelope), shadow_revision: 1,
+        detection: detection::Cache { revision: journal.catalog_revision, ..Default::default() }, ..Default::default() };
+    let installation = journal.pin.installation.clone();
+    let transfer = json!({"caller":{"system":true},"installation":installation,"sequence":1,"event":original});
+    assert_eq!(broker::receive(&mut state, &transfer).0.unwrap()["durable"], true);
+    let home = tempfile::tempdir().unwrap();
+    { let store = crate::Store::open(home.path()).unwrap(); store.save(&state).unwrap(); }
+    let wire = std::fs::read(home.path().join("state.bin")).unwrap();
+    assert!(!wire.windows(b"synthetic local text".len()).any(|part| part == b"synthetic local text"));
+    let mut restored = crate::Store::open(home.path()).unwrap().load().unwrap();
+    assert_eq!(broker::receive(&mut restored, &transfer).0.unwrap()["durable"], true);
+    assert_eq!(restored.shadow_queue.len(), 1);
+    assert_eq!(restored.shadow_queue[0].id, fact);
+    assert_eq!(restored.shadow_queue[0].delivery_intent, Some(delivery));
+    assert_eq!(restored.browser_broker_receipt.as_ref().unwrap().id, fact);
+}
+
+#[test]
+fn receipt_eviction_cannot_duplicate_pending_custody_or_unbind_its_payload() {
+    for delivery in [uuid::Uuid::new_v4(),crate::fact_identity::new(Utc::now()).unwrap(),
+        uuid::Uuid::parse_str("e368c4b5-0dc1-85dc-bdce-6bfe72582c13").unwrap()] {
+        let (journal,_,envelope,signer)=prepared();
+        let policy=shadow::verify(&envelope,&STANDARD.encode(signer.verifying_key().as_bytes()),1,Utc::now()).unwrap();
+        let sid="S-1-5-21-901";
+        let original=broker::parse(&event_for_principal(sid,delivery,3)).unwrap();
+        let mut queue=broker::Queue::default();
+        let fact=queue.admit(&journal,&policy,&original).unwrap();
+        // Use the actual health ring, rather than deleting the event's receipt.
+        for _ in 0..broker::PRINCIPAL_EVENTS {
+            let now=Utc::now();
+            let batch=json!({"id":uuid::Uuid::new_v4(),"tool":"chrome","extension_version":"1.0.0",
+                "catalog_revision":journal.catalog_revision,"catalog_state":"ok","window_start":now-Duration::minutes(1),"window_end":now,
+                "providers":[{"provider":"chatgpt","navigations":1,"prompts_network":0,"prompts_dom":0,"responses_dom":0,"candidates":0}],"candidates":[]});
+            let health=broker::parse(&wrapped_for_principal(json!({"protocol":broker::PROTOCOL,"op":"browser_health",
+                "challenge":STANDARD.encode([5u8;32]),"tool":"chrome","batch":batch}),sid)).unwrap();
+            queue.admit_health(&journal,&policy,&health).unwrap();
+        }
+        let stored=serde_json::to_value(&queue).unwrap();
+        assert!(!stored["receipts"].as_array().unwrap().iter().any(|receipt|receipt["id"]==fact.to_string()),"fixture did not evict the receipt");
+        let sequence=queue.sequence;
+        let before=serde_json::to_vec(&queue).unwrap();
+        assert!(queue.admit(&journal,&policy,&original).is_err(),"evicted payload evidence cannot authorize a new submit");
+        assert_eq!(queue.pending.len(),1,"receipt eviction duplicated a message still in custody");
+        assert_eq!(queue.sequence,sequence,"idempotent retry allocated another transfer sequence");
+        assert_eq!(serde_json::to_vec(&queue).unwrap(),before);
+        let lookup=broker::parse(&wrapped_for_principal(receipt_request(delivery),sid)).unwrap();
+        assert_eq!(queue.receipt(&journal,&lookup).unwrap()["durable"],true);
+        assert_eq!(queue.completed(&journal,&lookup).unwrap(),Some(fact));
+        let changed=broker::parse(&event_for_principal(sid,delivery,4)).unwrap();
+        assert!(queue.admit(&journal,&policy,&changed).is_err(),"an evicted receipt must not authorize another payload");
+        assert_eq!(serde_json::to_vec(&queue).unwrap(),before);
+        let mut reopened:broker::Queue=serde_json::from_slice(&before).unwrap();reopened.validate().unwrap();
+        assert!(reopened.admit(&journal,&policy,&original).is_err());
+        assert!(reopened.admit(&journal,&policy,&changed).is_err());
+        let other=broker::parse(&event_for_principal("S-1-5-21-902",delivery,3)).unwrap();
+        assert_ne!(reopened.admit(&journal,&policy,&other).unwrap(),fact);
+        assert_eq!(reopened.pending.len(),2);
+        let foreign_lookup=broker::parse(&wrapped_for_principal(receipt_request(delivery),"S-1-5-21-903")).unwrap();
+        assert_eq!(reopened.receipt(&journal,&foreign_lookup).unwrap()["durable"],false);
+    }
+}
+
+#[test]
+fn legacy_pending_without_payload_evidence_is_lookup_only_after_receipt_eviction() {
+    let (journal,_,envelope,signer)=prepared();
+    let policy=shadow::verify(&envelope,&STANDARD.encode(signer.verifying_key().as_bytes()),1,Utc::now()).unwrap();
+    let delivery=uuid::Uuid::new_v4();let sid="S-1-5-21-901";
+    let original=broker::parse(&event_for_principal(sid,delivery,3)).unwrap();
+    let mut queue=broker::Queue::default();let fact=queue.admit(&journal,&policy,&original).unwrap();
+    let mut legacy=serde_json::to_value(queue).unwrap();legacy["receipts"]=json!([]);
+    let mut queue:broker::Queue=serde_json::from_value(legacy.clone()).unwrap();queue.validate().unwrap();
+    let before=serde_json::to_vec(&queue).unwrap();
+    let lookup=broker::parse(&wrapped_for_principal(receipt_request(delivery),sid)).unwrap();
+    assert_eq!(queue.receipt(&journal,&lookup).unwrap()["durable"],true);
+    assert_eq!(queue.completed(&journal,&lookup).unwrap(),Some(fact));
+    assert!(queue.admit(&journal,&policy,&original).is_err(),"missing original payload evidence must not authorize a new submit");
+    assert_eq!(serde_json::to_vec(&queue).unwrap(),before);
+    legacy["pending"][0]["principal"]=json!("");
+    let unattributed:broker::Queue=serde_json::from_value(legacy).unwrap();unattributed.validate().unwrap();
+    assert_eq!(unattributed.receipt(&journal,&lookup).unwrap()["durable"],false,"unknown legacy principal acquired a receipt");
+}
+
+#[test]
+fn legacy_duplicate_handoff_keeps_first_fact_and_does_not_block_other_accounts() {
+    let (journal,_,envelope,signer)=prepared();
+    let public=STANDARD.encode(signer.verifying_key().as_bytes());
+    let policy=shadow::verify(&envelope,&public,1,Utc::now()).unwrap();
+    let mut queue=broker::Queue::default();
+    let first=broker::parse(&event_for_principal("S-1-5-21-901",uuid::Uuid::new_v4(),3)).unwrap();
+    let first_id=queue.admit(&journal,&policy,&first).unwrap();
+    let original=queue.pending[0].event.clone();
+    let mut state=State {public_key:public,shadow_policy:Some(envelope),shadow_revision:1,
+        detection:detection::Cache {revision:journal.catalog_revision,..Default::default()},..State::default()};
+    let installation=journal.pin.installation.clone();
+    let first_transfer=json!({"caller":{"system":true},"installation":installation,"sequence":1,
+        "quota_principal":"S-1-5-21-901","event":original});
+    assert_eq!(broker::receive(&mut state,&first_transfer).0.unwrap()["durable"],true);
+    let held=serde_json::to_value(&state.shadow_queue).unwrap();
+    let held_owners=serde_json::to_value(&state.browser_queue_owners).unwrap();
+    // This is the stale second entry the previous admission bug could create.
+    // The trusted SYSTEM transfer must never overwrite its already-held fact.
+    let mut duplicate=first_transfer.clone();duplicate["sequence"]=json!(2);
+    duplicate["event"]["occurred_at"]=json!(Utc::now());
+    duplicate["event"]["characters"]=json!(4);
+    duplicate["event"]["prompt"]=json!("synthetic changed legacy body");
+    let (reply,changed)=broker::receive(&mut state,&duplicate);
+    assert!(changed,"the advanced receipt must be saved before acknowledgement");
+    assert_eq!(reply.unwrap()["durable"],true,"an existing legacy duplicate blocked the shared FIFO");
+    assert_eq!(serde_json::to_value(&state.shadow_queue).unwrap(),held);
+    assert_eq!(serde_json::to_value(&state.browser_queue_owners).unwrap(),held_owners);
+    assert_eq!(state.browser_broker_receipt.as_ref().unwrap().sequence,2);
+    assert_eq!(state.browser_broker_receipt.as_ref().unwrap().id,first_id);
+    let home=tempfile::tempdir().unwrap();crate::Store::open(home.path()).unwrap().save(&state).unwrap();
+    let mut reopened=crate::Store::open(home.path()).unwrap().load().unwrap();
+    assert_eq!(broker::receive(&mut reopened,&duplicate).0.unwrap()["durable"],true);
+    assert_eq!(serde_json::to_value(&reopened.shadow_queue).unwrap(),held);
+    let other=broker::parse(&event_for_principal("S-1-5-21-902",uuid::Uuid::new_v4(),3)).unwrap();
+    let other_id=queue.admit(&journal,&policy,&other).unwrap();
+    let next=json!({"caller":{"system":true},"installation":installation,"sequence":3,
+        "quota_principal":"S-1-5-21-902","event":queue.pending[1].event});
+    assert_eq!(broker::receive(&mut reopened,&next).0.unwrap()["durable"],true);
+    assert_eq!(reopened.shadow_queue.len(),2);
+    assert_eq!(reopened.shadow_queue[0].id,first_id);assert_eq!(reopened.shadow_queue[1].id,other_id);
+    assert!(broker::receive(&mut reopened,&first_transfer).0.is_err(),"a completed older sequence was reopened");
+    let mut collision=next.clone();collision["event"]["id"]=json!(first_id);
+    assert!(broker::receive(&mut reopened,&collision).0.is_err(),"same-sequence identity collision was accepted");
+    let mut foreign=duplicate.clone();foreign["sequence"]=json!(4);foreign["installation"]=json!(uuid::Uuid::new_v4());
+    assert!(broker::receive(&mut reopened,&foreign).0.is_err());
+    let mut image=duplicate.clone();image["sequence"]=json!(4);
+    image["event"]["prompt"]=json!({"type":"image","bytes":[1,2,3]});
+    assert!(broker::receive(&mut reopened,&image).0.is_err(),"duplicate custody skipped event type validation");
+    assert_eq!(reopened.browser_broker_receipt.as_ref().unwrap().sequence,3);
+    let mut user=duplicate;user["caller"]["system"]=json!(false);
+    assert!(broker::receive(&mut reopened,&user).0.is_err());
+}
+
+
+#[test]
+fn temporal_browser_fact_requires_explicit_capture_contract() {
+    let (initial,keys,envelope,signer)=prepared();
+    let public=STANDARD.encode(signer.verifying_key().as_bytes());
+    let mut policy=shadow::verify(&envelope,&public,1,Utc::now()).unwrap();
+    policy.config["ingestion"]=json!({"delivery_intent":1,"fact_identity":2});
+    let envelope=signed(&signer,&policy);
+    let mut journal=cache::Journal::new(initial.pin.clone()).unwrap();
+    cache::prepare(&mut journal,&keys,&envelope,&catalog(&signer)).unwrap();
+    let token=crate::fact_identity::new(Utc::now()).unwrap();
+    let mut body:Value=serde_json::from_slice(&STANDARD.decode(event_request(token,3)["body"].as_str().unwrap()).unwrap()).unwrap();
+    body["delivery_format"]=json!(2);
+    let parsed=broker::parse(&wrapped(body.clone()));
+    assert!(parsed.is_ok(),"explicit temporal capture contract must be understood");
+    let parsed=parsed.unwrap();
+    let mut queue=broker::Queue::default();
+    let id=queue.admit(&journal,&policy,&parsed).unwrap();
+    assert_eq!(id.get_version(),Some(uuid::Version::Custom));
+    assert_eq!(&id.as_bytes()[..6],&token.as_bytes()[..6],"fact identity lost the original intent timestamp");
+    assert_eq!(serde_json::to_value(&queue.pending[0].event).unwrap()["delivery_format"],2);
+    assert_eq!(queue.admit(&journal,&policy,&parsed).unwrap(),id);
+    let lookup=broker::parse(&wrapped(receipt_request(token))).unwrap();
+    assert_eq!(queue.receipt(&journal,&lookup).unwrap()["id"],id.to_string());
+    let mut stored=serde_json::to_value(&queue).unwrap();stored["receipts"]=json!([]);
+    let mut reopened:broker::Queue=serde_json::from_value(stored).unwrap();
+    assert_eq!(reopened.receipt(&journal,&lookup).unwrap()["id"],id.to_string());
+    assert_eq!(reopened.completed(&journal,&lookup).unwrap(),Some(id));
+    assert!(reopened.admit(&journal,&policy,&parsed).is_err());
+    body.as_object_mut().unwrap().remove("delivery_format");
+    let legacy=broker::parse(&wrapped(body)).unwrap();
+    assert!(queue.admit(&journal,&policy,&legacy).is_err(),"a nonce changed its already-bound contract");
+    assert!(reopened.admit(&journal,&policy,&legacy).is_err(),"receipt eviction allowed contract substitution");
+    let mut old_policy=policy.clone();old_policy.config.as_object_mut().unwrap().remove("ingestion");
+    assert!(broker::Queue::default().admit(&journal,&old_policy,&parsed).is_err(),"new contract was admitted without server negotiation");
+    assert_eq!(queue.admit(&journal,&old_policy,&parsed).unwrap(),id,"withdrawn negotiation renamed existing custody");
+    assert_eq!(crate::native::browser_policy(&policy)["config"]["ingestion"],json!({"fact_identity":2}));
+    assert!(crate::native::browser_policy(&old_policy)["config"].get("ingestion").is_none());
+}
+
+
+#[test]
+fn temporal_browser_fact_rejects_format_spoofs_and_keeps_principal_namespace() {
+    let (initial,keys,envelope,signer)=prepared();
+    let public=STANDARD.encode(signer.verifying_key().as_bytes());
+    let mut policy=shadow::verify(&envelope,&public,1,Utc::now()).unwrap();
+    policy.config["ingestion"]=json!({"fact_identity":2});
+    let envelope=signed(&signer,&policy);
+    let mut journal=cache::Journal::new(initial.pin.clone()).unwrap();
+    cache::prepare(&mut journal,&keys,&envelope,&catalog(&signer)).unwrap();
+    let token=uuid::Uuid::parse_str("017f22e2-79b0-7cc3-98c4-dc0c0c07398f").unwrap();
+    let original:Value=serde_json::from_slice(&STANDARD.decode(event_request(token,3)["body"].as_str().unwrap()).unwrap()).unwrap();
+    for bad in [Value::Null,json!(0),json!(1),json!(3),json!("2"),json!([]),json!({"image":"synthetic"})] {
+        let mut body=original.clone();body["delivery_format"]=bad;
+        assert!(broker::parse(&wrapped(body)).is_err());
+    }
+    for raw in [token.to_string().to_uppercase(),uuid::Uuid::new_v4().to_string()] {
+        let mut body=original.clone();body["delivery_format"]=json!(2);body["delivery_id"]=json!(raw);
+        assert!(broker::parse(&wrapped(body)).is_err());
+    }
+    let mut body=original;body["delivery_format"]=json!(2);
+    let parsed=broker::parse(&wrapped(body.clone())).unwrap();
+    let mut queue=broker::Queue::default();let first=queue.admit(&journal,&policy,&parsed).unwrap();
+    let mut other=wrapped(body.clone());other["caller"]["sid"]=json!("S-1-5-21-901");
+    let other=broker::parse(&other).unwrap();
+    assert_ne!(queue.admit(&journal,&policy,&other).unwrap(),first);
+    let mut other_installation=journal.clone();other_installation.pin.installation=uuid::Uuid::new_v4().to_string();
+    assert_ne!(broker::Queue::default().admit(&other_installation,&policy,&parsed).unwrap(),first);
+    let mut forged=body["event"].clone();forged["delivery_format"]=json!(2);
+    assert!(shadow::browser_event(&policy,journal.catalog_revision,forged).is_err());
+    let mut invalid=queue.pending[0].event.clone();invalid.id=uuid::Uuid::new_v4();assert!(!invalid.delivery_intent_valid());
+    invalid=queue.pending[0].event.clone();invalid.delivery_intent=None;assert!(!invalid.delivery_intent_valid());
+    invalid=queue.pending[0].event.clone();invalid.delivery_format=Some(1);assert!(!invalid.delivery_intent_valid());
+    invalid=queue.pending[0].event.clone();let mut raw=*first.as_bytes();raw[0]^=1;invalid.id=uuid::Uuid::from_bytes(raw);assert!(!invalid.delivery_intent_valid());
+}
+
+#[test]
+fn temporal_browser_fact_survives_system_handoff_without_losing_its_contract() {
+    let (initial,keys,envelope,signer)=prepared();
+    let public=STANDARD.encode(signer.verifying_key().as_bytes());
+    let mut policy=shadow::verify(&envelope,&public,1,Utc::now()).unwrap();
+    policy.config["ingestion"]=json!({"fact_identity":2});
+    let envelope=signed(&signer,&policy);
+    let mut journal=cache::Journal::new(initial.pin.clone()).unwrap();
+    cache::prepare(&mut journal,&keys,&envelope,&catalog(&signer)).unwrap();
+    let token=crate::fact_identity::new(Utc::now()).unwrap();
+    let mut body:Value=serde_json::from_slice(&STANDARD.decode(event_request(token,3)["body"].as_str().unwrap()).unwrap()).unwrap();body["delivery_format"]=json!(2);
+    let parsed=broker::parse(&wrapped(body)).unwrap();let mut queue=broker::Queue::default();
+    let fact=queue.admit(&journal,&policy,&parsed).unwrap();
+    let mut state=State {public_key:public,shadow_policy:Some(envelope),shadow_revision:1,
+        detection:detection::Cache {revision:journal.catalog_revision,..Default::default()},..State::default()};
+    let request=json!({"caller":{"system":true},"installation":journal.pin.installation,"sequence":1,
+        "quota_principal":parsed.principal,"event":queue.pending[0].event});
+    let (reply,changed)=broker::receive(&mut state,&request);assert!(changed);assert_eq!(reply.unwrap()["durable"],true);
+    assert_eq!(state.shadow_queue.len(),1);assert_eq!(state.shadow_queue[0].id,fact);
+    assert_eq!(state.shadow_queue[0].delivery_intent,Some(token));assert_eq!(state.shadow_queue[0].delivery_format,Some(2));
+    assert!(state.shadow_queue[0].delivery_intent_valid());
+    let home=tempfile::tempdir().unwrap();crate::Store::open(home.path()).unwrap().save(&state).unwrap();
+    let mut reopened=crate::Store::open(home.path()).unwrap().load().unwrap();
+    assert_eq!(broker::receive(&mut reopened,&request).0.unwrap()["durable"],true);assert_eq!(reopened.shadow_queue.len(),1);
+    let mut bad=request.clone();bad["sequence"]=json!(2);bad["event"]["delivery_intent"]=json!(crate::fact_identity::new(Utc::now()+Duration::days(1)).unwrap());
+    assert!(broker::receive(&mut reopened,&bad).0.is_err());assert_eq!(reopened.browser_broker_receipt.as_ref().unwrap().sequence,1);
+
+    let mut intent=*token.as_bytes();intent[15]^=1;
+    let mut wrong=request.clone();wrong["event"]["delivery_intent"]=json!(uuid::Uuid::from_bytes(intent));
+    assert!(broker::receive(&mut reopened,&wrong).0.is_err(),"same-sequence ACK accepted another temporal capture");
+    wrong["sequence"]=json!(2);
+    let mut fork:State=serde_json::from_value(serde_json::to_value(&reopened).unwrap()).unwrap();
+    assert_eq!(broker::receive(&mut fork,&wrong).0.unwrap()["rejected"],"identity_conflict");
+    wrong=request.clone();wrong["sequence"]=json!(2);wrong["quota_principal"]=json!("S-1-5-21-901");
+    let mut fork:State=serde_json::from_value(serde_json::to_value(&reopened).unwrap()).unwrap();
+    assert_eq!(broker::receive(&mut fork,&wrong).0.unwrap()["rejected"],"identity_conflict");
+    assert_eq!(reopened.browser_broker_receipt.as_ref().unwrap().sequence,1);
+    reopened.shadow_queue.clear();reopened.browser_queue_owners.clear();
+    crate::Store::open(home.path()).unwrap().save(&reopened).unwrap();
+    let mut drained=crate::Store::open(home.path()).unwrap().load().unwrap();
+    wrong=request.clone();wrong["event"]["delivery_intent"]=json!(uuid::Uuid::from_bytes(intent));
+    assert!(broker::receive(&mut drained,&wrong).0.is_err(),"drained custody forgot the last temporal receipt binding");
+    assert_eq!(broker::receive(&mut drained,&request).0.unwrap()["durable"],true);
+}
+
+
+#[test]
+fn temporal_browser_fact_collision_never_crosses_pending_principal_custody() {
+    let (initial,keys,envelope,signer)=prepared();let public=STANDARD.encode(signer.verifying_key().as_bytes());
+    let mut policy=shadow::verify(&envelope,&public,1,Utc::now()).unwrap();policy.config["ingestion"]=json!({"fact_identity":2});
+    let mut journal=cache::Journal::new(initial.pin.clone()).unwrap();cache::prepare(&mut journal,&keys,&signed(&signer,&policy),&catalog(&signer)).unwrap();
+    let token=crate::fact_identity::new(Utc::now()).unwrap();
+    let mut body:Value=serde_json::from_slice(&STANDARD.decode(event_request(token,3)["body"].as_str().unwrap()).unwrap()).unwrap();body["delivery_format"]=json!(2);
+    let parsed=broker::parse(&wrapped(body)).unwrap();let mut queue=broker::Queue::default();queue.admit(&journal,&policy,&parsed).unwrap();
+    let mut stored=serde_json::to_value(&queue).unwrap();stored["receipts"]=json!([]);
+    // Inject the minimum representation of a digest collision; finding a real
+    // collision is neither a requirement nor an assertion of this regression.
+    stored["pending"][0]["principal"]=json!("S-1-5-21-901");
+    let mut queue:broker::Queue=serde_json::from_value(stored).unwrap();queue.validate().unwrap();let before=serde_json::to_vec(&queue).unwrap();
+    assert!(queue.admit(&journal,&policy,&parsed).is_err(),"an occupied fact identity was reused across principals");
+    assert_eq!(serde_json::to_vec(&queue).unwrap(),before);
+}
+
+
+#[test]
+fn temporal_browser_fact_has_a_fixed_vendor_vector_and_unchanged_legacy_vector() {
+    let (initial,keys,envelope,signer)=prepared();let public=STANDARD.encode(signer.verifying_key().as_bytes());
+    let mut policy=shadow::verify(&envelope,&public,1,Utc::now()).unwrap();policy.config["ingestion"]=json!({"fact_identity":2});
+    let mut pin=initial.pin.clone();pin.installation="00000000-0000-4000-8000-000000000010".into();
+    let mut journal=cache::Journal::new(pin).unwrap();cache::prepare(&mut journal,&keys,&signed(&signer,&policy),&catalog(&signer)).unwrap();
+    let token=uuid::Uuid::parse_str("017f22e2-79b0-7cc3-98c4-dc0c0c07398f").unwrap();
+    let mut body:Value=serde_json::from_slice(&STANDARD.decode(event_request(token,3)["body"].as_str().unwrap()).unwrap()).unwrap();
+    let legacy=broker::parse(&wrapped(body.clone())).unwrap();
+    assert_eq!(broker::Queue::default().admit(&journal,&policy,&legacy).unwrap().to_string(),"f2f71c53-faae-875d-8896-f21ddad15803");
+    body["delivery_format"]=json!(2);let temporal=broker::parse(&wrapped(body)).unwrap();
+    assert_eq!(broker::Queue::default().admit(&journal,&policy,&temporal).unwrap().to_string(),"017f22e2-79b0-8c91-b186-d51e6de66fa0");
+    // This finite vector checks framing/determinism, not a proof of collision freedom.
+    let mut ids=std::collections::HashSet::new();
+    for index in 0..64u64 {
+        let mut raw=*token.as_bytes();raw[10..].copy_from_slice(&index.to_be_bytes()[2..]);let delivery=uuid::Uuid::from_bytes(raw);
+        for sid in ["S-1-5-21-901","S-1-5-21-902"] {
+            let mut request:Value=serde_json::from_slice(&STANDARD.decode(event_request(delivery,3)["body"].as_str().unwrap()).unwrap()).unwrap();request["delivery_format"]=json!(2);
+            let parsed=broker::parse(&wrapped_for_principal(request,sid)).unwrap();
+            let id=broker::Queue::default().admit(&journal,&policy,&parsed).unwrap();
+            assert_eq!(&id.as_bytes()[..6],&token.as_bytes()[..6]);assert!(ids.insert(id));
+        }
+    }
+}
+
+
+#[test]
+fn temporal_pending_lookup_never_confuses_a_colliding_capture_intent() {
+    let (initial,keys,envelope,signer)=prepared();let public=STANDARD.encode(signer.verifying_key().as_bytes());
+    let mut policy=shadow::verify(&envelope,&public,1,Utc::now()).unwrap();policy.config["ingestion"]=json!({"fact_identity":2});
+    let mut journal=cache::Journal::new(initial.pin.clone()).unwrap();cache::prepare(&mut journal,&keys,&signed(&signer,&policy),&catalog(&signer)).unwrap();
+    let token=crate::fact_identity::new(Utc::now()).unwrap();
+    let mut body:Value=serde_json::from_slice(&STANDARD.decode(event_request(token,3)["body"].as_str().unwrap()).unwrap()).unwrap();body["delivery_format"]=json!(2);
+    let parsed=broker::parse(&wrapped(body)).unwrap();let mut queue=broker::Queue::default();queue.admit(&journal,&policy,&parsed).unwrap();
+    let mut stored=serde_json::to_value(&queue).unwrap();stored["receipts"]=json!([]);
+    // Model the minimum result of a digest collision, without claiming to find
+    // one: the same fact ID stands for a different intent under the same account.
+    let mut raw=*token.as_bytes();raw[15]^=1;
+    stored["pending"][0]["event"]["delivery_intent"]=json!(uuid::Uuid::from_bytes(raw));
+    let mut queue:broker::Queue=serde_json::from_value(stored).unwrap();queue.validate().unwrap();let before=serde_json::to_vec(&queue).unwrap();
+    let lookup=broker::parse(&wrapped(receipt_request(token))).unwrap();
+    assert_eq!(queue.receipt(&journal,&lookup).unwrap()["durable"],false,"a colliding capture claimed another intent's custody");
+    assert_eq!(queue.completed(&journal,&lookup).unwrap(),None);
+    assert!(queue.admit(&journal,&policy,&parsed).is_err(),"lookup refusal must not permit reusing an occupied fact ID");
+    assert_eq!(serde_json::to_vec(&queue).unwrap(),before);
+}
+
+
+#[test]
+fn temporal_collision_has_a_durable_rejected_outcome_and_other_principals_continue() {
+    let (initial,keys,envelope,signer)=prepared();let public=STANDARD.encode(signer.verifying_key().as_bytes());
+    let mut policy=shadow::verify(&envelope,&public,1,Utc::now()).unwrap();policy.config["ingestion"]=json!({"fact_identity":2});
+    let envelope=signed(&signer,&policy);let mut journal=cache::Journal::new(initial.pin.clone()).unwrap();
+    cache::prepare(&mut journal,&keys,&envelope,&catalog(&signer)).unwrap();
+    let token=crate::fact_identity::new(Utc::now()).unwrap();
+    let mut body:Value=serde_json::from_slice(&STANDARD.decode(event_request(token,3)["body"].as_str().unwrap()).unwrap()).unwrap();body["delivery_format"]=json!(2);
+    let parsed=broker::parse(&wrapped(body)).unwrap();let mut queue=broker::Queue::default();let first=queue.admit(&journal,&policy,&parsed).unwrap();
+    let home=tempfile::tempdir().unwrap();let state=State {public_key:public,shadow_policy:Some(envelope),shadow_revision:1,
+        detection:detection::Cache {revision:journal.catalog_revision,..Default::default()},..State::default()};
+    crate::Store::open(home.path()).unwrap().save(&state).unwrap();
+    let packet=json!({"op":"broker_event","caller":{"system":true},"installation":journal.pin.installation,"sequence":1,
+        "quota_principal":parsed.principal,"event":queue.pending[0].event});
+    assert_eq!(crate::native::native_message(home.path(),packet.clone()).unwrap()["durable"],true);
+    let original=crate::Store::open(home.path()).unwrap().load().unwrap();
+    let facts=serde_json::to_value(&original.shadow_queue).unwrap();let owners=serde_json::to_value(&original.browser_queue_owners).unwrap();
+    // Inject the minimum representation of a collision, not a cryptographic search.
+    let mut bytes=*token.as_bytes();bytes[15]^=1;let other_intent=uuid::Uuid::from_bytes(bytes);
+    let mut collision=packet.clone();collision["sequence"]=json!(2);collision["event"]["delivery_intent"]=json!(other_intent);
+    collision["quota_principal"]=json!("S-1-5-21-901");
+    let terminal=crate::native::native_message(home.path(),collision.clone());
+    assert!(terminal.is_ok(),"a permanent collision blocked the shared transfer FIFO");
+    let terminal=terminal.unwrap();assert_eq!(terminal["ok"],false,"a rejected capture was presented as an accepted event");
+    assert_eq!(terminal["durable"],true);assert_eq!(terminal["rejected"],"identity_conflict");assert_eq!(terminal["id"],first.to_string());
+    assert_eq!(terminal["installation"],journal.pin.installation);assert_eq!(terminal["sequence"],2);assert_eq!(terminal["delivery_intent"],other_intent.to_string());
+    let reopened=crate::Store::open(home.path()).unwrap().load().unwrap();
+    assert_eq!(serde_json::to_value(&reopened.shadow_queue).unwrap(),facts);assert_eq!(serde_json::to_value(&reopened.browser_queue_owners).unwrap(),owners);
+    assert_eq!(reopened.browser_broker_receipt.as_ref().unwrap().sequence,2);
+    assert_eq!(crate::native::native_message(home.path(),collision.clone()).unwrap(),terminal,"lost reject ACK changed after encrypted reopen");
+    let mut changed=collision;changed["event"]["delivery_intent"]=json!(token);
+    assert!(crate::native::native_message(home.path(),changed).is_err(),"same-sequence rejection could be rebound to another intent");
+    let next=broker::parse(&event_for_principal("S-1-5-21-902",uuid::Uuid::new_v4(),3)).unwrap();let id=queue.admit(&journal,&policy,&next).unwrap();
+    let next=json!({"op":"broker_event","caller":{"system":true},"installation":journal.pin.installation,"sequence":3,
+        "quota_principal":next.principal,"event":queue.pending[1].event});
+    assert_eq!(crate::native::native_message(home.path(),next).unwrap()["durable"],true);
+    let final_state=crate::Store::open(home.path()).unwrap().load().unwrap();assert_eq!(final_state.shadow_queue.len(),2);
+    assert_eq!(final_state.shadow_queue[0].id,first);assert_eq!(final_state.shadow_queue[1].id,id);
+}
+
+
+#[test]
+fn terminal_cache_receipt_is_bound_to_the_head_and_never_completes_a_rejected_capture() {
+    for evicted in [false,true] {
+        let (initial,keys,envelope,signer)=prepared();let public=STANDARD.encode(signer.verifying_key().as_bytes());
+        let mut policy=shadow::verify(&envelope,&public,1,Utc::now()).unwrap();policy.config["ingestion"]=json!({"fact_identity":2});
+        let mut journal=cache::Journal::new(initial.pin.clone()).unwrap();cache::prepare(&mut journal,&keys,&signed(&signer,&policy),&catalog(&signer)).unwrap();
+        let first_token=crate::fact_identity::new(Utc::now()).unwrap();let mut raw=*first_token.as_bytes();raw[15]^=1;let token=uuid::Uuid::from_bytes(raw);
+        let make=|token:uuid::Uuid,sid:&str,text:&str| {
+            let mut body:Value=serde_json::from_slice(&STANDARD.decode(event_request(token,text.chars().count() as u32)["body"].as_str().unwrap()).unwrap()).unwrap();
+            body["delivery_format"]=json!(2);body["event"]["prompt"]=json!(text);
+            broker::parse(&wrapped_for_principal(body,sid)).unwrap()
+        };
+        let a=make(first_token,"S-1-5-21-901","synthetic-first");let b=make(token,"S-1-5-21-902","synthetic-private-rejected-body");
+        let mut queue=broker::Queue::default();let first=queue.admit(&journal,&policy,&a).unwrap();
+        queue.acknowledge_transfer(&journal,1,first,&json!({"ok":true,"durable":true,"id":first})).unwrap();
+        queue.admit(&journal,&policy,&b).unwrap();
+        let c=broker::parse(&event_for_principal("S-1-5-21-903",uuid::Uuid::new_v4(),3)).unwrap();let next=queue.admit(&journal,&policy,&c).unwrap();
+        let mut encoded=serde_json::to_value(&queue).unwrap();encoded["pending"][0]["event"]["id"]=json!(first);
+        for receipt in encoded["receipts"].as_array_mut().unwrap().iter_mut().filter(|receipt|receipt["principal"]==b.principal) {receipt["id"]=json!(first);}
+        if evicted {encoded["receipts"].as_array_mut().unwrap().retain(|receipt|receipt["principal"]!=b.principal);}
+        let mut queue:broker::Queue=serde_json::from_value(encoded).unwrap();queue.validate().unwrap();
+        let answer=json!({"ok":false,"durable":true,"id":first,"rejected":"identity_conflict",
+            "installation":journal.pin.installation,"sequence":2,"delivery_intent":token});
+        let before=serde_json::to_vec(&queue).unwrap();
+        for (key,value) in [("ok",json!(true)),("durable",json!(false)),("id",json!(next)),("sequence",json!(3)),
+            ("sequence",json!({"image":"synthetic"})),("installation",json!(uuid::Uuid::new_v4())),
+            ("delivery_intent",json!(first_token)),("delivery_intent",Value::Null),("rejected",json!("temporary_failure")),
+            ("rejected",Value::Null),("rejected",json!([])),("raw",json!("synthetic-untrusted-extra"))] {
+            let mut wrong=answer.clone();wrong[key]=value;
+            assert!(queue.acknowledge_transfer(&journal,2,first,&wrong).is_err(),"invalid terminal field consumed custody: {key}");
+            assert_eq!(serde_json::to_vec(&queue).unwrap(),before);
+        }
+        assert!(queue.acknowledge_transfer(&journal,3,next,&answer).is_err());assert_eq!(serde_json::to_vec(&queue).unwrap(),before);
+        queue.acknowledge_transfer(&journal,2,first,&answer).unwrap();
+        assert_eq!(queue.pending.len(),1);assert_eq!(queue.pending[0].event.id,next);
+        assert!(!serde_json::to_string(&queue).unwrap().contains("synthetic-private-rejected-body"));
+        let lookup=|token,sid|broker::parse(&wrapped_for_principal(receipt_request(token),sid)).unwrap();
+        let rejected=lookup(token,"S-1-5-21-902");let receipt=queue.receipt(&journal,&rejected).unwrap();
+        assert_eq!(receipt["durable"],false);assert_eq!(receipt["rejected"],"identity_conflict");assert_eq!(receipt["delivery_format"],2);
+        assert_eq!(queue.completed(&journal,&rejected).unwrap(),None);assert!(queue.admit(&journal,&policy,&b).is_err());
+        let original=lookup(first_token,"S-1-5-21-901");assert_eq!(queue.receipt(&journal,&original).unwrap()["durable"],true);
+        assert_eq!(queue.completed(&journal,&original).unwrap(),Some(first));
+        let mut restored:broker::Queue=serde_json::from_slice(&serde_json::to_vec(&queue).unwrap()).unwrap();restored.validate().unwrap();
+        assert_eq!(restored.receipt(&journal,&rejected).unwrap(),receipt);
+        let before=serde_json::to_vec(&restored).unwrap();assert!(restored.acknowledge_transfer(&journal,2,first,&answer).is_err());assert_eq!(serde_json::to_vec(&restored).unwrap(),before);
+        restored.acknowledge_transfer(&journal,3,next,&json!({"ok":true,"durable":true,"id":next})).unwrap();assert!(restored.pending.is_empty());
+    }
+}
+
+#[test]
+fn terminal_rejections_cannot_discard_legacy_events_or_health_and_max_sequence_is_selectable() {
+    for health in [false,true] {
+        let (journal,_,envelope,signer)=prepared();let public=STANDARD.encode(signer.verifying_key().as_bytes());
+        let policy=shadow::verify(&envelope,&public,1,Utc::now()).unwrap();let mut queue=broker::Queue::default();
+        let id=if health {
+            let now=Utc::now();let batch=json!({"id":uuid::Uuid::new_v4(),"tool":"chrome","extension_version":"0.7.44",
+                "catalog_revision":journal.catalog_revision,"catalog_state":"ok","window_start":now-Duration::seconds(1),"window_end":now,"providers":[],"candidates":[]});
+            let parsed=broker::parse(&wrapped(json!({"protocol":broker::PROTOCOL,"op":"browser_health","challenge":STANDARD.encode([4u8;32]),"tool":"chrome","batch":batch}))).unwrap();
+            queue.admit_health(&journal,&policy,&parsed).unwrap();uuid::Uuid::parse_str(queue.health[0].batch["id"].as_str().unwrap()).unwrap()
+        } else {queue.admit(&journal,&policy,&broker::parse(&event_request(uuid::Uuid::new_v4(),3)).unwrap()).unwrap()};
+        queue.sequence=u64::MAX;if health {queue.health[0].sequence=u64::MAX;}else{queue.pending[0].sequence=u64::MAX;}
+        let before=serde_json::to_vec(&queue).unwrap();let answer=json!({"ok":false,"durable":true,"id":id,"rejected":"identity_conflict",
+            "installation":journal.pin.installation,"sequence":u64::MAX,"delivery_intent":crate::fact_identity::new(Utc::now()).unwrap()});
+        assert!(queue.acknowledge_transfer(&journal,u64::MAX,id,&answer).is_err());assert_eq!(serde_json::to_vec(&queue).unwrap(),before);
+        queue.acknowledge_transfer(&journal,u64::MAX,id,&json!({"ok":true,"durable":true,"id":id})).unwrap();assert_eq!(queue.len(),0);
+    }
+}
+
+
+#[test]
+fn temporal_native_completion_requires_its_original_capture_binding() {
+    let (initial,keys,envelope,signer)=prepared();let public=STANDARD.encode(signer.verifying_key().as_bytes());
+    let mut policy=shadow::verify(&envelope,&public,1,Utc::now()).unwrap();policy.config["ingestion"]=json!({"fact_identity":2});
+    let envelope=signed(&signer,&policy);let mut journal=cache::Journal::new(initial.pin.clone()).unwrap();
+    cache::prepare(&mut journal,&keys,&envelope,&catalog(&signer)).unwrap();let token=crate::fact_identity::new(Utc::now()).unwrap();
+    let mut body:Value=serde_json::from_slice(&STANDARD.decode(event_request(token,3)["body"].as_str().unwrap()).unwrap()).unwrap();body["delivery_format"]=json!(2);
+    let parsed=broker::parse(&wrapped(body)).unwrap();let mut queue=broker::Queue::default();let id=queue.admit(&journal,&policy,&parsed).unwrap();
+    let home=tempfile::tempdir().unwrap();let state=State {public_key:public,shadow_policy:Some(envelope),shadow_revision:1,
+        detection:detection::Cache {revision:journal.catalog_revision,..Default::default()},..State::default()};
+    crate::Store::open(home.path()).unwrap().save(&state).unwrap();
+    let request=json!({"op":"broker_event","caller":{"system":true},"installation":journal.pin.installation,"sequence":1,
+        "quota_principal":parsed.principal,"event":queue.pending[0].event});
+    assert_eq!(crate::native::native_message(home.path(),request).unwrap()["durable"],true);
+    let original=crate::Store::open(home.path()).unwrap().load().unwrap();let before=serde_json::to_value(&original.shadow_queue).unwrap();
+    let completion=json!({"op":"broker_complete","caller":{"system":true},"completion":{"id":id,"model":"synthetic-other-capture","conversation_id":"synthetic-other-thread"}});
+    let response=crate::native::native_message(home.path(),completion.clone()).unwrap();
+    assert_eq!(response["applied"],false,"an unbound completion enriched another temporal capture");
+    let reopened=crate::Store::open(home.path()).unwrap().load().unwrap();assert_eq!(serde_json::to_value(&reopened.shadow_queue).unwrap(),before);
+    let mut bound=completion;bound["completion"]["delivery_format"]=json!(2);
+    let mut other=*token.as_bytes();other[15]^=1;
+    bound["completion"]["delivery_intent"]=json!(uuid::Uuid::from_bytes(other));
+    assert_eq!(crate::native::native_message(home.path(),bound.clone()).unwrap()["applied"],false);
+    let reopened=crate::Store::open(home.path()).unwrap().load().unwrap();assert_eq!(serde_json::to_value(&reopened.shadow_queue).unwrap(),before);
+    bound["completion"]["delivery_intent"]=json!(token);bound["completion"]["model"]=json!("synthetic-original-capture");
+    assert_eq!(crate::native::native_message(home.path(),bound.clone()).unwrap()["applied"],true);
+    let reopened=crate::Store::open(home.path()).unwrap().load().unwrap();assert_eq!(reopened.shadow_queue[0].model.as_deref(),Some("synthetic-original-capture"));
+    bound["completion"]["model"]=json!("synthetic-retry-must-not-replace-first");
+    assert_eq!(crate::native::native_message(home.path(),bound).unwrap()["applied"],true);
+    let reopened=crate::Store::open(home.path()).unwrap().load().unwrap();assert_eq!(reopened.shadow_queue[0].model.as_deref(),Some("synthetic-original-capture"));
+
+}
+
+
+#[test]
+fn protected_completion_binding_survives_receipt_handoff_and_never_merges_other_captures() {
+    let (journal,_,envelope,signer)=prepared();let mut policy=shadow::verify(&envelope,&STANDARD.encode(signer.verifying_key().as_bytes()),1,Utc::now()).unwrap();
+    policy.config["ingestion"]=json!({"fact_identity":2});let token=crate::fact_identity::new(Utc::now()).unwrap();
+    let mut body:Value=serde_json::from_slice(&STANDARD.decode(event_request(token,3)["body"].as_str().unwrap()).unwrap()).unwrap();body["delivery_format"]=json!(2);
+    let parsed=broker::parse(&wrapped(body)).unwrap();let mut queue=broker::Queue::default();let id=queue.admit(&journal,&policy,&parsed).unwrap();
+    let completion_body=json!({"model":"synthetic-first-model"});
+    let parsed_completion=broker::parse(&completion_request(token,completion_body.clone(),&parsed.principal)).unwrap();
+    let completion=queue.completion(&journal,&parsed_completion,&completion_body).unwrap().unwrap();
+    let wire=serde_json::to_value(&completion).unwrap();assert_eq!(wire["id"],id.to_string());assert_eq!(wire["delivery_intent"],token.to_string());assert_eq!(wire["delivery_format"],2);
+    assert!(shadow::ShadowCompletion::parse_for(id,&wire).is_err(),"a page imposed a privileged capture binding");
+    let unbound=shadow::ShadowCompletion::parse_for(id,&completion_body).unwrap();let before=serde_json::to_value(&queue).unwrap();
+    assert!(!queue.complete(&unbound));assert_eq!(serde_json::to_value(&queue).unwrap(),before);
+    assert!(queue.complete(&completion));
+    queue.acknowledge_transfer(&journal,1,id,&json!({"ok":true,"durable":true,"id":id})).unwrap();
+    let reopened:broker::Queue=serde_json::from_value(serde_json::to_value(&queue).unwrap()).unwrap();reopened.validate().unwrap();
+    let completion=reopened.completion(&journal,&parsed_completion,&completion_body).unwrap().unwrap();assert_eq!(serde_json::to_value(&completion).unwrap(),wire);
+    let mut state=State::default();assert!(shadow::complete(&mut state,completion).unwrap());let before=serde_json::to_value(&state.shadow_completions).unwrap();
+    let mut other=wire.clone();let mut token_bytes=*token.as_bytes();token_bytes[15]^=1;other["delivery_intent"]=json!(uuid::Uuid::from_bytes(token_bytes));other["conversation_id"]=json!("synthetic-other-thread");
+    assert!(!shadow::complete(&mut state,shadow::ShadowCompletion::parse(&other).unwrap()).unwrap());
+    assert!(!shadow::complete(&mut state,unbound).unwrap());assert_eq!(serde_json::to_value(&state.shadow_completions).unwrap(),before);
+    for (key,value) in [("delivery_format",json!(1)),("delivery_format",json!("2")),("delivery_intent",json!({"image":"synthetic"})),("delivery_intent",json!(null))] {
+        let mut malformed=wire.clone();malformed[key]=value;assert!(shadow::ShadowCompletion::parse(&malformed).is_err());
+    }
+    let home=tempfile::tempdir().unwrap();crate::Store::open(home.path()).unwrap().save(&state).unwrap();let reopened=crate::Store::open(home.path()).unwrap().load().unwrap();
+    assert_eq!(serde_json::to_value(&reopened.shadow_completions).unwrap(),before);
+    let legacy=shadow::ShadowCompletion::parse_for(uuid::Uuid::new_v4(),&completion_body).unwrap();
+    let legacy=serde_json::to_value(legacy).unwrap();assert!(legacy.get("delivery_format").is_none()&&legacy.get("delivery_intent").is_none());
+}
+
+
+#[test]
+fn inherited_offer_fences_are_conservative_and_follow_the_exact_capture() {
+    let (journal,_,envelope,signer)=prepared();let policy=shadow::verify(&envelope,&STANDARD.encode(signer.verifying_key().as_bytes()),1,Utc::now()).unwrap();
+    let parsed=broker::parse(&event_request(uuid::Uuid::new_v4(),3)).unwrap();let mut queue=broker::Queue::default();queue.admit(&journal,&policy,&parsed).unwrap();
+    let original=queue.pending[0].event.clone();let mut inherited=State::default();inherited.shadow_queue.push(original.clone());
+    let home=tempfile::tempdir().unwrap();crate::Store::open(home.path()).unwrap().save(&inherited).unwrap();
+    let mut inherited=crate::Store::open(home.path()).unwrap().load().unwrap();assert!(crate::shadow_delivery::was_offered(&inherited,&inherited.shadow_queue[0]));
+    let completion=shadow::ShadowCompletion::parse_for(original.id,&json!({"model":"synthetic-inherited-model"})).unwrap();
+    assert!(shadow::complete(&mut inherited,completion).unwrap());assert!(inherited.shadow_queue[0].model.is_none());assert_eq!(inherited.shadow_completions.len(),1);
+    let mut fresh=State::default();crate::shadow_delivery::restore(&mut fresh).unwrap();fresh.shadow_queue.push(original.clone());
+    crate::Store::open(home.path()).unwrap().save(&fresh).unwrap();let fresh=crate::Store::open(home.path()).unwrap().load().unwrap();
+    assert!(!crate::shadow_delivery::was_offered(&fresh,&fresh.shadow_queue[0]),"an explicitly tracked fresh row became an inherited offer");
+    let token=crate::fact_identity::new(Utc::now()).unwrap();let mut id=*token.as_bytes();id[6]=(id[6]&15)|0x80;
+    let mut a=original;a.id=uuid::Uuid::from_bytes(id);a.delivery_format=Some(2);a.delivery_intent=Some(token);
+    let mut fork=State::default();fork.shadow_queue.push(a);crate::shadow_delivery::restore(&mut fork).unwrap();
+    let mut other=*token.as_bytes();other[15]^=1;fork.shadow_queue[0].delivery_intent=Some(uuid::Uuid::from_bytes(other));
+    assert!(!crate::shadow_delivery::was_offered(&fork,&fork.shadow_queue[0]),"an old offer froze a different capture at the same ID");
+    assert!(crate::shadow_delivery::prune(&mut fork));assert!(fork.shadow_offered.as_ref().unwrap().is_empty());
+}
+
+#[test]
+fn offer_metadata_reserve_covers_the_configured_maximum_and_refuses_overflow_before_save() {
+    let token=crate::fact_identity::new(Utc::now()).unwrap();let make=|index:u32| {
+        let mut bytes=*token.as_bytes();bytes[12..].copy_from_slice(&index.to_be_bytes());let intent=uuid::Uuid::from_bytes(bytes);
+        bytes[6]=(bytes[6]&15)|0x80;(uuid::Uuid::from_bytes(bytes),Some(2),Some(intent))
+    };
+    let limit=crate::config::MAX_QUEUE_EVENTS;let mut offered=std::collections::BTreeSet::new();
+    for index in 0..limit {assert!(offered.insert(make(index.try_into().unwrap())));}
+    let mut state=State::default();state.shadow_offered=Some(offered);crate::shadow_delivery::validate(&state).unwrap();
+    let bytes=shadow::serialized_size(state.shadow_offered.as_ref().unwrap()).unwrap();assert!(bytes<=crate::shadow_delivery::MAX_METADATA_BYTES);
+    let home=tempfile::tempdir().unwrap();let store=crate::Store::open(home.path()).unwrap();store.save(&State::default()).unwrap();
+    let before=std::fs::read(home.path().join("state.bin")).unwrap();
+    state.shadow_offered.as_mut().unwrap().insert(make(limit.try_into().unwrap()));
+    assert!(crate::shadow_delivery::validate(&state).is_err());assert!(store.save(&state).is_err());
+    assert_eq!(std::fs::read(home.path().join("state.bin")).unwrap(),before,"refused control metadata replaced durable state");
+}
+
+#[test]
+fn completion_saturation_never_evicts_earlier_custody_and_existing_capture_can_still_merge() {
+    let mut state=State::default();let mut first=None;
+    for _ in 0..512 {
+        let id=uuid::Uuid::new_v4();if first.is_none(){first=Some(id);}
+        assert!(shadow::complete(&mut state,shadow::ShadowCompletion::parse_for(id,&json!({"model":"synthetic-first"})).unwrap()).unwrap());
+    }
+    let before=serde_json::to_value(&state.shadow_completions).unwrap();
+    assert!(!shadow::complete(&mut state,shadow::ShadowCompletion::parse_for(uuid::Uuid::new_v4(),&json!({"model":"synthetic-overflow"})).unwrap()).unwrap());
+    assert_eq!(serde_json::to_value(&state.shadow_completions).unwrap(),before,"a refused enrichment erased an earlier receipt");
+    assert!(shadow::complete(&mut state,shadow::ShadowCompletion::parse_for(first.unwrap(),&json!({"model":"synthetic-replacement","conversation_id":"synthetic-late-thread"})).unwrap()).unwrap());
+    assert_eq!(state.shadow_completions.len(),512);assert_eq!(state.shadow_completions[0].model.as_deref(),Some("synthetic-first"));
+    assert_eq!(state.shadow_completions[0].conversation_id.as_deref(),Some("synthetic-late-thread"));
 }

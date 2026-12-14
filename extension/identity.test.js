@@ -12,7 +12,7 @@ test('the embedded notice and assembled runtime use the same complete identity',
   const capture = await source('capture.js');
   const embedded = JSON.parse(capture.match(/const NOTICE_STYLES=(".*");/)[1]);
   assert.equal(embedded, (await source('brand.css') + await source('notice.css')).replace(/\r\n/g,'\n'));
-  const build = await source('build-editions.js');
+  const build = await source('runtime-files.js');
   for (const asset of ['brand.css','appearance.js','milvago-logo-horizontal-inverse.svg','milvago-logo-horizontal-mono-black.svg','Inter-latin.woff2','Inter-OFL.txt']) {
     assert.ok(build.includes("'"+asset+"'"), asset+' must reach both browser packages');
     assert.ok((await readFile(new URL(asset,import.meta.url))).length > 0);

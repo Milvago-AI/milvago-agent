@@ -62,6 +62,9 @@ pub(crate) fn browser_policy(policy: &crate::shadow::ShadowPolicy) -> Value {
             rules.iter().any(|r|r["mode"]=="active" && (r["consequence"]["action"]!="observe" || r["review"]==true)));
         out["dlp_control"] = json!({"enabled":active,"journal":dlp["journal"],"fingerprint":config["dlp_fingerprint"]});
     }
+    if config["ingestion"]["fact_identity"].as_u64()==Some(2) {
+        out["ingestion"]=json!({"fact_identity":2});
+    }
     let protection = &config["protection"];
     let keywords = protection["keywords"].as_array().map_or(0, Vec::len);
     out["protection"] = json!({
@@ -316,15 +319,40 @@ const EXTENSION_ID: &str = include_str!("../extension-id-enterprise.txt");
 #[cfg(feature = "enterprise-extension")]
 const FIREFOX_ID: &str = "browser-enterprise@milvago.app";
 
+pub(crate) fn browser_identity() -> Value {
+    json!({"chromium_id":EXTENSION_ID.trim(),"firefox_id":FIREFOX_ID,"chrome_webstore_id":crate::extension_update::CHROME_WEBSTORE_ID})
+}
+
 pub fn browser_caller(args: &[String]) -> bool {
     let id = EXTENSION_ID.trim();
+    let store = crate::extension_update::CHROME_WEBSTORE_ID;
     args.first()
-        .is_some_and(|s| s == &format!("chrome-extension://{id}/"))
+        .is_some_and(|s| s == &format!("chrome-extension://{id}/") || (!store.is_empty() && s == &format!("chrome-extension://{store}/")))
         || args.get(1).is_some_and(|s| s == FIREFOX_ID)
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn release_browser_identity_accepts_only_its_exact_origins() {
+        let identity = super::browser_identity();
+        let local = identity["chromium_id"].as_str().unwrap();
+        let store = identity["chrome_webstore_id"].as_str().unwrap();
+        let firefox = identity["firefox_id"].as_str().unwrap();
+        assert_eq!(crate::browser_broker::capabilities()["browser_identity"], identity);
+        assert!(super::browser_caller(&[format!("chrome-extension://{local}/")]));
+        assert!(super::browser_caller(&["manifest.json".into(), firefox.into()]));
+        if !store.is_empty() { assert!(super::browser_caller(&[format!("chrome-extension://{store}/")])); }
+        for id in [local, store] {
+            assert!(!super::browser_caller(&[format!("chrome-extension://{id}.invalid/")]));
+            assert!(!super::browser_caller(&[format!("chrome-extension://{id}/other")]));
+            assert!(!super::browser_caller(&[format!("https://{id}/")]));
+        }
+        assert!(!super::browser_caller(&["chrome-extension:///".into()]));
+        assert!(!super::browser_caller(&["chrome-extension://cccccccccccccccccccccccccccccccc/".into()]));
+    }
+
     use super::{browser_policy, require_system_broker};
     use serde_json::json;
 

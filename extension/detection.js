@@ -899,15 +899,34 @@ export async function candidateSignals(details,catalog){
  const {body}=await decodeBody(details);if(!body||Array.isArray(body)||typeof body!=='object'){return [];}
  const keys=catalog?.heuristics?.keys||['messages','prompt','model','input'];return keys.filter(k=>Object.hasOwn(body,k)).length>=2?['json_keys']:[];
 }
+// The capture intent gets its UUIDv7 once, before durable admission. Its timestamp
+// is a local clock value, not proof of authorization or a server admission floor.
+export function newDeliveryIdentity(now){
+ if(!Number.isSafeInteger(now)||now<0||now>0xffffffffffff){throw new Error('Invalid delivery timestamp');}
+ const bytes=crypto.getRandomValues(new Uint8Array(16));
+ let remaining=now;
+ for(let index=5;index>=0;index--){bytes[index]=remaining%256;remaining=Math.floor(remaining/256);}
+ bytes[6]=(bytes[6]&15)|0x70;bytes[8]=(bytes[8]&63)|0x80;
+ const hex=Array.from(bytes,byte=>byte.toString(16).padStart(2,'0')).join('');
+ return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
+}
+
 // Content fingerprints exist only in memory. Durable entries contain metadata
 // and a stable delivery identity, so a lost receipt can be retried unchanged.
 export class Fusion {
- constructor(emit,clock=()=>Date.now(),persist=async()=>{}){this.emit=emit;this.clock=clock;this.persist=persist;this.pending=[];this.inflight=new Set();this.serial=Promise.resolve();}
+ constructor(emit,clock=()=>Date.now(),persist=async()=>{},format=()=>undefined){this.format=format;this.emit=emit;this.clock=clock;this.persist=persist;this.pending=[];this.inflight=new Set();this.serial=Promise.resolve();}
  run(fn){const result=this.serial.then(fn);this.serial=result.catch(()=>{});return result;}
- async commit(next){await this.persist(next.map(({digest,...entry})=>entry));this.pending=next;}
+ deliveryFormat(id){return this.pending.find(entry=>entry.id===id)?.delivery_format;}
+ captureFormat(id,format){
+  if(format===undefined){return {};}
+  if(format!==2||!/^([0-9a-f]{8}-[0-9a-f]{4})-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)){throw new Error('Invalid capture delivery format');}
+  return {delivery_format:2};
+ }
+ async commit(next,outcome){await this.persist(next.map(({digest,...entry})=>entry),outcome);this.pending=next;}
  restore(entries){
   if(!Array.isArray(entries)||entries.length>128||new TextEncoder().encode(JSON.stringify(entries)).length>1024*1024){throw new Error('Invalid pending detection metadata');}
   for(const p of entries){if(!p||typeof p.id!=='string'||!(/^[0-9a-f-]{36}$/i).test(p.id)||typeof p.identity!=='string'||p.identity.length>512||!Number.isFinite(p.at)||!['dom','network','both','presence'].includes(p.source)||typeof p.attempted!=='boolean'||(p.submission!==undefined&&typeof p.submission!=='boolean')||!p.event||Object.hasOwn(p,'digest')){throw new Error('Invalid pending detection entry');}}
+  for(const p of entries){this.captureFormat(p.id,p.delivery_format);}
   if(new Set(entries.map(p=>p.id)).size!==entries.length){throw new Error('Duplicate pending delivery identity');}
   this.pending=entries.map(p=>({...p,digest:null,at:Math.min(p.at,this.clock())}));
  }
@@ -918,8 +937,8 @@ export class Fusion {
  async deliver(p,observed){
   const retry=p.attempted;
   if(!p.attempted){const changed={...p,attempted:true};await this.commit(this.pending.map(row=>row===p?changed:row));p=changed;}
-  await this.emit({...p.event,detector:p.source},p.id,retry,p.submission===true,p.authority,observed);
-  await this.commit(this.pending.filter(row=>row!==p));
+  const result=await this.emit({...p.event,detector:p.source},p.id,retry,p.submission===true,p.authority,observed,p.delivery_format);
+  await this.commit(this.pending.filter(row=>row!==p),result?.rejected==='identity_conflict'?{rejected:true}:undefined);
  }
  async mergeMatch(p,event,source){
   // Once delivery was attempted its payload cannot change: Update may already
@@ -932,39 +951,44 @@ export class Fusion {
   if(immediate){await this.deliver(existing);}
   return existing.id;
  }
- async addPending({event,identity,digest,source,immediate,authority,deliveryId,now}){
+ async addPending({event,identity,digest,source,immediate,authority,deliveryId,deliveryFormat,now}){
   if(this.pending.length>=128){throw new Error('Pending detection queue full');}
-  const entry={id:deliveryId||crypto.randomUUID(),event:structuredClone(event),authority,identity,digest,source,at:now,attempted:false};
+  const id=deliveryId||newDeliveryIdentity(now);
+  const entry={id,...this.captureFormat(id,deliveryId?deliveryFormat:this.format(authority)),event:structuredClone(event),authority,identity,digest,source,at:now,attempted:false};
   await this.commit([...this.pending,entry]);
   if(immediate){await this.deliver(entry);}
   return entry.id;
  }
- add(event,identity,digest,source,immediate,authority,deliveryId){
+ add(event,identity,digest,source,immediate,authority,deliveryId,deliveryFormat){
   if(immediate===undefined){immediate=false;}
   if(authority===undefined){authority=null;}
   return this.run(async()=>{
-   if(deliveryId!==undefined&&!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-58][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(deliveryId)){throw new Error('Invalid capture delivery identity');}
+   if(deliveryId!==undefined&&!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-578][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(deliveryId)){throw new Error('Invalid capture delivery identity');}
+   if(deliveryId!==undefined){this.captureFormat(deliveryId,deliveryFormat);}
    const existing=deliveryId&&this.pending.find(p=>p.id===deliveryId);
-   if(existing){return this.deliverExisting(existing,event,identity,source,immediate,authority);}
+   if(existing){if(existing.delivery_format!==deliveryFormat){throw new Error('Capture delivery format changed');}return this.deliverExisting(existing,event,identity,source,immediate,authority);}
    const now=this.clock();
    const matches=this.pending.filter(p=>p.identity===identity&&p.authority===authority&&p.digest&&p.digest===digest&&p.source!==source&&p.source!=='both'&&now>=p.at&&now-p.at<=3000);
    if(matches.length===1){await this.mergeMatch(matches[0],event,source);return;}
-   return this.addPending({event,identity,digest,source,immediate,authority,deliveryId,now});
+   return this.addPending({event,identity,digest,source,immediate,authority,deliveryId,deliveryFormat,now});
   });
  }
  prepare(event,identity,authority=null){return this.run(async()=>{
   if(this.pending.length>=128){throw new Error('Pending detection queue full');}
-  const entry={id:crypto.randomUUID(),event:structuredClone(event),authority,identity,digest:null,source:'dom',at:this.clock(),attempted:true,submission:true};
+  const now=this.clock();
+  const id=newDeliveryIdentity(now);
+  const entry={id,...this.captureFormat(id,this.format(authority)),event:structuredClone(event),authority,identity,digest:null,source:'dom',at:now,attempted:true,submission:true};
   await this.commit([...this.pending,entry]);this.inflight.add(entry.id);return entry.id;
  });}
  acknowledge(id){return this.run(async()=>{await this.commit(this.pending.filter(p=>p.id!==id));this.inflight.delete(id);});}
  release(id){this.inflight.delete(id);}
  has(identity,source){return this.pending.some(p=>p.identity===identity&&p.source===source);}
  retain(keep){return this.run(async()=>{await this.commit(this.pending.filter(entry=>keep(entry)));});}
- resume(event,identity,id,authority=null){return this.run(async()=>{
-  if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-58][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)){throw new Error('Invalid delivery receipt');}
-  let entry=this.pending.find(p=>p.id===id);if(entry&&entry.authority!==authority){throw new Error('Pending receipt authority changed');}
-  if(!entry){if(this.pending.length>=128){throw new Error('Pending detection queue full');}entry={id,event:structuredClone(event),authority,identity,digest:null,source:'network',at:this.clock(),attempted:true};await this.commit([...this.pending,entry]);}
+ resume(event,identity,id,authority=null,deliveryFormat){return this.run(async()=>{
+  if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-578][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)){throw new Error('Invalid delivery receipt');}
+  this.captureFormat(id,deliveryFormat);
+  let entry=this.pending.find(p=>p.id===id);if(entry&&entry.delivery_format!==deliveryFormat){throw new Error('Pending receipt format changed');}if(entry&&entry.authority!==authority){throw new Error('Pending receipt authority changed');}
+  if(!entry){if(this.pending.length>=128){throw new Error('Pending detection queue full');}entry={id,...this.captureFormat(id,deliveryFormat),event:structuredClone(event),authority,identity,digest:null,source:'network',at:this.clock(),attempted:true};await this.commit([...this.pending,entry]);}
   if(this.inflight.has(id)){throw new Error('Submission still in flight');}
   await this.deliver(entry,event);
  });}

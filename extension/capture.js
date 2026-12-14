@@ -53,7 +53,7 @@
    if(disposed||sender?.id!==api?.runtime?.id||sender?.tab||typeof message.fingerprint!=='string'||!(/^[0-9a-f]{64}$/).test(message.fingerprint)){respond({ok:false});return false;}
    const index=receipts.findIndex(entry=>entry.fingerprints.includes(message.fingerprint)),entry=index<0?null:receipts.splice(index,1)[0];
    // Named through a chip the DOM read as its preview only: the request carried more than this record holds.
-   if(entry){respond({ok:true,delivery_id:entry.delivery_id,authority:entry.authority,...(entry.chips.includes(message.fingerprint)?{chip:true,correlation_id:entry.correlation}:{})});return false;}
+   if(entry){respond({ok:true,delivery_id:entry.delivery_id,authority:entry.authority,...(entry.delivery_format===2?{delivery_format:2}:{}),...(entry.chips.includes(message.fingerprint)?{chip:true,correlation_id:entry.correlation}:{})});return false;}
    // A send without text in the draft (a pasted chip, an attachment) leaves with a body the DOM never
    // saw: its network record is not this one, but belongs to the same exchange (real campaign 0.7.8).
    const lone=lastEmpty&&Date.now()-lastEmpty.at<=LONE_MS?lastEmpty:null;lastEmpty=null;
@@ -226,7 +226,7 @@
   function storeReceipt(final,digests,chips,correlation){
    if(receipts.length>=128){receipts.shift();}
    const hex=list=>list.filter(Boolean).map(digest=>Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join(''));
-   receipts.push({fingerprints:hex([...digests,...chips]),chips:hex(chips),correlation,delivery_id:final.delivery_id,authority:final.authority});
+   receipts.push({fingerprints:hex([...digests,...chips]),chips:hex(chips),correlation,delivery_id:final.delivery_id,authority:final.authority,...(final.delivery_format===2?{delivery_format:2}:{})});
   }
   const submitEvent=(text,deliveryCorrelation)=>({kind:'prompt',action:'observed',characters:Array.from(text).length,labels:[],url:location.href,correlation_id:deliveryCorrelation,...(policy?.config.collection.store_file_names&&attached.size?{files:[...attached]}:{})});
   async function submit(editor,text,intent,snapshot,approvalId){

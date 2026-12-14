@@ -439,24 +439,12 @@ impl Authority {
     fn drain_one_with(&mut self, exchange: &mut impl FnMut(&Value) -> Result<Value>) -> Result<bool> {
         // Maintenance transfers one row per lock acquisition. Every row remains
         // until the main agent's durable receipt has been observed.
-            let event_sequence = self
-                .stored
-                .queue
-                .pending
-                .first()
-                .map(|p| p.sequence)
-                .unwrap_or(u64::MAX);
-            let health_sequence = self
-                .stored
-                .queue
-                .health
-                .first()
-                .map(|p| p.sequence)
-                .unwrap_or(u64::MAX);
-            if event_sequence == u64::MAX && health_sequence == u64::MAX {
-                return Ok(false);
-            }
-            let health = health_sequence < event_sequence;
+            let health=match (self.stored.queue.pending.first(),self.stored.queue.health.first()) {
+                (None,None)=>return Ok(false),
+                (None,Some(_))=>true,
+                (Some(_),None)=>false,
+                (Some(event),Some(batch))=>batch.sequence<event.sequence,
+            };
             let (packet, id) = if health {
                 let pending = &self.stored.queue.health[0];
                 (
@@ -472,14 +460,9 @@ impl Authority {
                 )
             };
             let response = exchange(&packet)?;
-            if response["ok"] != true || response["durable"] != true || response["id"] != id {
-                return Err("agent durable receipt absent".into());
-            }
-            if health {
-                self.stored.queue.health.remove(0);
-            } else {
-                self.stored.queue.pending.remove(0);
-            }
+            self.stored.queue.acknowledge_transfer(&self.stored.journal,
+                packet["sequence"].as_u64().ok_or("transfer sequence absent")?,
+                uuid::Uuid::parse_str(id.as_str().ok_or("transfer identity absent")?)?,&response)?;
             self.save()?;
             Ok(true)
     }
@@ -647,18 +630,11 @@ impl Authority {
             // one already handed to the agent is completed there. A delivery identity
             // this account never used designates neither, and is dropped.
             "browser_complete" => {
-                let mut completion = crate::shadow::ShadowCompletion::parse_for(
-                    uuid::Uuid::nil(),
-                    parsed
-                        .request
-                        .completion
-                        .as_ref()
-                        .ok_or("completion absent")?,
-                )?;
-                let Some(id) = self.stored.queue.completed(&self.stored.journal, parsed)? else {
-                    return Ok((mode, json!({"ok":true,"applied":false})));
+                let Some(completion)=self.stored.queue.completion(&self.stored.journal,parsed,
+                    parsed.request.completion.as_ref().ok_or("completion absent")?)? else {
+                    return Ok((mode,json!({"ok":true,"applied":false})));
                 };
-                completion.id = id;
+                let id=completion.id;
                 // An attempted handoff may already be durable remotely even when
                 // its ACK was lost. Never promise enrichment or forward it early.
                 if self.stored.queue.pending.iter().any(|pending|pending.event.id==id&&(pending.principal.is_empty()||pending.transfer_started)) {
@@ -778,15 +754,15 @@ impl Authority {
                         .restrict(Some(&policy), self.stored.journal.generation);
                     let id = if let Some(trace) = dlp {
                         let prepared=Self::prepare_local_event(&policy,self.stored.journal.catalog_revision,event.clone(),Some(trace),exchange)?;
-                        self.stored.queue.admit_prepared(&admission_journal,&custody,prepared)?
+                        self.stored.queue.admit_prepared(&admission_journal,&policy,&custody,prepared)?
                     } else if let Some(response) = &response {
                         let prepared = self.prepare_connected_event(&custody, response, exchange)?;
-                        self.stored.queue.admit_prepared(&admission_journal, &custody, prepared)?
+                        self.stored.queue.admit_prepared(&admission_journal, &policy, &custody, prepared)?
                     } else {
                         {
                             let input=custody.request.event.clone().ok_or("submission event absent")?;
                             let prepared=Self::prepare_local_event(&policy,admission_journal.catalog_revision,input,None,exchange)?;
-                            self.stored.queue.admit_prepared(&admission_journal,&custody,prepared)?
+                            self.stored.queue.admit_prepared(&admission_journal,&policy,&custody,prepared)?
                         }
                     };
                     self.save()?;
@@ -834,7 +810,7 @@ impl Authority {
                         custody.request.delivery_id=Some(uuid::Uuid::new_v4().to_string());
                         custody.request.event=Some(input.clone());
                         let event=Self::prepare_local_event(&policy,self.stored.journal.catalog_revision,input,Some(trace),exchange)?;
-                        let id=self.stored.queue.admit_prepared(&admission_journal,&custody,event)?;
+                        let id=self.stored.queue.admit_prepared(&admission_journal,&policy,&custody,event)?;
                         self.save()?;
                         reply["dlp_recorded"]=json!(true);
                         reply["id"]=json!(id);
@@ -864,7 +840,7 @@ impl Authority {
                 let input=json!({"source":"browser","tool":parsed.request.tool,"provider":pending.provider,"kind":"prompt","action":"observed","characters":0,"characters_known":false,"labels":pending.labels});
                 let mut custody=parsed.clone();custody.request.op="browser_event".into();custody.request.event=Some(input.clone());
                 let event=Self::prepare_local_event(&policy,self.stored.journal.catalog_revision,input,Some(trace),exchange)?;
-                let id=self.stored.queue.admit_prepared(&admission_journal,&custody,event)?;self.save()?;
+                let id=self.stored.queue.admit_prepared(&admission_journal,&policy,&custody,event)?;self.save()?;
                 Ok((mode,json!({"ok":true,"applied":true,"id":id})))
             }
             "browser_catalog" => {
@@ -902,12 +878,12 @@ impl Authority {
                     .restrict(Some(&policy), self.stored.journal.generation);
                 let id = if let Some(response) = &response {
                     let prepared = self.prepare_connected_event(parsed, response, exchange)?;
-                    self.stored.queue.admit_prepared(&admission_journal, parsed, prepared)?
+                    self.stored.queue.admit_prepared(&admission_journal, &policy, parsed, prepared)?
                 } else {
                     {
                         let input=parsed.request.event.clone().ok_or("browser event absent")?;
                         let prepared=Self::prepare_local_event(&policy,admission_journal.catalog_revision,input,None,exchange)?;
-                        self.stored.queue.admit_prepared(&admission_journal,parsed,prepared)?
+                        self.stored.queue.admit_prepared(&admission_journal,&policy,parsed,prepared)?
                     }
                 };
                 self.save()?;

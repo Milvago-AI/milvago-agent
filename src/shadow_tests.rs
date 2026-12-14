@@ -334,6 +334,9 @@ fn a_refusal_record_takes_nothing_from_its_caller() {
     let id = enqueue_refusal(&mut state, "codex", "confidential", 12, vec!["keyword".into()]).unwrap();
     let event = state.shadow_queue.last().unwrap();
     assert_eq!(event.id, id);
+    assert_eq!(id.get_version(), Some(uuid::Version::SortRand));
+    let (seconds, nanos) = id.get_timestamp().unwrap().to_unix();
+    assert_eq!(seconds * 1000 + u64::from(nanos) / 1_000_000, event.occurred_at.timestamp_millis() as u64);
     assert_eq!(event.source, "native");
     assert_eq!(event.kind, "prompt");
     assert_eq!(event.action, "blocked");

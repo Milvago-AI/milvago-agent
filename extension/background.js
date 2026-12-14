@@ -246,7 +246,7 @@ async function completeBrowserEvent(message){
 async function brokerBridge(message){
  const legacy={...message};delete legacy.authority;
  if(message.op==='catalog') {const a=await guarded('browser_catalog',{tool},legacy,message.authority);adopt(a);return a.reply;}
- if(message.op==='event_v2') {const fields={tool,event:message.event,delivery_id:message.delivery_id};const a=await guarded('browser_event',fields,legacy,message.authority);adoptDelivery(a);const reply=a.reply;if(!a.legacy&&(!reply?.durable||reply.delivery_id!==message.delivery_id||typeof reply.id!=='string'||!globalThis.MilvagoAdapters.RECEIPT_ID.test(reply.id))){throw new Error('event not durable');}return reply;}
+ if(message.op==='event_v2') {const fields={tool,event:message.event,delivery_id:message.delivery_id,...(message.delivery_format===2?{delivery_format:2}:{})};const a=await guarded('browser_event',fields,legacy,message.authority);adoptDelivery(a);const reply=a.reply;if(!a.legacy&&(!reply?.durable||reply.delivery_id!==message.delivery_id||typeof reply.id!=='string'||!globalThis.MilvagoAdapters.RECEIPT_ID.test(reply.id))){throw new Error('event not durable');}return reply;}
  if(message.op==='event_receipt') {const a=await guarded('browser_receipt',{tool,delivery_id:message.delivery_id},{op:'event_receipt',tool,delivery_id:message.delivery_id},message.authority);adoptDelivery(a);if(a.legacy){throw new Error('Managed receipt lookup unavailable');}const reply=a.reply;if(reply?.ok!==true||reply.delivery_id!==message.delivery_id||typeof reply.durable!=='boolean'){throw new Error('Invalid receipt lookup');}return reply;}
  if(message.op==='event_complete') {return completeBrowserEvent(message);}
  if(message.op==='detector_health') {const a=await guarded('browser_health',{tool,batch:message.batch},legacy,message.authority);adoptDelivery(a);const reply=a.reply;if(!a.legacy&&(!reply?.durable||!Array.isArray(reply.accepted_health_ids))){throw new Error('health not durable');}return reply;}
@@ -769,7 +769,7 @@ async function submitMessage(message,sender,provider,active){
     const delivery_id=recording?await detection.prepareSubmit(event,sender,authority):crypto.randomUUID();
     try{
     if(message.approval_id!==undefined&&!UUID.test(message.approval_id))return {ok:false};
-    const fields={text:message.text,provider,upload:message.upload,tool,event,delivery_id,...(message.approval_id?{approval_id:message.approval_id}:{})};
+    const fields={text:message.text,provider,upload:message.upload,tool,event,delivery_id,...(recording&&detection.deliveryFormat(delivery_id)===2?{delivery_format:2}:{}),...(message.approval_id?{approval_id:message.approval_id}:{})};
     const result=await submitDelivery(fields,managed,authority,recording);
    adopt(result);const reply=result.reply;
    if(!authorized()||!reply?.ok||reply.action!=='observe'||reply.text!==message.text){return {ok:false,reason:reply?.reason||'Le texte doit être contrôlé de nouveau.'};}
@@ -787,7 +787,7 @@ async function submitMessage(message,sender,provider,active){
     // The text files of a validated selection, by name and size: the provider declares them so when it uploads them.
     if(message.upload){for(const file of message.files||[]){if(!approve(sender,platform,{name:file.name,size:file.size},'file',active))return {ok:false};}}
    }
-   return {ok:true,authority:result.authority,mode,remaining_ms:mode==='grace'?Math.floor(remaining()):0,action:reply.action,text:reply.text,durable:reply.durable,recording_required:reply.recording_required,delivery_id:reply.delivery_id};
+   return {ok:true,authority:result.authority,mode,remaining_ms:mode==='grace'?Math.floor(remaining()):0,action:reply.action,text:reply.text,durable:reply.durable,recording_required:reply.recording_required,delivery_id:reply.delivery_id,...(fields.delivery_format===2?{delivery_format:2}:{})};
    }finally{if(recording){detection.releaseSubmit(delivery_id);}}
 }
 async function eventMessage(message,sender,active){

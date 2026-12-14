@@ -1,5 +1,8 @@
 use std::{env, fs, path::PathBuf};
 
+#[path = "chrome-webstore-build.rs"]
+mod chrome_webstore;
+
 fn main() {
     println!("cargo:rerun-if-env-changed=MILVAGO_EMBED_EXTENSION");
     println!("cargo:rerun-if-changed=extension-ports.json");
@@ -30,6 +33,7 @@ fn main() {
     } else {
         "community"
     };
+    chrome_webstore::configure(edition);
     let ports: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("extension-ports.json")).unwrap()).unwrap();
     let port = ports[edition]

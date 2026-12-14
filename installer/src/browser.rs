@@ -100,6 +100,9 @@ pub fn save(chromium: &str, firefox: &str, commercial: bool) -> Result<BrowserSt
         return fail("Invalid packaged extension identities");
     }
     let (mut chromium_ids, mut firefox_ids) = (vec![chromium.to_owned()], vec![firefox.to_owned()]);
+    if !crate::browser_channel::STORE_ID.is_empty() && !chromium_ids.iter().any(|id| id == crate::browser_channel::STORE_ID) {
+        chromium_ids.push(crate::browser_channel::STORE_ID.to_owned());
+    }
     let folders: &[&str] = if commercial { &["Browser", "Commercial"] } else { &["Browser"] };
     let mut manifest_paths = Vec::new();
     for folder in folders {
@@ -107,6 +110,11 @@ pub fn save(chromium: &str, firefox: &str, commercial: bool) -> Result<BrowserSt
         for file in ["native-chromium.json", "native-firefox.json"] {
             manifest_paths.push(root.join(file).to_string_lossy().into_owned());
         }
+        let store_id = crate::browser_channel::installed_id(&root).map_err(|step| Failure { step, detail: String::new() })?;
+        if !store_id.is_empty() && store_id != crate::browser_channel::STORE_ID {
+            return fail("Changing an existing Chrome Web Store identity requires an explicit migration");
+        }
+        if !store_id.is_empty() && !chromium_ids.contains(&store_id) { chromium_ids.push(store_id); }
         if let Ok(id) = std::fs::read_to_string(root.join("extension-id.txt")) {
             let id = id.trim().to_owned();
             if !chromium_id(&id) {
