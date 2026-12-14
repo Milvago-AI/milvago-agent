@@ -17,7 +17,7 @@
 mod browser_channel;
 #[cfg(test)]
 #[allow(dead_code)]
-#[path = "../chrome-webstore-build.rs"]
+#[path = "../../chrome-webstore-build.rs"]
 mod webstore_build_tests;
 #[cfg(windows)]
 mod browser;

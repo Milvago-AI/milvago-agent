@@ -1,4 +1,4 @@
-#[path = "chrome-webstore-build.rs"]
+#[path = "../chrome-webstore-build.rs"]
 mod chrome_webstore;
 
 fn main() {
