@@ -43,7 +43,7 @@ time = "=0.3.55"
 libc = "=0.2.191"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_EventLog", "Win32_System_RemoteDesktop", "Win32_System_Diagnostics_Etw", "Win32_System_Time", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_Security"] }
+windows-sys = { version = "=0.101.0", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_EventLog", "Win32_System_RemoteDesktop", "Win32_System_Diagnostics_Etw", "Win32_System_Time", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_Security"] }
 windows-service = "=0.8.1"
 
 [build-dependencies]
