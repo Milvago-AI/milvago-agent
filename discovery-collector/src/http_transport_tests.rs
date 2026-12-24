@@ -16,6 +16,8 @@ impl Server{
         let worker=thread::spawn(move||{
             let deadline=Instant::now()+Duration::from_secs(3);
             let mut stream=loop{match listener.accept(){Ok((stream,_))=>break stream,Err(e)if e.kind()==std::io::ErrorKind::WouldBlock&&Instant::now()<deadline=>thread::sleep(Duration::from_millis(2)),Err(_)=>return vec![]}};
+            // On Windows an accepted socket inherits the listener's nonblocking mode.
+            stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();stream.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
             let mut request=Vec::new();
             fn exchange(io:&mut impl ReadWrite,request:&mut Vec<u8>,response:&[u8],delay:Duration,stop:Option<&AtomicBool>){
@@ -157,10 +159,14 @@ fn http_transport_environment_proxies_and_credentials_are_ignored(){
         let server=Server::plain("127.0.0.1".parse().unwrap(),reply(b"direct"),Duration::ZERO,None);let(transport,stop)=probe(&server);assert_eq!(transport.get("/",false,false,&Budget::new(Duration::from_secs(2),&stop)).unwrap().body.unwrap(),b"direct");
         let request=String::from_utf8(server.finish()).unwrap().to_ascii_lowercase();assert!(!request.contains("authorization:"));assert!(!request.contains("proxy-authorization:"));assert!(!request.contains("cookie:"));return;
     }
-    let output=std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact","http_transport::tests::http_transport_environment_proxies_and_credentials_are_ignored","--nocapture"])
+    let mut command=std::process::Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact","http_transport::tests::http_transport_environment_proxies_and_credentials_are_ignored","--nocapture"])
         .env_clear().env("PATH","/usr/bin:/bin").env("HOME","/scratch/home").env("TMPDIR","/scratch/tmp").env("MLV_HTTP_TEST_CHILD","proxy")
-        .env("HTTP_PROXY","http://fixture:fixture@127.0.0.1:1").env("HTTPS_PROXY","http://127.0.0.1:1").env("ALL_PROXY","socks5://127.0.0.1:1").env("NO_PROXY","")
-        .output().unwrap();assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
+        .env("HTTP_PROXY","http://fixture:fixture@127.0.0.1:1").env("HTTPS_PROXY","http://127.0.0.1:1").env("ALL_PROXY","socks5://127.0.0.1:1").env("NO_PROXY","");
+    // Winsock needs SystemRoot to load the provider in this isolated child.
+    #[cfg(windows)]
+    command.env("SystemRoot",std::env::var_os("SystemRoot").unwrap());
+    let output=command.output().unwrap();assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
 }
 #[test]
 fn http_transport_ambient_certificate_paths_are_refused_without_environment_mutation(){
@@ -178,6 +184,8 @@ fn http_transport_actual_response_group_does_not_switch_scheme_after_body_refusa
         let deadline=Instant::now()+Duration::from_secs(3);let mut paths=Vec::new();
         for _ in 0..2{
             let mut stream=loop{match listener.accept(){Ok((stream,_))=>break stream,Err(e)if e.kind()==std::io::ErrorKind::WouldBlock&&Instant::now()<deadline=>thread::sleep(Duration::from_millis(2)),_=>return paths}};
+            // On Windows an accepted socket inherits the listener's nonblocking mode.
+            stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(Duration::from_millis(500))).unwrap();let mut bytes=Vec::new();let mut byte=[0];
             while !bytes.ends_with(b"\r\n\r\n")&&bytes.len()<8192{if stream.read(&mut byte).unwrap_or(0)!=1{return paths;}bytes.push(byte[0]);if bytes[0]!=b'G'{paths.push("unexpected-tls".into());return paths;}}
             let text=String::from_utf8(bytes).unwrap();let path=text.split_whitespace().nth(1).unwrap().to_string();

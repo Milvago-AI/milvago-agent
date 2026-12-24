@@ -26,14 +26,14 @@ const bytes = value => new TextEncoder().encode(JSON.stringify(value)).buffer;
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 
 function fixture() {
-  const listeners = {}, calls = [], storage = {};
+  const listeners = {}, calls = [], storage = {}, receipts = [];
   globalThis.MilvagoAdapters = { resolve: () => ({ id: 'synthetic' }), applyCatalog: () => {} };
   const api = {
     runtime: { getManifest: () => ({ version: '0.5.8', content_scripts: [] }) },
     storage: { managed: { async get() { return { milvago_pin: JSON.stringify(pin) }; } }, local: { async get() { return structuredClone(storage); }, async set(value) { Object.assign(storage, structuredClone(value)); } } },
     // No document receipt: the network observation stands on its own and the pending
     // entries are flushed on their own schedule.
-    tabs: { async sendMessage() { return { ok: true, delivery_id: null, authority }; } },
+    tabs: { async sendMessage(_tab, message) { receipts.push(message.type); return { ok: true, delivery_id: null, authority }; } },
     webRequest: {
       onBeforeRequest: { addListener(l) { listeners.before = l; } },
       onHeadersReceived: { addListener(l) { listeners.headers = l; } },
@@ -48,18 +48,20 @@ function fixture() {
     if (request.op === 'detector_health') {return { accepted_health_ids: [request.batch.id] };}
     throw new Error('unexpected bridge operation ' + request.op);
   };
-  return { runtime: detectionRuntime(api, bridge, 'firefox', () => policy), listeners, calls };
+  return { runtime: detectionRuntime(api, bridge, 'firefox', () => policy), listeners, calls, receipts };
 }
 
 async function request(f, body, tabId = 7, requestId = 'r1') {
+  const start = f.receipts.length;
   f.listeners.before({ requestId, tabId, documentId: 'document-a', frameId: 0, method: 'POST', url: 'https://ai.example.invalid/v1/chat', requestBody: { raw: [{ bytes: bytes(body) }] } });
   f.listeners.headers({ requestId, statusCode: 200, responseHeaders: [{ name: 'content-type', value: 'application/json' }] });
-  // Poll rather than count ticks: `decodeBody` can decompress the body through a
-  // stream, which adds unpredictable asynchronous rounds. A fixed number of `tick()`
-  // calls made the wait implementation-dependent and the suite order-dependent.
-  for (let n = 0; n < 200 && !f.calls.some(call => call.q?.op === 'event_v2' || call.op === 'event_v2'); n++)
-    {await new Promise(resolve => setImmediate(resolve));}
-  await tick();
+  // The runtime remembers the exchange before it asks the document for its
+  // receipt. Each request needs its own signal, even on a busy CI worker.
+  const deadline = performance.now() + 5000;
+  while (!f.receipts.includes('detection-receipt', start)) {
+    assert.ok(performance.now() < deadline, 'missing document receipt request for ' + requestId);
+    await tick();
+  }
 }
 
 const event = (kind, extra = {}) => ({ provider: 'ai.example.invalid', source: 'browser', tool: 'firefox', kind, action: 'observed', characters: kind === 'navigation' ? 0 : 12, labels: [], ...extra });
