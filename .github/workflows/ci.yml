@@ -82,6 +82,9 @@ jobs:
         if: runner.os == 'Linux'
       - run: cargo test --locked --lib --features portable-proxy proxy_service_
         if: runner.os == 'Linux'
+        # The launchd plan comparison runs Python as the unprivileged runner.
+        env:
+          TMPDIR: ${{ runner.temp }}
       - run: cargo test --locked --lib --features portable-proxy proxy_runtime_
         if: runner.os == 'Linux'
       - run: cargo test --locked --manifest-path discovery-engine/Cargo.toml
