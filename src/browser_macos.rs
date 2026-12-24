@@ -127,6 +127,10 @@ fn prepare(data:&[u8],uid:u32,user:Option<String>)->crate::Result<Value>{
         "event_v2"=>&["op","tool","event","delivery_id","caller","browser_authority"],
         "event_complete"=>&["op","tool","delivery_id","completion","caller","browser_authority"],
         "detector_health"=>&["op","tool","batch","caller","browser_authority"],
+        // Page control: the decisions are the managed browsers' own, the enforcement is not.
+        "safari_inspect" if cfg!(feature="safari-page-control")=>&["op","tool","caller","browser_authority","provider","text","upload","observation"],
+        "safari_submit" if cfg!(feature="safari-page-control")=>&["op","tool","caller","browser_authority","provider","text","upload","event","delivery_id","approval_id"],
+        "safari_confirm"|"safari_cancelled" if cfg!(feature="safari-page-control")=>&["op","tool","caller","browser_authority","delivery_id"],
         // Safari cannot claim request custody from an unsupported BlockingResponse
         // API. Enabling inspection needs its own qualified enforcement transport.
         _=>return Err("Safari browser operation unavailable".into()),
@@ -328,6 +332,18 @@ mod tests {
             assert!(prepare(&serde_json::to_vec(&bad).unwrap(),501,None).is_err());
         }
     }
+    #[test]fn safari_adapter_page_control_exists_only_in_its_own_build(){
+        let id="22222222-2222-4222-8222-222222222222";
+        for request in [json!({"op":"safari_inspect","provider":"claude.ai","text":"synthetic","upload":false}),
+            json!({"op":"safari_submit","provider":"claude.ai","text":"synthetic","upload":false,"event":{},"delivery_id":id}),
+            json!({"op":"safari_confirm","delivery_id":id}),json!({"op":"safari_cancelled","delivery_id":id})]{
+            let prepared=prepare(&serde_json::to_vec(&request).unwrap(),501,Some("synthetic".into()));
+            assert_eq!(prepared.is_ok(),cfg!(feature="safari-page-control"));
+            if let Ok(value)=prepared{assert_eq!(value["tool"],"safari");assert_eq!(value["caller"]["uid"],501);}
+            let mut forged=request.clone();forged["check_model"]=json!(true);
+            assert!(prepare(&serde_json::to_vec(&forged).unwrap(),501,None).is_err());
+        }
+    }
     #[test]fn safari_adapter_images_duplicates_extra_documents_and_oversize_are_refused(){
         for raw in [b"[]".as_slice(),br#"{"op":{"image":"synthetic"}}"#,br#"{"op":"status","op":"catalog"}"#,br#"{"op":"status"}{}"#,br#"{"op":"event_v2","event":{"x":1,"x":2}}"#,br#"{"op":"event_v2","event":"image"}"#]{assert!(prepare(raw,501,None).is_err());}
         assert!(prepare(&vec![b' ';transport::MAX_FRAME+1],501,None).is_err());
@@ -444,7 +460,7 @@ mod tests {
     }
     #[test]fn safari_adapter_reporting_cannot_enable_an_unqualified_control_transport(){
         assert!(crate::shadow::BROWSER_TOOLS.contains(&"safari"));
-        assert!(!crate::shadow::BROWSER_CONTROL_TOOLS.contains(&"safari"));
+        assert_eq!(crate::shadow::BROWSER_CONTROL_TOOLS.contains(&"safari"),cfg!(feature="safari-page-control"));
         let state=enrolled_browser_state(true,true);let policy=crate::shadow::cached(&state).unwrap();
         let request=json!({"op":"inspect","tool":"safari","provider":"chatgpt.com","text":"synthetic text","upload":false});
         assert!(crate::native::inspect_request(&policy,&request).is_err());
@@ -452,6 +468,8 @@ mod tests {
         let mut supported=request; supported["tool"]=json!("chrome");
         assert!(crate::native::inspect_request(&policy,&supported).is_ok());
     }
+    // Page control really holds sends, so its build may report them as blocked.
+    #[cfg(not(feature="safari-page-control"))]
     #[test]fn safari_adapter_real_ingress_cannot_invent_request_prevention(){
         let dir=tempfile::tempdir().unwrap();
         {let store=crate::Store::open(dir.path()).unwrap();store.save(&enrolled_browser_state(true,false)).unwrap();}
@@ -464,6 +482,8 @@ mod tests {
         }
         let store=crate::Store::open(dir.path()).unwrap();let state=store.load().unwrap();assert!(state.shadow_queue.is_empty());assert!(state.browser_queue_owners.is_empty());
     }
+    // Page control really holds sends, so its build may report them as blocked.
+    #[cfg(not(feature="safari-page-control"))]
     #[test]fn safari_adapter_completion_cannot_turn_an_observation_into_prevention(){
         let dir=tempfile::tempdir().unwrap();
         {let store=crate::Store::open(dir.path()).unwrap();store.save(&enrolled_browser_state(true,false)).unwrap();}

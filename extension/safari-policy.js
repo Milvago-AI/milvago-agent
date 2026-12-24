@@ -11,7 +11,8 @@ function equalIndices(value,expected){return Array.isArray(value)&&value.length=
 export function safariRequirements(policy){
  const config=policy?.config,services=config?.services,control=config?.browser_control;
  if(!Array.isArray(services)||services.length>128||!object(control)||control.schema!==1||control.tool!=='safari'||control.request_custody!==false
-  ||Object.keys(control).some(key=>!['schema','tool','request_custody','content_services','dlp_services','dlp_inspection_services','target_flags'].includes(key))
+  ||Object.keys(control).some(key=>!['schema','tool','request_custody','content_services','dlp_services','dlp_inspection_services','target_flags','page_control'].includes(key))
+  ||Object.hasOwn(control,'page_control')&&control.page_control!==true
   ||!Array.isArray(control.target_flags)||control.target_flags.length>services.length){throw refused();}
  const owners=new Map();
  for(let i=0;i<services.length;i++){

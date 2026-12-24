@@ -613,5 +613,6 @@
   return {handle,upload,paste,refresh,navigation,dispose(){if(noticeFont){document.fonts?.delete(noticeFont);}api?.storage?.onChanged?.removeListener(appearanceChanged);for(const type of PASTE_EVENTS){win.removeEventListener(type,paste,true);}receipts.length=0;chipTexts.length=0;api?.runtime?.onMessage?.removeListener(receipt);api?.runtime?.onMessage?.removeListener(blocked);disposed=true;close();observer.disconnect();win.clearInterval(navTimer);win.clearInterval(policyTimer);for(const [type,fn]of listeners){document.removeEventListener(type,fn,true);}resetResponses();}};
  }
  globalThis.MilvagoCapture={start};
- if(api&&globalThis.document){void (async()=>{globalThis.__milvagoCapture?.dispose?.();globalThis.__milvagoCapture=true;try{const reply=await api.runtime.sendMessage({type:'catalog'});A.applyCatalog(reply?.catalog);}catch{}const running=start(document,location,message=>api.runtime.sendMessage(message));globalThis.__milvagoCapture=running||false;})();}
+ // Safari decides between observing and controlling first: safari-control.js starts this flow.
+ if(api&&globalThis.document&&!/^(?:safari-web|webkit)-extension:/.test(api.runtime?.getURL?.('')||'')){void (async()=>{globalThis.__milvagoCapture?.dispose?.();globalThis.__milvagoCapture=true;try{const reply=await api.runtime.sendMessage({type:'catalog'});A.applyCatalog(reply?.catalog);}catch{}const running=start(document,location,message=>api.runtime.sendMessage(message));globalThis.__milvagoCapture=running||false;})();}
 })();

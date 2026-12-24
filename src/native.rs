@@ -94,7 +94,7 @@ pub(crate) fn browser_policy(policy: &crate::shadow::ShadowPolicy) -> Value {
 /// A stale-message fence, never a peer identity or a transport authorization.
 /// Policy validity is checked separately on every operation; renewals do not
 /// rebind pending observations to another enrollment.
-fn safari_browser_context(state: &crate::State) -> Result<String> {
+pub(crate) fn safari_browser_context(state: &crate::State) -> Result<String> {
     use sha2::{Digest, Sha256};
     crate::shadow::cached(state)?;
     if state.credential.is_empty() || state.server_url.is_empty()
@@ -231,6 +231,13 @@ pub fn native_message(home: &std::path::Path, request: Value) -> Result<Value> {
             let applied = crate::shadow::complete(&mut state, completion)?;
             store.save(&state)?;
             Ok(json!({"ok":true,"applied":applied}))
+        }
+        #[cfg(all(target_os = "macos", feature = "hybrid-channel", feature = "safari-page-control"))]
+        "safari_inspect" | "safari_submit" | "safari_confirm" | "safari_cancelled" if safari_context.is_some() => {
+            // The broker takes its own lock and checks this context again under it.
+            drop(state);
+            drop(store);
+            crate::browser_broker::macos::answer_safari(home, &request)
         }
         "event_receipt" => {
             if safari_context.is_none() { return Err("Safari context required".into()); }

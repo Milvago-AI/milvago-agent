@@ -86,11 +86,17 @@ export function safariTransport(api,{monotonic=()=>performance.now(),wall=()=>Da
     event_receipt:['op','tool','authority','delivery_id'],
     event_complete:['op','tool','authority','delivery_id','completion'],
     detector_health:['op','tool','authority','batch'],
+    safari_inspect:['op','tool','authority','provider','text','upload','observation'],
+    safari_submit:['op','tool','authority','provider','text','upload','event','delivery_id','approval_id'],
+    safari_confirm:['op','tool','authority','delivery_id'],
+    safari_cancelled:['op','tool','authority','delivery_id'],
    };
    const fields=typeof input.op==='string'&&Object.hasOwn(routes,input.op)?routes[input.op]:null;
    if(!fields||Object.keys(input).some(key=>!fields.includes(key))||!validAuthority(input.authority)){throw refused();}
-   if(['event_v2','event_receipt','event_complete'].includes(input.op)&&!validUUID(input.delivery_id)){throw refused();}
-   for(const [op,key]of [['event_v2','event'],['event_complete','completion'],['detector_health','batch']]){
+   if(['event_v2','event_receipt','event_complete','safari_submit','safari_confirm','safari_cancelled'].includes(input.op)&&!validUUID(input.delivery_id)){throw refused();}
+   if(['safari_inspect','safari_submit'].includes(input.op)&&(typeof input.provider!=='string'||typeof input.text!=='string'||typeof input.upload!=='boolean')
+    ||input.approval_id!==undefined&&!validUUID(input.approval_id)){throw refused();}
+   for(const [op,key]of [['event_v2','event'],['safari_submit','event'],['event_complete','completion'],['detector_health','batch']]){
     if(input.op===op&&!object(input[key])){throw refused();}
    }
    const expected=input.authority;delete input.authority;

@@ -9,6 +9,9 @@ license = "Apache-2.0"
 [features]
 hybrid-channel = ["dep:security-framework", "rustls/aws_lc_rs", "rcgen/aws_lc_rs", "rcgen/zeroize", "dep:slh-dsa", "dep:x509-parser"]
 safari-browser = ["dep:milvago-macos-browser-ipc", "dep:milvago-macos-artifact-identity"]
+# Keeps Safari sites open under DLP control, sends held in the page. Weaker than request
+# custody: test builds only, until qualified on a Mac. Needs hybrid-channel to inspect.
+safari-page-control = ["safari-browser"]
 portable-proxy = ["dep:milvago-proxy-core", "dep:milvago-proxy-inspection", "dep:milvago-proxy-transport", "dep:x509-parser", "dep:milvago-macos-flow-ipc", "dep:milvago-macos-artifact-identity"]
 network-extension = ["portable-proxy", "milvago-macos-flow-ipc/network-provider"]
 systemd-qualification = []

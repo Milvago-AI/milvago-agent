@@ -680,7 +680,10 @@ pub fn report_enforcement(state: &State, report: &Value) -> Result<()> {
 /// value outside it is dropped here rather than sent and refused.
 // Reporting a browser does not qualify its request enforcement transport.
 pub const BROWSER_TOOLS: [&str; 8] = ["chrome", "edge", "firefox", "chromium", "brave", "safari", "vivaldi", "arc"];
+#[cfg(not(feature = "safari-page-control"))]
 pub const BROWSER_CONTROL_TOOLS: [&str; 5] = ["chrome", "edge", "firefox", "chromium", "brave"];
+#[cfg(feature = "safari-page-control")]
+pub const BROWSER_CONTROL_TOOLS: [&str; 6] = ["chrome", "edge", "firefox", "chromium", "brave", "safari"];
 
 /// Record that a browser extension just talked to this agent. Liveness only: it
 /// says the extension is running, never what it did. Returns whether the state

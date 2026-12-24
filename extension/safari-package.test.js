@@ -7,7 +7,7 @@ const options=()=>({version:'1.2.3',minimumSafariVersion:'26.0'});
 test('Safari package source selects a persistent module page and the passive collector',()=>{
  const result=safariManifest(base,options());assert.equal(result.manifest_version,2);assert.equal(result.version,'1.2.3');
  assert.deepEqual(result.background,{scripts:['safari-entry.js'],type:'module',persistent:true});assert.equal(result.browser_specific_settings.safari.strict_min_version,'26.0');
- assert.deepEqual(result.content_scripts,[{matches:base.content_scripts[0].matches,js:['adapters.js','safari-capture.js'],run_at:'document_start',all_frames:false}]);
+ assert.deepEqual(result.content_scripts,[{matches:base.content_scripts[0].matches,js:['adapters.js','capture.js','safari-control.js','safari-capture.js'],run_at:'document_start',all_frames:false}]);
  assert.equal(result.browser_action.default_popup,'safari-popup.html');assert.equal(result.permissions.includes('webRequest'),true);
 });
 test('Safari package source never inherits privileged scripts identities updates or external callers',()=>{
@@ -35,7 +35,7 @@ test('Safari package source cannot widen edition content scripts through malform
 });
 test('Safari package asset inventory is closed and every declared local asset exists',async()=>{
  assert.equal(new Set(safariAssets).size,safariAssets.length);for(const file of safariAssets){assert.match(file,/^[a-zA-Z0-9][a-zA-Z0-9.-]*$/);assert.ok((await readFile(new URL('./'+file,import.meta.url))).length,file);}
- for(const file of ['capture.js','background.js','managed-schema.json','popup.js','safari-package.js','safari-package.test.js']){assert.equal(safariAssets.includes(file),false,file);}
+ for(const file of ['background.js','managed-schema.json','popup.js','safari-package.js','safari-package.test.js']){assert.equal(safariAssets.includes(file),false,file);}
  const result=safariManifest(base,options());for(const file of [result.background.scripts[0],result.browser_action.default_popup,...result.content_scripts[0].js,...result.web_accessible_resources]){assert.equal(safariAssets.includes(file),true,file);}
 });
 test('Safari package module and page resource references stay inside the closed asset graph',async()=>{
