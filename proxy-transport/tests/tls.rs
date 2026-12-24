@@ -89,6 +89,10 @@ fn incoming_tls_refuses_unqualified_http2_and_host_confusion() {
 }
 
 fn upstream_server(identity: &Identity) -> (TcpStream, thread::JoinHandle<Vec<u8>>) {
+    observed_upstream(identity, |_| {})
+}
+
+fn observed_upstream(identity: &Identity, report: impl Fn(usize) + Send + 'static) -> (TcpStream, thread::JoinHandle<Vec<u8>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let config = identity.server();
@@ -96,7 +100,20 @@ fn upstream_server(identity: &Identity) -> (TcpStream, thread::JoinHandle<Vec<u8
         let (stream, _) = listener.accept().unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap(); stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut tls = StreamOwned::new(ServerConnection::new(config).unwrap(), stream);
-        let mut received = Vec::new(); let _ = tls.read_to_end(&mut received); received
+        let mut received = Vec::new();
+        let mut chunk = [0; 4096];
+        loop {
+            match tls.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    received.extend_from_slice(&chunk[..n]);
+                    report(received.len());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        received
     });
     (peer, worker)
 }
@@ -161,11 +178,19 @@ fn exchange(effect: Effect, confirmed: bool, changed_context: bool) -> (Result<u
     let route = JsonRoute::new("synthetic".into(), HOST.into(), "POST".into(), "/send".into(), Schema::Object(vec![Field { name: "prompt".into(), required: true, schema: Schema::Text }])).unwrap();
     let pending = inspect_json(request, &snapshot, &route, deadline()).unwrap().into_pending();
     let identity = Identity::new(HOST); let trust = UpstreamTrust::new(vec![identity.root.clone()]).unwrap();
-    let (peer, worker) = upstream_server(&identity);
+    let (progress, received) = std::sync::mpsc::channel();
+    let (peer, worker) = observed_upstream(&identity, move |n| { let _ = progress.send(n); });
     let upstream = Upstream::establish(&scope(), HOST.into(), peer, &trust, deadline()).unwrap();
     if changed_context { authority.publish(Context::new([1;32], [9;32], [3;32], "uid:1000".into(), [4;32], [5;32], 7, 8).unwrap(), deadline()).unwrap(); }
     let result = pending.decide(lease.context(), Instant::now(), confirmed).map_err(Error::Forward)
-        .and_then(|permit| upstream.forward_authorized(permit, &authority)).map(|sent| sent.request_bytes_written());
+        .and_then(|permit| upstream.forward_authorized(permit, &authority)).map(|sent| {
+            // A successful write can still be in flight when Windows shuts down the socket.
+            // Keep the connection alive until the peer has observed the complete frame.
+            let expected = sent.request_bytes_written();
+            let until = deadline();
+            while received.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap() < expected {}
+            expected
+        });
     (result, worker.join().unwrap())
 }
 
@@ -347,8 +372,9 @@ fn tls_responses_cannot_be_swapped_between_two_clients_of_the_same_host() {
     let identity = Identity::new(HOST); let trust = UpstreamTrust::new(vec![identity.root.clone()]).unwrap();
     let (peer, server) = responding_server(&identity, b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret".to_vec(), Duration::ZERO);
     let sent = Upstream::establish(&scope(), HOST.into(), peer, &trust, deadline()).unwrap().forward_authorized(permit, &authority).unwrap();
+    assert_eq!(server.join().unwrap(), br#"{"prompt":"first"}"#);
     assert!(matches!(sent.relay_to(second, deadline()), Err(Error::IngressMismatch)));
-    drop(first); assert!(client_a.join().unwrap().is_empty()); assert!(client_b.join().unwrap().is_empty()); server.join().unwrap();
+    drop(first); assert!(client_a.join().unwrap().is_empty()); assert!(client_b.join().unwrap().is_empty());
 }
 
 #[test]
@@ -360,8 +386,9 @@ fn an_expired_response_window_cannot_be_renewed_when_the_relay_starts() {
     let (peer, server) = responding_server(&identity, b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret".to_vec(), Duration::ZERO);
     let mut sent = Upstream::establish(&scope(), HOST.into(), peer, &trust, deadline()).unwrap().forward_authorized(permit, &authority).unwrap();
     sent.cap_response_deadline(Instant::now()); sent.cap_response_deadline(Instant::now() + Duration::from_secs(3600));
+    assert_eq!(server.join().unwrap(), br#"{"prompt":"first"}"#);
     assert!(matches!(sent.relay_to(incoming, deadline()), Err(Error::Deadline)));
-    assert!(client.join().unwrap().is_empty()); server.join().unwrap();
+    assert!(client.join().unwrap().is_empty());
 }
 
 #[test]
