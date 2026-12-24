@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {webcrypto,createHash} from 'node:crypto';
 import {JSDOM} from 'jsdom';
+import fileListUtils from 'jsdom/lib/generated/idl/utils.js';
 import './adapters.js';
 import './capture.js';
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -237,7 +238,7 @@ test('a validated file selection names each file and its size to the worker',asy
  const p=page('<form><textarea id="prompt-textarea"></textarea><input type="file"></form>');
  try{await delay(0);
   const input=p.doc.querySelector('input[type="file"]'),files=[new p.dom.window.File(['a,b\n1,2\n'],'report.csv',{type:'text/csv'}),new p.dom.window.File(['notes'],'notes.txt',{type:'text/plain'})];
-  Object.defineProperty(input,'files',{value:files});
+  for(const file of files){fileListUtils.implForWrapper(input.files).push(fileListUtils.implForWrapper(file));}
   await p.controller.upload({type:'change',target:input,isTrusted:true,preventDefault(){},stopImmediatePropagation(){}});
   const submit=p.messages.find(m=>m.type==='submit');
   const sha=text=>createHash('sha256').update(text).digest('hex');

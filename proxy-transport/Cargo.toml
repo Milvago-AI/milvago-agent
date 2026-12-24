@@ -1,0 +1,23 @@
+[package]
+name = "milvago-proxy-transport"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+milvago-proxy-core = { path = "../proxy-core" }
+milvago-proxy-inspection = { path = "../proxy-inspection" }
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+subtle = "=2.6.1"
+
+[dev-dependencies]
+rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "ring"] }
+serde_json = "=1.0.157"
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0

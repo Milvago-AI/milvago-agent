@@ -43,7 +43,7 @@
 use crate::Result;
 use serde::Deserialize;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc,Mutex};
 use std::time::{Duration, Instant};
 
 /// Maximum supported admission budget; the store keeps independent read headroom.
@@ -52,6 +52,7 @@ pub(crate) const MAX_QUEUE_SIZE_MB: usize = 128;
 /// Certificate files are a handful of PEM blocks. Anything larger is a mistake or an
 /// attempt to make the agent read something it should not.
 const MAX_CA_BYTES: u64 = 256 * 1024;
+const MAX_CONFIG_BYTES: usize = 64 * 1024;
 /// How long a parsed file is trusted before it is read again. Same window the log
 /// level has always used, so an edit takes effect without restarting the service.
 const TTL: Duration = Duration::from_secs(5);
@@ -212,6 +213,36 @@ pub struct Config {
     /// What is wrong with the file, if anything, for the operator to read. It never
     /// names a path: the log file is diagnostic, not a place to publish layout.
     pub problem: Option<&'static str>,
+    // The client consumes these already read bytes, never reopens private_ca.
+    ca_snapshot: Option<CaSnapshot>,
+}
+
+#[derive(Clone,PartialEq,Eq)]
+struct CaSnapshot(Arc<[u8]>);
+impl std::fmt::Debug for CaSnapshot {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.debug_struct("CaSnapshot").field("bytes",&self.0.len()).finish()
+    }
+}
+
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Source {
+    Installed,
+    // Parser/TLS fixtures explicitly use a disposable unprivileged source.
+    // Production entry points always select Installed, even in test builds.
+    #[cfg(test)]
+    Fixture,
+}
+impl Source {
+    fn protected(self)->bool{cfg!(target_os="macos")&&self==Self::Installed}
+    fn read(self,path:&Path,limit:usize)->std::io::Result<Vec<u8>>{
+        #[cfg(target_os="macos")]
+        if self.protected(){return crate::protected_unix::read_regular(path,0,limit);}
+        let _=self;
+        crate::read_regular(path,limit).map_err(|error|match error.downcast::<std::io::Error>(){
+            Ok(error)=>*error,Err(_)=>std::io::Error::other("configuration file rejected"),
+        })
+    }
 }
 
 impl Default for Config {
@@ -226,6 +257,7 @@ impl Default for Config {
             proxy: None,
             listen: Listen::default(),
             problem: None,
+            ca_snapshot: None,
         }
     }
 }
@@ -255,7 +287,9 @@ pub(crate) fn beside(state: &Path, name: &str) -> PathBuf {
 ///
 /// A packaged Linux install keeps it in `/etc/<name>`, root's: under
 /// `/var/lib/<name>` the agent account owns the state and could choose its own
-/// certificate authorities or open its listener to the network.
+/// certificate authorities or open its listener to the network. A packaged Mac
+/// uses root-owned config beside the service-owned state leaf; every directory
+/// and file is verified before administrator-controlled bytes are read.
 pub fn directory(state: &Path) -> PathBuf {
     #[cfg(unix)]
     if state.parent() == Some(Path::new("/var/lib")) {
@@ -362,7 +396,7 @@ fn resolve_proxy(value: &str) -> Option<std::result::Result<reqwest::Url, &'stat
 /// directory. A relative path is the whole contract: an absolute path, a parent
 /// traversal, a symbolic link or a junction would let whoever can write the value
 /// point the agent somewhere it is not meant to read.
-fn resolve_ca(directory: &Path, value: &str) -> std::result::Result<PathBuf, &'static str> {
+fn resolve_ca(directory: &Path, value: &str, source:Source) -> std::result::Result<(PathBuf,CaSnapshot), &'static str> {
     let value = value.trim();
     if value.is_empty() {
         return Err("tls.allow_private_ca is set but tls.ca_file is empty");
@@ -388,7 +422,11 @@ fn resolve_ca(directory: &Path, value: &str) -> std::result::Result<PathBuf, &'s
     if !full.starts_with(&root) {
         return Err("tls.ca_file must stay inside the configuration directory");
     }
-    Ok(full)
+    // On Mac verify the original components, so canonicalization cannot hide a
+    // symlink. Other platforms retain their existing canonical-path contract.
+    let read_path=if source.protected(){&path}else{&full};
+    let bytes=source.read(read_path,MAX_CA_BYTES as usize).map_err(|_|"tls.ca_file could not be read as a protected bounded file")?;
+    Ok((full,CaSnapshot(Arc::from(bytes))))
 }
 
 /// The verbosity an older installation left in `state\milvago.conf`. Read so an
@@ -413,8 +451,13 @@ fn legacy_level(state: &Path) -> Option<crate::log::Level> {
 /// read or understood yields the documented defaults plus the reason, so a damaged
 /// configuration can lower verbosity but can never loosen TLS.
 pub fn load(state: &Path) -> Config {
+    load_from(state,Source::Installed)
+}
+
+fn load_from(state:&Path,source:Source)->Config{
     let directory = directory(state);
-    let text = match std::fs::read_to_string(directory.join("milvago.toml")) {
+    let text = match source.read(&directory.join("milvago.toml"),MAX_CONFIG_BYTES).and_then(|bytes|
+        String::from_utf8(bytes).map_err(|_|std::io::Error::new(std::io::ErrorKind::InvalidData,"configuration is not UTF-8"))) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let level = legacy_level(state).unwrap_or_default();
@@ -452,6 +495,11 @@ pub fn load(state: &Path) -> Config {
     let Some(peers) = document.network.allowed_peers.iter().map(|range| Cidr::parse(range)).collect::<Option<Vec<_>>>() else {
         return Config::with("network.allowed_peers must be CIDR ranges, such as 172.16.0.0/12");
     };
+    let (private_ca,ca_snapshot)=if document.tls.allow_private_ca{
+        match resolve_ca(&directory,&document.tls.ca_file,source){
+            Ok((path,bytes))=>(Some(Ok(path)),Some(bytes)),Err(reason)=>(Some(Err(reason)),None),
+        }
+    }else{(None,None)};
     Config {
         queue: QueueLimits {
             max_events: document.queue.max_events,
@@ -460,10 +508,8 @@ pub fn load(state: &Path) -> Config {
         level,
         max_file_bytes: document.logging.max_file_mb * 1024 * 1024,
         retained_files: document.logging.retained_files,
-        private_ca: document
-            .tls
-            .allow_private_ca
-            .then(|| resolve_ca(&directory, &document.tls.ca_file)),
+        private_ca,
+        ca_snapshot,
         system_store: document.tls.system_store,
         proxy: resolve_proxy(&document.network.proxy),
         listen: Listen { address, peers },
@@ -473,19 +519,23 @@ pub fn load(state: &Path) -> Config {
 
 struct Cached {
     state: PathBuf,
+    source: Source,
     config: Config,
     checked: Instant,
 }
 
-static STATE: Mutex<Option<PathBuf>> = Mutex::new(None);
+static STATE: Mutex<Option<(PathBuf,Source)>> = Mutex::new(None);
 static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
 
 /// Point the configuration at an agent's state directory. Called once when a service
 /// starts, and once per command-line invocation that names one, so a one-shot
 /// `sync` honours `[tls]` exactly like the running service.
 pub fn open(state: &Path) {
+    open_from(state,Source::Installed)
+}
+fn open_from(state:&Path,source:Source){
     if let Ok(mut guard) = STATE.lock() {
-        *guard = Some(state.to_path_buf());
+        *guard = Some((state.to_path_buf(),source));
     }
     if let Ok(mut guard) = CACHE.lock() {
         *guard = None;
@@ -494,14 +544,18 @@ pub fn open(state: &Path) {
 
 /// The settings for one state directory, re-read at most once per TTL.
 pub fn for_state(state: &Path) -> Config {
-    let Ok(mut guard) = CACHE.lock() else { return load(state) };
+    for_state_from(state,Source::Installed)
+}
+fn for_state_from(state:&Path,source:Source)->Config{
+    let Ok(mut guard) = CACHE.lock() else { return load_from(state,source) };
     let fresh = guard
         .as_ref()
-        .is_some_and(|cached| cached.state == state && cached.checked.elapsed() < TTL);
+        .is_some_and(|cached| cached.state == state && cached.source==source && cached.checked.elapsed() < TTL);
     if !fresh {
         *guard = Some(Cached {
             state: state.to_path_buf(),
-            config: load(state),
+            source,
+            config: load_from(state,source),
             checked: Instant::now(),
         });
     }
@@ -511,10 +565,10 @@ pub fn for_state(state: &Path) -> Config {
 /// The settings for the directory `open` registered, or the documented defaults when
 /// nothing has been registered - a test, or a command that names no state directory.
 pub fn current() -> Config {
-    let Some(state) = STATE.lock().ok().and_then(|guard| guard.clone()) else {
+    let Some((state,source)) = STATE.lock().ok().and_then(|guard| guard.clone()) else {
         return Config::default();
     };
-    for_state(&state)
+    for_state_from(&state,source)
 }
 
 /// Force the next read to hit the file. Tests only; the TTL covers production.
@@ -525,13 +579,20 @@ pub(crate) fn invalidate() {
     }
 }
 
+/// Explicit source for isolated parser/sink fixtures. Never available in a
+/// production binary and never selected by the public configuration entry points.
+#[cfg(test)]
+pub(crate) fn fixture_for_state(state:&Path)->Config{for_state_from(state,Source::Fixture)}
+
 /// Apply the configured HTTPS trust to the one client every network call goes
 /// through. The public roots stay in place; a private authority is added to them.
 /// Nothing here ever accepts an invalid certificate or an unmatched host name.
 pub fn apply_tls(
     builder: reqwest::blocking::ClientBuilder,
 ) -> Result<reqwest::blocking::ClientBuilder> {
-    let config = current();
+    apply_configured_tls(builder,current())
+}
+pub(crate) fn apply_configured_tls(builder:reqwest::blocking::ClientBuilder,config:Config)->Result<reqwest::blocking::ClientBuilder>{
     // The feature loads the system roots by default; only the administrator turns them on.
     let builder = builder.tls_built_in_native_certs(config.system_store);
     let builder = match config.proxy {
@@ -539,9 +600,9 @@ pub fn apply_tls(
         Some(proxy) => builder.proxy(reqwest::Proxy::all(proxy?)?),
     };
     let Some(configured) = config.private_ca else { return Ok(builder) };
-    let path = configured?;
-    let pem = std::fs::read(path).map_err(|_| "tls.ca_file could not be read")?;
-    let certificates = reqwest::Certificate::from_pem_bundle(&pem)
+    let _path = configured?;
+    let pem=config.ca_snapshot.ok_or("tls.ca_file verified snapshot unavailable")?;
+    let certificates = reqwest::Certificate::from_pem_bundle(&pem.0)
         .map_err(|_| "tls.ca_file is not a valid PEM certificate")?;
     if certificates.is_empty() {
         return Err("tls.ca_file contains no certificate".into());
@@ -559,6 +620,9 @@ mod tests {
     use crate::log::Level;
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, TcpListener};
+
+    fn load(state:&Path)->Config{super::load_from(state,Source::Fixture)}
+    fn open(state:&Path){super::open_from(state,Source::Fixture)}
 
     /// A state directory under a temporary root, so `parent()` is unique per test.
     fn home(root: &Path) -> PathBuf {
@@ -581,6 +645,51 @@ mod tests {
         assert_eq!(configuration.max_file_bytes, 10 * 1024 * 1024);
         assert!(configuration.private_ca.is_none());
         assert!(!directory(&state).join("milvago.toml").exists());
+    }
+
+    #[test]
+    fn configuration_input_is_bounded_utf8_and_typed(){
+        let root=tempfile::tempdir().unwrap();let state=home(root.path());let path=directory(&state).join("milvago.toml");
+        std::fs::write(&path,format!("#{}","x".repeat(MAX_CONFIG_BYTES-1))).unwrap();
+        assert_eq!(load(&state),Config::default());
+        for bytes in [vec![b'x';MAX_CONFIG_BYTES+1],b"\x89PNG\r\n\x1a\n".to_vec(),b"[logging]\nlevel = 123\n".to_vec(),b"[network]\nbind_address = [\"0.0.0.0\"]\n".to_vec()]{
+            std::fs::write(&path,bytes).unwrap();let config=load(&state);
+            assert!(config.problem.is_some());assert!(config.private_ca.is_none());assert!(!config.system_store);assert!(config.listen.address.is_loopback());
+        }
+    }
+
+    #[test]
+    fn configuration_cache_never_reuses_a_fixture_source_as_installed_authority(){
+        let _serial=crate::log::TEST_LOCK.lock().unwrap_or_else(|error|error.into_inner());
+        let root=tempfile::tempdir().unwrap();let state=home(root.path());write_config(&state,"[logging]\nlevel=\"debug\"\nmax_file_mb=10\nretained_files=5\n");
+        assert_eq!(super::for_state_from(&state,Source::Fixture).level,Level::Debug);
+        let installed=super::for_state(&state);
+        assert!(CACHE.lock().unwrap().as_ref().unwrap().source==Source::Installed);
+        #[cfg(target_os="macos")]{assert!(installed.problem.is_some());assert_eq!(installed.level,Level::Info);}
+        #[cfg(not(target_os="macos"))]{assert_eq!(installed.level,Level::Debug);}
+        assert_eq!(super::for_state_from(&state,Source::Fixture).level,Level::Debug);
+        assert!(CACHE.lock().unwrap().as_ref().unwrap().source==Source::Fixture);
+        *CACHE.lock().unwrap()=None;
+    }
+
+    #[cfg(target_os="macos")]
+    #[test]
+    fn macos_configuration_production_loader_refuses_service_owned_settings(){
+        assert_ne!(unsafe{libc::geteuid()},0,"this fixture requires an isolated non-root account");
+        let root=tempfile::tempdir().unwrap();let state=home(root.path());
+        write_config(&state,"[tls]\nsystem_store=true\n[network]\nbind_address=\"0.0.0.0\"\n");
+        let config=super::load(&state);assert!(config.problem.is_some());
+        assert!(!config.system_store);assert!(config.private_ca.is_none());assert!(config.listen.address.is_loopback());
+    }
+
+    #[test]
+    fn configuration_debug_never_contains_the_certificate_snapshot(){
+        let root=tempfile::tempdir().unwrap();let state=home(root.path());
+        let content=b"synthetic-private-certificate-content-never-log";
+        std::fs::write(directory(&state).join("certs/ca.pem"),content).unwrap();
+        write_config(&state,"[tls]\nallow_private_ca=true\nca_file=\"certs/ca.pem\"\n");
+        let config=load(&state);assert!(matches!(config.private_ca,Some(Ok(_))));
+        assert!(!format!("{config:?}").contains(std::str::from_utf8(content).unwrap()));
     }
 
     #[test]
@@ -857,6 +966,10 @@ mod tests {
 
     /// Serve exactly one HTTPS request and return the port it listened on.
     fn serve(authority: &Authority) -> u16 {
+        serve_response(authority, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    }
+
+    fn serve_response(authority: &Authority, response: &'static [u8]) -> u16 {
         let config = std::sync::Arc::new(
             rustls::ServerConfig::builder_with_provider(
                 rustls::crypto::ring::default_provider().into(),
@@ -878,7 +991,7 @@ mod tests {
             if channel.read(&mut buffer).is_err() {
                 return;
             }
-            let _ = channel.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            let _ = channel.write_all(response);
             let _ = channel.flush();
         });
         port
@@ -964,5 +1077,65 @@ mod tests {
         assert!(apply_tls(reqwest::blocking::Client::builder()).is_err());
 
         open(root.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_campaign_uses_only_the_selected_private_authority() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = home(root.path());
+        let approved = authority(vec!["127.0.0.1".into()], true);
+        let other = authority(vec!["127.0.0.1".into()], true);
+        trust(&state_dir, &approved);
+        let settings = load(&state_dir);
+        let registration = crate::State { credential: "fixture".into(), ..Default::default() };
+        let check_port = |port: u16, settings: Config| {
+            let provision = crate::bootstrap::InstallerProvision {
+                server_url: format!("https://127.0.0.1:{port}"),
+                update_public_key: STANDARD.encode(ed25519_dalek::SigningKey::from_bytes(&[91; 32]).verifying_key().to_bytes()),
+                policy_public_key: String::new(), bootstrap_token: String::new(),
+                profile_id: uuid::Uuid::new_v4(), edition: crate::extension_update::EDITION.into(),
+                platform: "macos".into(), version: "0.8.32".into(), expires_at: milvago_browser_agent::Timestamp::now(),
+            };
+            crate::update::confirm_native_campaign(settings, &provision, &registration,
+                "0.8.32", b"{}", b"{}", |_| panic!("no package authorized"), || Ok(())).err().unwrap()
+        };
+        // A pinned build requires an enrolled channel even with an approved private CA.
+        // Keep the listener unserved so any unexpected connection is observable.
+        if option_env!("MILVAGO_HYBRID_BOOTSTRAP").is_some() {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            for config in [Config::default(), settings] {
+                let error = check_port(listener.local_addr().unwrap().port(), config);
+                assert_eq!(error.to_string(), "missing trusted updater channel");
+                assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+            }
+            return;
+        }
+        let check = |server: &Authority, settings: Config| {
+            let port = serve_response(server, b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+            check_port(port, settings)
+        };
+        let rejects_certificate = |error: Box<dyn std::error::Error + Send + Sync>| {
+            error.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_connect)
+        };
+        let untrusted = check(&approved, Config::default());
+        assert_eq!(crate::maintenance_diagnostic::reason(untrusted.as_ref()),
+            crate::maintenance_diagnostic::Reason(c"tls_unknown_issuer", 0));
+        assert!(rejects_certificate(untrusted));
+        assert_eq!(check(&approved, settings.clone()).to_string(), "no eligible macOS release");
+        assert!(rejects_certificate(check(&other, settings)));
+    }
+
+    #[test]
+    fn configuration_tls_uses_the_loaded_certificate_bytes_after_path_replacement(){
+        let root=tempfile::tempdir().unwrap();let state=home(root.path());
+        let original=authority(vec!["127.0.0.1".into()],true);let replacement=authority(vec!["127.0.0.1".into()],true);
+        trust(&state,&original);let config=load(&state);assert!(matches!(config.private_ca,Some(Ok(_))));
+        std::fs::write(directory(&state).join("certs/ca.pem"),replacement.ca_pem.as_bytes()).unwrap();
+        let client=apply_configured_tls(reqwest::blocking::Client::builder().timeout(Duration::from_secs(5)).redirect(reqwest::redirect::Policy::none()),config).unwrap().build().unwrap();
+        let old=serve(&original);assert_eq!(client.get(format!("https://127.0.0.1:{old}/")).send().unwrap().status().as_u16(),200);
+        let changed=serve(&replacement);assert!(client.get(format!("https://127.0.0.1:{changed}/")).send().is_err());
     }
 }

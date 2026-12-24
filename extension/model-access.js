@@ -368,6 +368,15 @@ function controlledRequestDecision(details,policy,wire,approval,adapter,u,base){
  const direct=(u&&apiHosts[hostOf(u)])||!u;
  const read=!!u&&['GET','HEAD','OPTIONS'].includes(details.method)&&!details.requestBody;
  if(direct&&masks(policy)&&!read){return {...base,reason:'control_unavailable'};}
+ // A private JSON send can carry an entire draft without a model. Outside
+ // the catalogue there is no verified text path to pair with a DOM submit.
+ // Keep the two-key discovery heuristic and legacy masking independent.
+ if(policy.config?.dlp_control?.enabled===true&&wire?.readable&&!wire.route&&!wire.draft&&!wire.paste&&!wire.file){
+  const body=wire.body;
+  const explicit=body&&['input','prompt','messages'].some(key=>Object.hasOwn(body,key)&&
+   (typeof body[key]==='string'||(body[key]!==null&&typeof body[key]==='object')));
+  if(explicit||promptShaped(body,wire.keys)){return {...base,reason:'control_unavailable',unattributed:true};}
+ }
  const verdict=contentDecision(details,policy,wire,approval,adapter);
  if(verdict.seal){return {...base,reason:'control_unavailable',...(verdict.quiet?{quiet:true}:{})};}
  if(verdict.allow){return {...base,allow:true,strip:!!verdict.strip,approved:!!verdict.approved,...(verdict.consumed?{consumed:verdict.consumed}:{})};}

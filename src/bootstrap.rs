@@ -4,7 +4,7 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use chrono::{DateTime, Utc};
+use milvago_browser_agent::Timestamp;
 
 use serde::{Deserialize, Serialize};
 use std::{io::Read, path::Path};
@@ -21,7 +21,7 @@ pub struct InstallerProvision {
     pub edition: String,
     pub platform: String,
     pub version: String,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub struct PendingInstallation {
@@ -45,8 +45,16 @@ pub struct MachineBinding {
 
 fn machine_name() -> String {
     #[cfg(windows)]
-    let name = std::env::var("COMPUTERNAME").unwrap_or_default();
-    #[cfg(not(windows))]
+    let name = {
+        #[link(name="kernel32")]
+        unsafe extern "system"{fn GetComputerNameExW(kind:u32,buffer:*mut u16,size:*mut u32)->i32;}
+        let mut buffer=[0u16;256];let mut size=buffer.len() as u32;
+        if unsafe{GetComputerNameExW(0,buffer.as_mut_ptr(),&mut size)}==0{String::new()}
+        else{buffer.get(..size as usize).and_then(|name|String::from_utf16(name).ok()).unwrap_or_default()}
+    };
+    #[cfg(target_os = "macos")]
+    let name = crate::macos::hostname().unwrap_or_default();
+    #[cfg(not(any(windows, target_os = "macos")))]
     let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
     name.trim().chars().filter(|c| !c.is_control()).take(100).collect()
 }
@@ -56,7 +64,8 @@ fn machine_name() -> String {
 /// Windows: MachineGuid and the machine account domain SID (sysprep regenerates the
 /// latter; which clone tools change which is measured, not assumed — see the notes).
 /// Linux: /etc/machine-id, regenerated on first boot of a properly sealed image.
-fn machine_fingerprint() -> Option<String> {
+/// macOS: IOPlatformUUID from the platform registry, never an installer-provided ID.
+pub(crate) fn machine_fingerprint() -> Option<String> {
     #[cfg(windows)]
     {
         #[link(name = "advapi32")]
@@ -79,7 +88,8 @@ fn machine_fingerprint() -> Option<String> {
             return None;
         }
         let guid = String::from_utf16(&guid[..guid.iter().position(|&c| c == 0)?]).ok()?;
-        let name = wide(&machine_name());
+        let name=machine_name();if name.is_empty(){return None;}
+        let name = wide(&name);
         let (mut sid, mut sid_len, mut domain, mut domain_len, mut kind) = ([0u8; 68], 68u32, [0u16; 256], 256u32, 0u32);
         if unsafe { LookupAccountNameW(std::ptr::null(), name.as_ptr(), sid.as_mut_ptr().cast(), &mut sid_len,
             domain.as_mut_ptr(), &mut domain_len, &mut kind) } == 0 {
@@ -102,8 +112,44 @@ fn machine_fingerprint() -> Option<String> {
         let id = id.trim();
         (id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())).then(|| id.to_owned())
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    { crate::macos::platform_uuid().map(|id| format!("macos|{id}")) }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     { None }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn canonical_hardware_uuid(value: &str) -> Option<String> {
+    // A registry string is not an arbitrary identifier or a nil placeholder.
+    if value.len() != 36 || value.bytes().enumerate().any(|(index, byte)| {
+        if [8, 13, 18, 23].contains(&index) { byte != b'-' } else { !byte.is_ascii_hexdigit() }
+    }) { return None; }
+    let uuid = Uuid::parse_str(value).ok()?;
+    (!uuid.is_nil() && uuid != Uuid::max()).then(|| uuid.hyphenated().to_string())
+}
+
+#[cfg(test)]
+mod hardware_identity_tests {
+    #[cfg(windows)]
+    #[test]
+    fn platform_support_windows_machine_name_ignores_process_environment(){
+        let name=super::machine_name();assert!(!name.is_empty());
+        if std::env::var_os("MILVAGO_MACHINE_NAME_CHILD").is_some(){
+            assert_ne!(name,std::env::var("COMPUTERNAME").unwrap());return;
+        }
+        let status=std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","bootstrap::hardware_identity_tests::platform_support_windows_machine_name_ignores_process_environment"])
+            .env("MILVAGO_MACHINE_NAME_CHILD","1").env("COMPUTERNAME","NOT A REAL COMPUTER NAME")
+            .status().unwrap();
+        assert!(status.success());
+    }
+    #[test]
+    fn platform_support_uuid_has_one_canonical_non_placeholder_shape() {
+        assert_eq!(super::canonical_hardware_uuid("AB123456-1234-4321-ABCD-0123456789AB").as_deref(), Some("ab123456-1234-4321-abcd-0123456789ab"));
+        for value in ["", "ab12345612344321abcd0123456789ab", "{ab123456-1234-4321-abcd-0123456789ab}", "ab123456-1234-4321-abcd-0123456789ab\n", "00000000-0000-0000-0000-000000000000", "ffffffff-ffff-ffff-ffff-ffffffffffff", "ab123456-1234-4321-abcd-0123456789ax", "éééééééééééééééééé"] {
+            assert!(super::canonical_hardware_uuid(value).is_none());
+        }
+    }
 }
 
 /// A DNS name (any case, returned lower-case) or an Entra tenant ID; `None` otherwise.
@@ -213,14 +259,20 @@ fn windows_string(path: &str, value: &str) -> Option<String> {
         .then(|| String::from_utf16_lossy(&data[..data.iter().position(|&c| c == 0).unwrap_or(data.len())]))
 }
 
+// Never send the deployment key over the original transport just because
+// a copied certificate can no longer be opened on the destination machine.
+fn allow_clone_enrollment(credential:&str, pinned:bool)->bool {
+    pinned || !credential.starts_with("mtls-v1:")
+}
+
 /// Bind an identity to this machine the first time it is seen, and turn a copy of it
 /// found on another machine into a new installation. The copy's identity is archived
 /// before anything else, so two machines never share a credential, even when no
 /// deployment key is available to register the copy again.
 fn follow_machine(home: &Path, edition: &str, fingerprint: Option<String>, host: &str) -> Result<()> {
     let Some(fingerprint) = fingerprint else { return Ok(()) };
+    let store = Store::open(home)?;
     let (label, provision) = {
-        let store = Store::open(home)?;
         let mut state = store.load()?;
         if state.credential.is_empty() && state.pending_installation.is_none() {
             return Ok(());
@@ -239,17 +291,17 @@ fn follow_machine(home: &Path, edition: &str, fingerprint: Option<String>, host:
                 return store.save(&state);
             }
         };
-        crate::log::info("this identity was issued on another machine (cloned image); archived, re-registering as a new device");
+        // Archive and replace under the same lock. A concurrent installer must
+        // never supply a different identity between the two operations.
         store.archive_identity()?;
-        store.save(&State::default())?;
         let label = match binding.label.strip_prefix(binding.host.as_str()) {
             Some(suffix) if !binding.host.is_empty() => format!("{host}{suffix}"),
             _ => host.to_string(),
         };
-        (label, binding.provision)
+        let allowed = allow_clone_enrollment(&state.credential, option_env!("MILVAGO_HYBRID_BOOTSTRAP").is_some());
+        (label, binding.provision.filter(|_| allowed))
     };
-    let store = Store::open(home)?;
-    let mut state = store.load()?;
+    let mut state = State::default();
     let provision = provision.filter(|p| p.validate_stored(edition).is_ok());
     if let Some(provision) = &provision {
         let mut secret = [0; 32];
@@ -299,7 +351,7 @@ impl InstallerProvision {
         if self.edition != edition
             || !matches!(edition, "community" | "commercial")
             || self.platform != std::env::consts::OS
-            || self.expires_at <= Utc::now()
+            || self.expires_at <= Timestamp::now()
             || URL_SAFE_NO_PAD.decode(&self.bootstrap_token)?.len() != 32
         {
             return Err("installation provisioning rejected".into());
@@ -365,7 +417,7 @@ pub fn stage(
             // An old/expired package may repair files, but cannot authorize
             // re-enrollment. A current organization MSI records explicit intent
             // without requiring connectivity during installation.
-            if provision.version != env!("CARGO_PKG_VERSION") || provision.expires_at <= Utc::now() {
+            if provision.version != env!("CARGO_PKG_VERSION") || provision.expires_at <= Timestamp::now() {
                 return Ok(());
             }
             provision.validate(edition)?;
@@ -471,6 +523,37 @@ pub fn installation_server(home: &Path) -> Result<String> {
     Ok(url.trim_end_matches('/').to_owned())
 }
 
+/// Bounded wire exchange only. Callers validate their provision and pending
+/// transaction before entry; this helper never opens a Store or follows clones.
+/// Root installation supplies its durably frozen first-request metadata.
+pub(crate) fn installation_exchange(pending:&PendingInstallation,platform:&str,version:&str,
+    capabilities:&[&str])->Result<InstallationReply>{
+    installation_exchange_with_budget(pending,platform,version,capabilities,&||Ok(std::time::Duration::from_secs(8)))
+}
+pub(crate) fn installation_exchange_with_budget(pending:&PendingInstallation,platform:&str,version:&str,
+    capabilities:&[&str],remaining:&impl Fn()->Result<std::time::Duration>)->Result<InstallationReply>{
+    let origin = crate::trusted_url(&pending.provision.server_url)?;
+    let request = crate::enrollment_request(&origin,"/v2/install")?
+        .bearer_auth(&pending.provision.bootstrap_token)
+        .json(&serde_json::json!({"installation_id":pending.installation_id,"installation_secret":pending.installation_secret,
+            "hostname":pending.hostname,"platform":platform,"version":version,"capabilities":capabilities,
+            "machine_domains":machine_domains()}));
+    let timeout=remaining()?.min(std::time::Duration::from_secs(8));
+    if timeout.is_zero(){return Err("installation deadline expired".into());}
+    let response=request.timeout(timeout).send()?.error_for_status()?;
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    response.take(16385).read_to_end(&mut bytes)?;
+    if bytes.len() > 16384 { return Err("installation response too large".into()); }
+    let reply:InstallationReply=serde_json::from_slice(&bytes)?;
+    if URL_SAFE_NO_PAD.decode(&reply.credential)?.len()!=32{return Err("invalid device credential".into());}
+    Ok(reply)
+}
+#[derive(Deserialize)]
+pub(crate) struct InstallationReply{
+    pub(crate) device_id:Uuid,
+    pub(crate) credential:String,
+}
+
 pub fn resume(home: &Path, edition: &str, capabilities: &[&str]) -> Result<()> {
     follow_machine(home, edition, machine_fingerprint(), &machine_name())?;
     // A failed probe must not interrupt normal policy/event sync for an existing
@@ -490,27 +573,7 @@ pub fn resume(home: &Path, edition: &str, capabilities: &[&str]) -> Result<()> {
         return Ok(());
     };
     pending.provision.validate_stored(edition)?;
-    let origin = crate::trusted_url(&pending.provision.server_url)?;
-    let response = crate::client()?.post(origin.join("/v2/install")?)
-        .bearer_auth(&pending.provision.bootstrap_token)
-        .json(&serde_json::json!({"installation_id":pending.installation_id,"installation_secret":pending.installation_secret,
-            "hostname":pending.hostname,"platform":std::env::consts::OS,"version":env!("CARGO_PKG_VERSION"),"capabilities":capabilities,
-            "machine_domains":machine_domains()}))
-        .send()?.error_for_status()?;
-    let mut bytes = Vec::new();
-    response.take(16385).read_to_end(&mut bytes)?;
-    if bytes.len() > 16384 {
-        return Err("installation response too large".into());
-    }
-    #[derive(Deserialize)]
-    struct Reply {
-        device_id: Uuid,
-        credential: String,
-    }
-    let reply: Reply = serde_json::from_slice(&bytes)?;
-    if URL_SAFE_NO_PAD.decode(&reply.credential)?.len() != 32 {
-        return Err("invalid device credential".into());
-    }
+    let reply=installation_exchange(pending,std::env::consts::OS,env!("CARGO_PKG_VERSION"),capabilities)?;
     let store = Store::open(home)?;
     let mut current = store.load()?;
     if !current.credential.is_empty()
@@ -626,7 +689,7 @@ mod tests {
             edition: "community".into(),
             platform: std::env::consts::OS.into(),
             version: env!("CARGO_PKG_VERSION").into(),
-            expires_at: Utc::now() + chrono::Duration::days(1),
+            expires_at: Timestamp::now() + time::Duration::days(1),
         }
     }
     #[test]
@@ -642,6 +705,13 @@ mod tests {
         // Read-only on this machine: whatever it declares is well formed and bounded.
         let domains = machine_domains();
         assert!(domains.len() <= 4 && domains.iter().all(|d| d["name"].as_str().and_then(domain_name).is_some()));
+    }
+    #[test]
+    fn copied_certificate_requires_a_pinned_bootstrap() {
+        let marker=format!("mtls-v1:{}",Uuid::new_v4());
+        assert!(!allow_clone_enrollment(&marker,false));
+        assert!(allow_clone_enrollment(&marker,true));
+        assert!(allow_clone_enrollment(&URL_SAFE_NO_PAD.encode([7;32]),false));
     }
     #[test]
     fn a_cloned_identity_is_archived_and_re_registers_under_the_clones_name() {
@@ -784,7 +854,7 @@ mod tests {
             match mutation {
                 0 => p.edition = "commercial".into(),
                 1 => p.server_url = "http://untrusted.example".into(),
-                _ => p.expires_at = Utc::now() - chrono::Duration::hours(1),
+                _ => p.expires_at = Timestamp::now() - time::Duration::hours(1),
             };
             assert!(
                 stage(
@@ -809,7 +879,7 @@ mod tests {
         state.server_url = p.server_url.clone(); state.public_key = p.policy_public_key.clone();
         state.credential = URL_SAFE_NO_PAD.encode([75;32]);
         store.save(&state).unwrap(); drop(store);
-        p.expires_at = Utc::now()-chrono::Duration::days(1);
+        p.expires_at = Timestamp::now()-time::Duration::days(1);
         assert!(stage(dir.path(), &serde_json::to_vec(&p).unwrap(), "test-device", "community", false).is_ok());
         assert!(stage(dir.path(), b"{}", "test-device", "community", false).is_ok());
         assert_eq!(Store::open(dir.path()).unwrap().load().unwrap().credential,state.credential);
@@ -870,7 +940,7 @@ mod tests {
         store.save(&foreign).unwrap();
         drop(store);
         let mut expired = provision();
-        expired.expires_at = Utc::now() - chrono::Duration::hours(1);
+        expired.expires_at = Timestamp::now() - time::Duration::hours(1);
         assert!(stage(dir.path(), &serde_json::to_vec(&expired).unwrap(), "test-device", "community", true).is_err());
         let kept = Store::open(dir.path()).unwrap().load().unwrap();
         assert_eq!(kept.credential, foreign.credential);

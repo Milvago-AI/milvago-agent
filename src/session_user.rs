@@ -60,7 +60,7 @@ fn raw_user() -> Option<String> {
 
 // systemd-logind: the active session of the physical seat, then its user.
 // Headless hosts (no seat0 session) or a missing loginctl yield None.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn raw_user() -> Option<String> {
     let session = loginctl(&["show-seat", "seat0", "-p", "ActiveSession", "--value"])?;
     if session.is_empty()
@@ -73,7 +73,7 @@ fn raw_user() -> Option<String> {
     loginctl(&["show-session", &session, "-p", "Name", "--value"])
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn loginctl(args: &[&str]) -> Option<String> {
     // Absolute: the root daemon never resolves a tool through PATH.
     let output = std::process::Command::new("/usr/bin/loginctl").args(args).output().ok()?;
@@ -82,6 +82,12 @@ fn loginctl(args: &[&str]) -> Option<String> {
     }
     Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
+
+#[cfg(target_os = "macos")]
+fn raw_user() -> Option<String> { crate::macos::console_user() }
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn raw_user() -> Option<String> { None }
 
 #[cfg(test)]
 mod tests {

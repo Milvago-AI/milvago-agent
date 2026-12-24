@@ -20,3 +20,22 @@ test('the browser is identified by brands and user agent, never by the presence 
  assert.equal(detectTool({}),'chrome');
  for(const nav of [undefined,{},{userAgent:chromeUA},{userAgentData:brands('Something Else')}]){assert.ok(vocabulary.includes(detectTool(nav)));}
 });
+
+test('macOS Safari is reported separately without mistaking Chromium or mobile browsers for it',()=>{
+ const safari='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
+ assert.equal(detectTool({userAgent:safari}),'safari');
+ assert.equal(detectTool({userAgent:safari.replace('Version/26.0','Chrome/152.0.0.0')}),'chromium');
+ assert.equal(detectTool({userAgent:chromeUA}),'chromium');
+ assert.notEqual(detectTool({userAgent:safari.replace('Macintosh','iPhone')}),'safari');
+ assert.notEqual(detectTool({userAgent:safari+' CriOS/152.0.0.0'}),'safari');
+ assert.notEqual(detectTool({userAgent:safari+' FxiOS/140.0'}),'safari');
+});
+
+test('Mac product markers distinguish Arc and Vivaldi while ambiguous Chromium keeps its identity',()=>{
+ for(const [brand,tool] of [['Arc','arc'],['Vivaldi','vivaldi']]){
+  assert.equal(detectTool({userAgentData:{platform:'macOS',brands:[{brand},{brand:'Chromium'}]}}),tool);
+  assert.equal(detectTool({userAgent:'Macintosh Chrome/150 '+brand+'/1'}),tool);
+  assert.equal(detectTool({userAgentData:{platform:'Windows',brands:[{brand},{brand:'Chromium'}]}}),'chromium');
+ }
+ assert.equal(detectTool({userAgent:'Macintosh Chrome/150'}),'chromium');
+});

@@ -5,7 +5,7 @@ use crate::{
     discovery_reservation::{Ledger, reserve},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use chrono::{DateTime, Utc};
+use milvago_browser_agent::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
@@ -186,7 +186,7 @@ impl Authority {
         peer: &Peer,
         envelope: &Envelope,
         acquire: bool,
-        now: DateTime<Utc>,
+        now: Timestamp,
         clock: Instant,
         persist: impl FnOnce(&Ledger) -> Result<()>,
     ) -> Result<Decision> {
@@ -197,7 +197,7 @@ impl Authority {
         peer: &Peer,
         envelope: &Envelope,
         acquire: bool,
-        now: DateTime<Utc>,
+        now: Timestamp,
         clock: Instant,
         revoke: impl FnOnce(&Policy),
         persist: impl FnOnce(&Ledger) -> Result<()>,
@@ -238,8 +238,7 @@ impl Authority {
             });
         }
         self.last_scan = Some(clock);
-        let lifetime = (policy.expires_at - now)
-            .to_std()?
+        let lifetime = std::time::Duration::try_from(policy.expires_at - now)?
             .min(Duration::from_secs(600));
         Ok(Decision::Collect {
             policy,
@@ -320,9 +319,9 @@ mod tests {
         wire["executable"] = "untrusted".into();
         assert!(serde_json::from_value::<Anchor>(wire).is_err());
     }
-    fn fixture() -> (Anchor, serde_json::Value, SigningKey, DateTime<Utc>) {
+    fn fixture() -> (Anchor, serde_json::Value, SigningKey, Timestamp) {
         let key = SigningKey::from_bytes(&[71; 32]);
-        let now = Utc::now();
+        let now = Timestamp::now();
         let anchor = Anchor {
             version: 1,
             edition: "community".into(),
@@ -334,7 +333,7 @@ mod tests {
         let catalog: serde_json::Value =
             serde_json::from_slice(include_bytes!("../discovery-engine/catalog/factory.json"))
                 .unwrap();
-        let policy = serde_json::json!({"kind":"discovery_policy","version":1,"device_id":anchor.device_id,"revision":7,"issued_at":now,"expires_at":now+chrono::Duration::minutes(10),"configuration":{"host":true,"containers":false,"virtual_machines":true,"guest_read":true,"guest_execute":true,"http":false,"network":false,"interval_seconds":300},"catalog":catalog,"runs":[]});
+        let policy = serde_json::json!({"kind":"discovery_policy","version":1,"device_id":anchor.device_id,"revision":7,"issued_at":now,"expires_at":now+time::Duration::minutes(10),"configuration":{"host":true,"containers":false,"virtual_machines":true,"guest_read":true,"guest_execute":true,"http":false,"network":false,"interval_seconds":300},"catalog":catalog,"runs":[]});
         (anchor, policy, key, now)
     }
     #[test]
@@ -514,7 +513,7 @@ mod tests {
                     &peer,
                     &sign(&policy, &key),
                     true,
-                    now + chrono::Duration::minutes(11),
+                    now + time::Duration::minutes(11),
                     clock,
                     |_| Ok(())
                 )

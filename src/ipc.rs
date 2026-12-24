@@ -89,6 +89,15 @@ impl Drop for ConnectionSlot {
     fn drop(&mut self){self.callers.release(&self.caller);self.active.fetch_sub(1,Ordering::AcqRel);}
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn browser_socket_account(peer: &std::os::unix::net::UnixStream) -> Option<(u32, String)> {
+    let uid = unix::peer_uid(peer).filter(|uid| *uid != 0 && *uid != u32::MAX)?;
+    Some((uid, unix::account_for_uid(uid)?))
+}
+
+#[cfg(all(feature="safari-browser",target_os="macos"))]
+pub(crate) fn account_for_browser_uid(uid:u32)->Option<String>{ unix::account_for_uid(uid) }
+
 /// Who may reach a channel, and how strictly its peer is checked.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Access {
@@ -149,6 +158,14 @@ pub fn serve(
     {
         unix::serve(home, channel, access, stop, handler)
     }
+}
+
+/// Prepare only the fixed Root collector directory before launchd creates its
+/// activation sockets. This neither binds a listener nor loads a service.
+#[cfg(target_os="macos")]
+pub fn prepare_macos_collector_runtime()->Result<std::fs::File>{
+    if unsafe{libc::getuid()}!=0||unsafe{libc::getgid()}!=0{return Err("collector runtime requires real Root".into());}
+    unix::prepare_collector_runtime()
 }
 
 /// One request/answer exchange with a channel served elsewhere.
@@ -258,15 +275,43 @@ impl<S: Write> Write for DeadlineStream<S> {
 trait ReadWrite: Read + Write {}
 impl<T: Read + Write> ReadWrite for T {}
 
+#[cfg(all(target_os = "macos", feature = "hybrid-channel"))]
+pub(crate) fn managed_answer(
+    home: &Path,
+    peer: &std::os::unix::net::UnixStream,
+    frame: &Value,
+    allow: impl FnOnce() -> bool,
+) -> Option<Value> {
+    if frame.get("op").and_then(Value::as_str) != Some("browser_request") {
+        return None;
+    }
+    let denied = || json!({"ok":false});
+    if !allow() { return Some(denied()); }
+    Some(crate::browser_broker::macos::answer(home, peer, frame).unwrap_or_else(|_| denied()))
+}
+
 /// Serve one connection, reading at most `limit` bytes per frame. `account` is the OS
 /// user behind it as the operating system reports it (the pipe client's token, the
 /// socket peer's uid). It is written into every request under `caller`, replacing
 /// whatever the client put there, so a handler attributing records reads the system's
 /// word and never the browser's. Undetermined stays an empty string: the key is always
 /// ours.
-fn handle_limit<S:Read+Write>(mut stream:S,home:&Path,handler:&Handler,account:Option<String>,limit:usize){
+fn handle_limit<S:Read+Write>(stream:S,home:&Path,handler:&Handler,account:Option<String>,limit:usize){
+    handle_frames(stream, home, handler, account, limit, |_, _| None)
+}
+
+// A managed envelope authenticates the socket directly. Reject any supplied
+// caller before the legacy handler replaces it with the OS account.
+fn handle_frames<S: Read + Write>(
+    mut stream: S, home: &Path, handler: &Handler, account: Option<String>,
+    limit: usize, mut intercept: impl FnMut(&S, &Value) -> Option<Value>,
+) {
     let caller = json!({"user": account.unwrap_or_default()});
     while let Ok(Some(mut request)) = crate::frame_limit(&mut stream,limit) {
+        if let Some(answer) = intercept(&stream, &request) {
+            if write_frame(&mut stream, &answer).is_err() { break; }
+            continue;
+        }
         if let Some(object) = request.as_object_mut() {
             object.insert("caller".into(), caller.clone());
         }
@@ -1512,6 +1557,39 @@ mod windows {
 }
 
 // -------------------------------- Unix ----------------------------------
+#[cfg(any(target_os="macos",all(test,unix)))]
+pub(crate) fn private_unix_connect_until(path:&Path,deadline:std::time::Instant)->io::Result<std::os::unix::net::UnixStream>{
+    unix::connect_unix_until(path,deadline)
+}
+
+#[cfg(all(feature="portable-proxy",any(target_os="macos",all(test,unix))))]
+pub(crate) fn private_unix_connect_bounded(path:&Path,deadline:crate::proxy::transport::IoDeadline)->io::Result<std::os::unix::net::UnixStream>{
+    unix::connect_unix_checked(path,||deadline.remaining().map_err(|_|io::Error::from(io::ErrorKind::TimedOut)))
+}
+
+#[cfg(any(target_os="macos",all(test,unix)))]
+fn socket_boolean(value:i32,length:usize)->bool{value!=0&&length==std::mem::size_of::<i32>()}
+#[cfg(all(test,unix))]
+#[test]
+fn platform_support_socket_boolean_option_uses_nonzero_kernel_flag_value(){
+    for value in [1,2,0x4000,i32::MIN]{assert!(socket_boolean(value,4));}
+    assert!(!socket_boolean(0,4));for length in [0,1,3,8]{assert!(!socket_boolean(1,length));}
+}
+
+#[cfg(any(target_os="macos",all(test,unix)))]
+pub(crate) fn private_unix_socket_options(fd:i32)->io::Result<()>{
+    if fd<3{return Err(io::ErrorKind::PermissionDenied.into());}
+    #[cfg(target_os="macos")]{
+        let one=1i32;let mut value=0i32;let mut length=std::mem::size_of_val(&value) as libc::socklen_t;
+        if unsafe{libc::setsockopt(fd,libc::SOL_SOCKET,libc::SO_NOSIGPIPE,std::ptr::from_ref(&one).cast(),std::mem::size_of_val(&one) as libc::socklen_t)}!=0
+            ||unsafe{libc::getsockopt(fd,libc::SOL_SOCKET,libc::SO_NOSIGPIPE,std::ptr::from_mut(&mut value).cast(),&mut length)}!=0{
+            return Err(io::Error::last_os_error());
+        }
+        if !socket_boolean(value,length as usize){return Err(io::ErrorKind::InvalidData.into());}
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;
@@ -1540,10 +1618,29 @@ mod unix {
                 &mut length,
             )
         };
-        (read == 0 && length as usize == size_of::<libc::ucred>()).then_some(credential.uid)
+        (read == 0 && length as usize == size_of::<libc::ucred>()
+            && credential.pid > 0 && credential.uid != u32::MAX).then_some(credential.uid)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    pub(super) fn peer_uid(stream: &UnixStream) -> Option<u32> {
+        use std::os::fd::AsRawFd;
+        // Darwin may return a successful getpeereid and uid 0 on TCP.
+        // Confirm a connected local-domain socket before interpreting credentials.
+        let mut address = unsafe { std::mem::zeroed::<libc::sockaddr_storage>() };
+        let mut length = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        if unsafe { libc::getpeername(stream.as_raw_fd(), std::ptr::from_mut(&mut address).cast(), &mut length) } != 0
+            || length < 2 || i32::from(address.ss_family) != libc::AF_UNIX {
+            return None;
+        }
+        let (mut uid, mut gid) = (u32::MAX, u32::MAX);
+        // Kernel connection credentials, not a process name or client claim.
+        // These identify an account only; they do not attest a binary/document.
+        let read = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+        (read == 0 && uid != u32::MAX).then_some(uid)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn peer_uid(_stream: &UnixStream) -> Option<u32> {
         None
     }
@@ -1553,13 +1650,82 @@ mod unix {
     /// channel is served by root: its socket lives in root's own /run/milvago-collector,
     /// never in the agent-owned /run/milvago, where the agent could swap the socket for a
     /// link between root's bind and chmod.
+    #[derive(Clone,Copy)]
+    enum SocketRole { Agent, Filter, Collector }
+    const MACOS_RUNTIME_ROOT:&str="/private/var/db/ai.milvago-runtime";
+    fn runtime_directory(role:SocketRole,macos:bool)->PathBuf{
+        if macos{
+            // launchd can publish Unix sockets by renaming a boot-volume staging
+            // leaf. Persistent data may be on another volume; keep this root
+            // service endpoint on the canonical runtime filesystem instead.
+            if matches!(role,SocketRole::Collector){
+                return Path::new(MACOS_RUNTIME_ROOT).join(crate::extension_update::EDITION).join("collector");
+            }
+            Path::new("/Library/Application Support/Milvago").join(crate::extension_update::EDITION).join("service").join(match role{
+                SocketRole::Agent=>"agent",SocketRole::Filter=>"filter",SocketRole::Collector=>"collector",
+            })
+        }else{
+            Path::new("/run").join(match role{
+                SocketRole::Agent=>"milvago",SocketRole::Filter=>"milvago-filter",SocketRole::Collector=>"milvago-collector",
+            })
+        }
+    }
+    #[cfg(any(target_os="macos",test))]
+    fn runtime_child(parent:&std::fs::File,name:&str,device:u64)->Result<std::fs::File>{
+        use std::os::fd::{AsRawFd,FromRawFd};
+        use std::os::unix::fs::MetadataExt;
+        let refused=||std::io::Error::other("collector runtime directory is not protected");
+        if !matches!(name,"ai.milvago-runtime"|"community"|"commercial"|"collector"){return Err(refused().into());}
+        let owner=crate::protected_unix::acl_metadata(parent)?;
+        if !owner.is_dir()||owner.uid()!=unsafe{libc::geteuid()}||owner.gid()!=unsafe{libc::getegid()}
+            ||owner.mode()&0o7022!=0||owner.dev()!=device{return Err(refused().into());}
+        let name=std::ffi::CString::new(name)?;
+        let made=unsafe{libc::mkdirat(parent.as_raw_fd(),name.as_ptr(),0o755)}==0;
+        if !made{
+            let error=std::io::Error::last_os_error();
+            if error.kind()!=std::io::ErrorKind::AlreadyExists{return Err(error.into());}
+        }
+        let raw=unsafe{libc::openat(parent.as_raw_fd(),name.as_ptr(),
+            libc::O_RDONLY|libc::O_DIRECTORY|libc::O_NOFOLLOW|libc::O_CLOEXEC|libc::O_NONBLOCK)};
+        if raw<0{return Err(std::io::Error::last_os_error().into());}
+        let child=unsafe{std::fs::File::from_raw_fd(raw)};
+        let before=crate::protected_unix::acl_metadata(&child)?;
+        if !before.is_dir()||before.uid()!=owner.uid()||before.gid()!=owner.gid()||before.dev()!=device||before.mode()&0o7022!=0{
+            return Err(refused().into());
+        }
+        // Only this invocation's new volatile directory is normalized.
+        // Existing permissions/ownership are never repaired or adopted.
+        if made&&unsafe{libc::fchmod(child.as_raw_fd(),0o755)}!=0{return Err(std::io::Error::last_os_error().into());}
+        let after=crate::protected_unix::acl_metadata(&child)?;
+        if after.mode()&0o7777!=0o755||after.uid()!=owner.uid()||after.gid()!=owner.gid()||after.dev()!=device{
+            return Err(refused().into());
+        }
+        Ok(child)
+    }
+    #[cfg(target_os="macos")]
+    pub(super) fn prepare_collector_runtime()->Result<std::fs::File>{
+        use std::os::unix::fs::MetadataExt;
+        if unsafe{libc::geteuid()}!=0||unsafe{libc::getegid()}!=0{
+            return Err("collector runtime requires the root service identity".into());
+        }
+        // /var/run may allow the daemon group to replace children. Keep the
+        // namespace below a protected Root-only parent on the boot filesystem.
+        let mut parent=crate::protected_unix::verify(Path::new("/private/var/db"),
+            crate::protected_unix::Leaf::Directory{owner:0,private:false})?;
+        let device=parent.metadata()?.dev();
+        for name in ["ai.milvago-runtime",crate::extension_update::EDITION,"collector"]{
+            parent=runtime_child(&parent,name,device)?;
+        }
+        Ok(parent)
+    }
     fn socket_dir(channel: &str, access: Access) -> PathBuf {
-        PathBuf::from(if access == Access::Service { "/run/milvago-collector" } else if channel.starts_with("filter-") { "/run/milvago-filter" } else { "/run/milvago" })
+        let role=if access==Access::Service{SocketRole::Collector}else if channel.starts_with("filter-"){SocketRole::Filter}else{SocketRole::Agent};
+        runtime_directory(role,cfg!(target_os="macos"))
     }
     /// Account name of a uid through NSS, for attributing the records a connection
     /// produces: domain users (SSSD, winbind) are not in /etc/passwd. Informational;
     /// `None` when unknown.
-    fn account_for_uid(uid: u32) -> Option<String> {
+    pub(super) fn account_for_uid(uid: u32) -> Option<String> {
         let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
         let mut result = std::ptr::null_mut();
         let mut buffer = vec![0u8; 16384];
@@ -1570,8 +1736,16 @@ mod unix {
         let name = unsafe { std::ffi::CStr::from_ptr(entry.pw_name) }.to_str().ok()?;
         (!name.is_empty() && name.len() <= 128).then(|| name.to_string())
     }
-    fn socket_path(channel: &str, access: Access) -> PathBuf {
-        socket_dir(channel, access).join(format!("{channel}.sock"))
+    fn socket_path(channel: &str, access: Access) -> Result<PathBuf> {
+        if channel.is_empty() || channel.len()>47 || !channel.as_bytes()[0].is_ascii_lowercase()
+            || !channel.bytes().all(|byte|byte.is_ascii_lowercase()||byte.is_ascii_digit()||byte==b'-'){
+            return Err("invalid IPC channel name".into());
+        }
+        let path=socket_dir(channel,access).join(format!("{channel}.sock"));
+        // Darwin sun_path has 104 bytes including its terminator. Keep the same
+        // conservative bound on all Unix platforms; never truncate an address.
+        if path.as_os_str().as_encoded_bytes().len()>=104{return Err("IPC socket path exceeds limit".into());}
+        Ok(path)
     }
 
     pub fn serve(
@@ -1581,10 +1755,12 @@ mod unix {
         stop: Arc<AtomicBool>,
         handler: Arc<Handler>,
     ) -> Result<()> {
-        let dir = socket_dir(channel, access);
+        let path = socket_path(channel, access)?;
+        let dir = path.parent().ok_or("IPC socket directory absent")?;
+        #[cfg(not(target_os="macos"))]
+        let listener={
         std::fs::create_dir_all(&dir)?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
-        let path = socket_path(channel, access);
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path)?;
         // Browser: any signed-in local user's browser shim may connect; the served
@@ -1598,7 +1774,32 @@ mod unix {
                 Access::Service => 0o660,
             }),
         )?;
+        listener
+        };
+        #[cfg(target_os="macos")]
+        let listener={
+            if dir==runtime_directory(SocketRole::Collector,true){
+                // Both collector channels can start together. Keep directory
+                // creation and launchd's publication/route probe in one order.
+                static INITIALIZE:std::sync::Mutex<()>=std::sync::Mutex::new(());
+                let _guard=INITIALIZE.lock().map_err(|_|"collector runtime initialization failed")?;
+                let _directory=prepare_collector_runtime()?;
+                activate_listener(&path,0,access,||launchd_listener(channel))?
+            }else{
+                let _directory=installed_socket_directory(dir,Some(unsafe{libc::geteuid()}))?;
+                activate_listener(&path,unsafe{libc::geteuid()},access,||launchd_listener(channel))?
+            }
+        };
         listener.set_nonblocking(true)?;
+        #[cfg(all(target_os="macos",feature="portable-proxy"))]
+        let _installation_health = {
+            let expected = if crate::extension_update::EDITION == "community" { "browser" } else { "commercial" };
+            if access == Access::Browser && channel == expected {
+                Some(crate::proxy::service_health::start(home.to_owned(), stop.clone(), handler.clone())?)
+            } else {
+                None
+            }
+        };
         let active = Arc::new(AtomicUsize::new(0));
         let callers: Arc<Callers> = Arc::default();
         while !stop.load(Ordering::Acquire) {
@@ -1617,6 +1818,9 @@ mod unix {
                         callers.release(&caller);
                         continue;
                     }
+                    #[cfg(all(target_os = "macos", feature = "hybrid-channel"))]
+                    let managed = access == Access::Browser && channel ==
+                        if crate::extension_update::EDITION == "community" { "browser" } else { "commercial" };
                     let account = uid.and_then(account_for_uid);
                     active.fetch_add(1, Ordering::AcqRel);
                     let home = home.to_path_buf();
@@ -1627,7 +1831,7 @@ mod unix {
                         if !rate_callers.allow(&rate_caller) {
                             return Err("IPC request rate exceeded".into());
                         }
-                        // Numeric SO_PEERCRED identity, independent from display names.
+                        // Numeric kernel identity, independent from display names.
                         let caller = request.get_mut("caller").and_then(Value::as_object_mut)
                             .ok_or("IPC caller absent")?;
                         if let Some(uid) = uid { caller.insert("uid".into(), json!(uid)); }
@@ -1638,6 +1842,15 @@ mod unix {
                     let connection_stop = stop.clone();
                     thread::spawn(move || {
                         let _slot=ConnectionSlot{callers:callers_clone,caller,active:active_clone};
+                        #[cfg(all(target_os = "macos", feature = "hybrid-channel"))]
+                        if managed {
+                            return super::handle_frames(
+                                DeadlineStream::new(stream, access, connection_stop),
+                                &home, handler.as_ref(), account, super::frame_budget(access),
+                                |connection, frame| super::managed_answer(&home, &connection.inner, frame,
+                                    || _slot.callers.allow(&_slot.caller)),
+                            );
+                        }
                         super::handle_limit(DeadlineStream::new(stream, access, connection_stop), &home, handler.as_ref(), account, super::frame_budget(access));
                     });
                 }
@@ -1647,12 +1860,18 @@ mod unix {
                 Err(_) => thread::sleep(Duration::from_millis(200)),
             }
         }
+        // launchd owns the Mac endpoint across service restarts.
+        #[cfg(not(target_os="macos"))]
         let _ = std::fs::remove_file(&path);
         Ok(())
     }
 
     pub fn connect(channel: &str, access: Access) -> Result<DeadlineStream<UnixStream>> {
-        let path = socket_path(channel, access);
+        let path = socket_path(channel, access)?;
+        #[cfg(target_os="macos")]
+        let stream=connect_macos(&path,(access==Access::Service).then_some(0),access,std::time::Instant::now()+Duration::from_secs(3))?;
+        #[cfg(not(target_os="macos"))]
+        let stream={
         if access == Access::Service {
             // Anti-squat, failing closed: a service channel is served by root and by
             // nothing else.
@@ -1662,8 +1881,453 @@ mod unix {
             }
         }
         let stream = UnixStream::connect(path)?;
+        // Checking the connected peer also closes a path-replacement race
+        // between the filesystem ownership check and connect.
+        if access == Access::Service && peer_uid(&stream) != Some(0) {
+            return Err("service socket peer is not root".into());
+        }
+        stream
+        };
         stream.set_nonblocking(true)?;
         Ok(DeadlineStream::new(stream, access, Arc::new(AtomicBool::new(false))))
+    }
+
+    #[cfg(target_os="macos")]
+    fn installed_socket_directory(path:&Path,expected_owner:Option<u32>)->Result<std::fs::File>{
+        use std::os::unix::fs::MetadataExt;
+        // An unspecified browser-service UID is delegated by this root-owned
+        // installation path, never by a client message or an environment value.
+        let owner=expected_owner.unwrap_or(std::fs::symlink_metadata(path)?.uid());
+        Ok(crate::protected_unix::verify(path,crate::protected_unix::Leaf::Directory{owner,private:false})?)
+    }
+
+    #[cfg(any(target_os="macos",test))]
+    fn socket_file(path:&Path,owner:u32,access:Access)->Result<()>{
+        let mode=if access==Access::Browser{0o666}else{0o660};
+        Ok(crate::protected_unix::verify_socket(path,owner,mode)?)
+    }
+
+    #[cfg(target_os="macos")]
+    fn connect_macos(path:&Path,expected_owner:Option<u32>,access:Access,deadline:std::time::Instant)->Result<UnixStream>{
+        use std::os::unix::fs::MetadataExt;
+        let directory=installed_socket_directory(path.parent().ok_or("IPC socket directory absent")?,expected_owner)?;
+        let owner=directory.metadata()?.uid();socket_file(path,owner,access)?;
+        let before=std::fs::symlink_metadata(path)?;
+        let stream=connect_unix_until(path,deadline)?;
+        // For launchd activation, getpeereid identifies the privileged creator
+        // of the listener, not the service that later accepts it. Root creation,
+        // the protected installed path/leaf and its unchanged identity bind
+        // this endpoint to installation authority. They do not attest the
+        // accepting service's PID/binary or a later per-message sender.
+        if peer_uid(&stream)!=Some(0){return Err("IPC listener was not created by a privileged service manager".into());}
+        socket_file(path,owner,access)?;
+        let after=std::fs::symlink_metadata(path)?;
+        if (before.dev(),before.ino())!=(after.dev(),after.ino()){return Err("IPC socket changed during connection".into());}
+        if std::time::Instant::now()>=deadline{return Err("IPC connection deadline exceeded".into());}
+        Ok(stream)
+    }
+
+    #[cfg(any(target_os="macos",test))]
+    pub(super) fn connect_unix_until(path:&Path,deadline:std::time::Instant)->io::Result<UnixStream>{
+        connect_unix_checked(path,||deadline.checked_duration_since(std::time::Instant::now()).filter(|value|!value.is_zero()).ok_or_else(||io::Error::from(io::ErrorKind::TimedOut)))
+    }
+    #[cfg(any(target_os="macos",test))]
+    pub(super) fn connect_unix_checked(path:&Path,remaining:impl Fn()->io::Result<Duration>)->io::Result<UnixStream>{
+        use std::os::{fd::{AsRawFd,FromRawFd,OwnedFd},unix::ffi::OsStrExt};
+        remaining()?;
+        let bytes=path.as_os_str().as_bytes();let mut address=unsafe{std::mem::zeroed::<libc::sockaddr_un>()};
+        if !path.is_absolute()||bytes.is_empty()||bytes.len()>=address.sun_path.len()||bytes.contains(&0){
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,"invalid IPC socket address"));
+        }
+        address.sun_family=libc::AF_UNIX as _;
+        for (slot,byte) in address.sun_path.iter_mut().zip(bytes){*slot=*byte as libc::c_char;}
+        let length=std::mem::offset_of!(libc::sockaddr_un,sun_path)+bytes.len()+1;
+        #[cfg(target_os="macos")]{address.sun_len=length as u8;}
+        #[cfg(target_os="linux")]
+        let kind=libc::SOCK_STREAM|libc::SOCK_CLOEXEC|libc::SOCK_NONBLOCK;
+        #[cfg(not(target_os="linux"))]
+        let kind=libc::SOCK_STREAM;
+        let fd=unsafe{libc::socket(libc::AF_UNIX,kind,0)};if fd<0{return Err(io::Error::last_os_error());}
+        let stream=UnixStream::from(unsafe{OwnedFd::from_raw_fd(fd)});
+        super::private_unix_socket_options(fd)?;
+        let flags=unsafe{libc::fcntl(fd,libc::F_GETFD)};
+        if flags<0||unsafe{libc::fcntl(fd,libc::F_SETFD,flags|libc::FD_CLOEXEC)}<0{return Err(io::Error::last_os_error());}
+        stream.set_nonblocking(true)?;
+        remaining()?;
+        if unsafe{libc::connect(fd,std::ptr::from_ref(&address).cast(),length as libc::socklen_t)}!=0{
+            let error=io::Error::last_os_error();
+            if error.raw_os_error()!=Some(libc::EINPROGRESS){return Err(error);}
+            loop{
+                let left=remaining()?;
+                let milliseconds=left.as_millis().clamp(1,100) as i32;
+                let mut descriptor=libc::pollfd{fd:stream.as_raw_fd(),events:libc::POLLOUT,revents:0};
+                let result=unsafe{libc::poll(&mut descriptor,1,milliseconds)};
+                if result<0{return Err(io::Error::last_os_error());}if result==0{continue;}
+                let mut error=0i32;let mut size=std::mem::size_of_val(&error) as libc::socklen_t;
+                if unsafe{libc::getsockopt(fd,libc::SOL_SOCKET,libc::SO_ERROR,std::ptr::from_mut(&mut error).cast(),&mut size)}!=0{
+                    return Err(io::Error::last_os_error());
+                }
+                if size as usize!=std::mem::size_of_val(&error){return Err(io::Error::other("IPC connect status invalid"));}
+                if error!=0{return Err(io::Error::from_raw_os_error(error));}break;
+            }
+        }
+        remaining()?;
+        Ok(stream)
+    }
+
+    #[cfg(any(target_os="macos",test))]
+    fn activate_listener(path:&Path,owner:u32,access:Access,activate:impl FnOnce()->Result<UnixListener>)->Result<UnixListener>{
+        // launchd can create the socket leaf during activation. Keep the verified
+        // directory alive in the caller and validate both the returned FD and
+        // published leaf before serving any request.
+        let listener=activate()?;
+        socket_file(path,owner,access)?;
+        validate_activated_listener(&listener,path)?;
+        Ok(listener)
+    }
+
+    #[cfg(any(target_os="macos",test))]
+    fn validate_activated_listener(listener:&UnixListener,path:&Path)->Result<()>{
+        use std::os::fd::AsRawFd;
+        let fd=listener.as_raw_fd();
+        let mut value=0i32;let mut length=std::mem::size_of_val(&value) as libc::socklen_t;
+        if unsafe{libc::getsockopt(fd,libc::SOL_SOCKET,libc::SO_TYPE,std::ptr::from_mut(&mut value).cast(),&mut length)}!=0
+            ||length as usize!=std::mem::size_of_val(&value)||value!=libc::SOCK_STREAM{return Err("activated IPC socket type invalid".into());}
+        #[cfg(target_os="macos")]{
+            unsafe extern "C"{fn milvago_ipc_is_listening_unix_socket(descriptor:i32)->i32;}
+            if unsafe{milvago_ipc_is_listening_unix_socket(fd)}!=1{return Err("activated IPC socket is not listening".into());}
+        }
+        #[cfg(not(target_os="macos"))]{
+            length=std::mem::size_of_val(&value) as libc::socklen_t;
+            if unsafe{libc::getsockopt(fd,libc::SOL_SOCKET,libc::SO_ACCEPTCONN,std::ptr::from_mut(&mut value).cast(),&mut length)}!=0
+                ||!socket_boolean(value,length as usize){return Err("activated IPC socket is not listening".into());}
+        }
+        let mut address=unsafe{std::mem::zeroed::<libc::sockaddr_un>()};
+        let mut length=std::mem::size_of_val(&address) as libc::socklen_t;
+        if unsafe{libc::getsockname(fd,std::ptr::from_mut(&mut address).cast(),&mut length)}!=0
+            ||address.sun_family as i32!=libc::AF_UNIX||length as usize<=std::mem::offset_of!(libc::sockaddr_un,sun_path)
+            ||length as usize>std::mem::size_of_val(&address)||address.sun_path[0]==0{return Err("activated IPC socket address invalid".into());}
+        verify_listener_route(listener,path,std::time::Instant::now()+Duration::from_secs(1))?;
+        Ok(())
+    }
+
+    #[cfg(any(target_os="macos",test))]
+    fn verify_listener_route(listener:&UnixListener,path:&Path,deadline:std::time::Instant)->io::Result<()>{
+        use std::io::{Read,Write};
+        // launchd can publish a socket under a different pathname from the one
+        // retained by getsockname. Prove that this exact published path reaches
+        // the activated FD, without trusting a kernel pathname alias.
+        let mut nonce=[0u8;32];
+        if unsafe{libc::getentropy(nonce.as_mut_ptr().cast(),nonce.len())}!=0{return Err(io::Error::last_os_error());}
+        listener.set_nonblocking(true)?;
+        let mut client=connect_unix_until(path,deadline)?;
+        client.write_all(&nonce)?;
+        let mut accepted=0;
+        while std::time::Instant::now()<deadline{
+            match listener.accept(){
+                Ok((mut stream,_))=>{
+                    accepted+=1;
+                    if accepted>64{return Err(io::Error::other("IPC endpoint verification connection limit"));}
+                    if peer_uid(&stream)!=Some(unsafe{libc::geteuid()}){continue;}
+                    stream.set_nonblocking(true)?;
+                    let mut observed=[0u8;32];
+                    if stream.read(&mut observed).ok()==Some(observed.len())&&observed==nonce
+                        &&std::time::Instant::now()<deadline{return Ok(());}
+                }
+                Err(error)if error.kind()==io::ErrorKind::WouldBlock=>thread::sleep(Duration::from_millis(2)),
+                Err(error)if error.kind()==io::ErrorKind::Interrupted=>{},
+                Err(error)=>return Err(error),
+            }
+        }
+        Err(io::Error::from(io::ErrorKind::TimedOut))
+    }
+
+    #[cfg(target_os="macos")]
+    fn launchd_listener(channel:&str)->Result<UnixListener>{
+        use std::os::fd::{AsRawFd,FromRawFd,OwnedFd};
+        unsafe extern "C" {fn launch_activate_socket(name:*const libc::c_char,fds:*mut *mut i32,count:*mut usize)->i32;}
+        let name=std::ffi::CString::new(channel)?;
+        let mut descriptors=std::ptr::null_mut();let mut count=0;
+        let result=unsafe{launch_activate_socket(name.as_ptr(),&mut descriptors,&mut count)};
+        // The public libSystem API returns an owned C allocation and owned FDs.
+        // Close surplus FDs too; no ambient FD or environment fallback is used.
+        struct Activated{descriptors:*mut i32,count:usize}
+        impl Drop for Activated{fn drop(&mut self){if !self.descriptors.is_null(){
+            for index in 0..self.count{let fd=unsafe{*self.descriptors.add(index)};if fd>=0{unsafe{libc::close(fd);}}}
+            unsafe{libc::free(self.descriptors.cast());}
+        }}}
+        let activated=Activated{descriptors,count};
+        if result!=0{return Err(std::io::Error::from_raw_os_error(result).into());}
+        if descriptors.is_null()||count!=1{return Err("exactly one launchd IPC socket required".into());}
+        let fd=unsafe{*descriptors};if fd<0{return Err("launchd IPC descriptor invalid".into());}
+        let listener=UnixListener::from(unsafe{OwnedFd::from_raw_fd(fd)});
+        unsafe{*descriptors=-1;}drop(activated);
+        let flags=unsafe{libc::fcntl(listener.as_raw_fd(),libc::F_GETFD)};
+        if flags<0||unsafe{libc::fcntl(listener.as_raw_fd(),libc::F_SETFD,flags|libc::FD_CLOEXEC)}<0{
+            return Err("launchd IPC descriptor flags unavailable".into());
+        }
+        Ok(listener)
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    mod peer_tests {
+        use super::*;
+
+        #[test]
+        fn platform_support_activated_listener_and_connector_follow_a_renamed_socket(){
+            use std::io::{Read,Write};
+            let directory=tempfile::tempdir().unwrap();let original=directory.path().join("original.sock");
+            let published=directory.path().join("published.sock");
+            let listener=UnixListener::bind(&original).unwrap();
+            std::fs::rename(&original,&published).unwrap();
+            std::fs::set_permissions(&published,std::fs::Permissions::from_mode(0o666)).unwrap();
+            assert_eq!(listener.local_addr().unwrap().as_pathname(),Some(original.as_path()));
+            let listener=activate_listener(&published,unsafe{libc::geteuid()},Access::Browser,||Ok(listener)).unwrap();
+            let mut client=connect_unix_until(&published,std::time::Instant::now()+Duration::from_secs(1)).unwrap();
+            client.write_all(b"synthetic").unwrap();
+            let (mut server,_)=listener.accept().unwrap();
+            server.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let mut message=[0;9];server.read_exact(&mut message).unwrap();assert_eq!(&message,b"synthetic");
+        }
+
+        #[test]
+        fn platform_support_activated_listener_refuses_replacement_with_the_same_kernel_path(){
+            let directory=tempfile::tempdir().unwrap();let published=directory.path().join("published.sock");
+            let original=UnixListener::bind(&published).unwrap();
+            std::fs::rename(&published,directory.path().join("retired.sock")).unwrap();
+            let _replacement=UnixListener::bind(&published).unwrap();
+            std::fs::set_permissions(&published,std::fs::Permissions::from_mode(0o666)).unwrap();
+            assert_eq!(original.local_addr().unwrap().as_pathname(),Some(published.as_path()));
+            assert!(activate_listener(&published,unsafe{libc::geteuid()},Access::Browser,||Ok(original)).is_err());
+        }
+
+        #[test]
+        fn platform_support_listener_route_ignores_partial_and_incorrect_challenges(){
+            use std::io::Write;
+            let directory=tempfile::tempdir().unwrap();let path=directory.path().join("route.sock");
+            let listener=UnixListener::bind(&path).unwrap();
+            let mut partial=UnixStream::connect(&path).unwrap();partial.write_all(b"x").unwrap();
+            let mut incorrect=UnixStream::connect(&path).unwrap();incorrect.write_all(&[0;32]).unwrap();
+            assert!(verify_listener_route(&listener,&path,std::time::Instant::now()+Duration::from_secs(1)).is_ok());
+        }
+
+        #[test]
+        fn platform_support_listener_route_enforces_deadline_and_connection_limit(){
+            let directory=tempfile::tempdir().unwrap();let path=directory.path().join("route.sock");
+            let listener=UnixListener::bind(&path).unwrap();
+            let started=std::time::Instant::now();
+            let error=verify_listener_route(&listener,&path,started).unwrap_err();
+            assert_eq!(error.kind(),io::ErrorKind::TimedOut);assert!(started.elapsed()<Duration::from_secs(1));
+            let _queued:Vec<_>=(0..65).map(|_|UnixStream::connect(&path).unwrap()).collect();
+            let error=verify_listener_route(&listener,&path,std::time::Instant::now()+Duration::from_secs(1)).unwrap_err();
+            assert_eq!(error.to_string(),"IPC endpoint verification connection limit");
+        }
+
+        #[test]
+        fn platform_support_uid_comes_from_connected_socket() {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("peer.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let client = UnixStream::connect(&path).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            let uid = unsafe { libc::geteuid() };
+            assert_eq!(peer_uid(&client), Some(uid));
+            assert_eq!(peer_uid(&server), Some(uid));
+        }
+
+        #[test]
+        fn platform_support_uid_refuses_a_non_socket_descriptor() {
+            use std::os::fd::OwnedFd;
+            let descriptor = std::fs::File::open("/dev/null").unwrap();
+            let stream = UnixStream::from(OwnedFd::from(descriptor));
+            assert_eq!(peer_uid(&stream), None);
+        }
+
+        #[test]
+        fn platform_support_uid_refuses_an_ip_socket() {
+            use std::os::fd::OwnedFd;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (_server, _) = listener.accept().unwrap();
+            let stream = UnixStream::from(OwnedFd::from(client));
+            assert_eq!(peer_uid(&stream), None);
+        }
+
+        #[test]
+        fn platform_support_channels_refuse_path_syntax_and_long_names(){
+            for name in ["", "../escape", "a/b", "a\\b", "a.b", "a:b", "a\0b", " a", "a ", "UPPER", "é", "\n"]{
+                assert!(socket_path(name,Access::Browser).is_err(),"{name:?}");
+            }
+            assert!(socket_path(&"a".repeat(48),Access::Browser).is_err());
+            for name in ["browser","filter-synthetic","test-1234",&"a".repeat(25)]{
+                let path=socket_path(name,Access::Browser).unwrap();
+                assert_eq!(path.file_name().unwrap(),format!("{name}.sock").as_str());
+                assert!(path.as_os_str().as_encoded_bytes().len()<104);
+            }
+            let longest=socket_path(&"a".repeat(47),Access::Browser);
+            if cfg!(target_os="macos"){assert!(longest.is_err());}else{assert!(longest.is_ok());}
+        }
+
+        #[test]
+        fn platform_support_macos_runtime_roles_fit_the_unix_address_bound(){
+            let mut paths=std::collections::BTreeSet::new();
+            for role in [SocketRole::Agent,SocketRole::Filter,SocketRole::Collector]{
+                let directory=runtime_directory(role,true);
+                let expected=if matches!(role,SocketRole::Collector){
+                    Path::new(MACOS_RUNTIME_ROOT).join(crate::extension_update::EDITION).join("collector")
+                }else{
+                    Path::new("/Library/Application Support/Milvago").join(crate::extension_update::EDITION).join("service")
+                };
+                assert!(directory.starts_with(expected));
+                let path=directory.join(format!("{}.sock","a".repeat(25)));
+                assert!(path.as_os_str().as_encoded_bytes().len()<104);assert!(paths.insert(directory));
+                assert!(runtime_directory(role,false).starts_with("/run"));
+            }
+        }
+
+        #[test]
+        fn platform_support_runtime_child_creates_without_repairing_existing_modes(){
+            use std::os::unix::fs::MetadataExt;
+            let root=tempfile::tempdir().unwrap();let parent=std::fs::File::open(root.path()).unwrap();
+            let device=parent.metadata().unwrap().dev();
+            let child=runtime_child(&parent,"collector",device).unwrap();
+            assert_eq!(child.metadata().unwrap().mode()&0o7777,0o755);
+            let identity=(child.metadata().unwrap().dev(),child.metadata().unwrap().ino());
+            let again=runtime_child(&parent,"collector",device).unwrap();
+            assert_eq!((again.metadata().unwrap().dev(),again.metadata().unwrap().ino()),identity);
+            std::fs::set_permissions(root.path().join("collector"),std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(runtime_child(&parent,"collector",device).is_err());
+            assert_eq!(child.metadata().unwrap().mode()&0o7777,0o700);
+        }
+
+        #[test]
+        fn platform_support_runtime_child_refuses_aliases_names_and_other_devices(){
+            use std::os::unix::fs::MetadataExt;
+            let root=tempfile::tempdir().unwrap();let parent=std::fs::File::open(root.path()).unwrap();
+            let device=parent.metadata().unwrap().dev();
+            for name in ["..","../collector","/collector","image.png","collector\0"]{
+                assert!(runtime_child(&parent,name,device).is_err());
+            }
+            assert!(runtime_child(&parent,"collector",device.wrapping_add(1)).is_err());
+            assert!(!root.path().join("collector").exists());
+            let victim=tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(victim.path(),root.path().join("collector")).unwrap();
+            assert!(runtime_child(&parent,"collector",device).is_err());
+            assert!(std::fs::read_dir(victim.path()).unwrap().next().is_none());
+            std::fs::remove_file(root.path().join("collector")).unwrap();
+            std::fs::set_permissions(root.path(),std::fs::Permissions::from_mode(0o775)).unwrap();
+            assert!(runtime_child(&parent,"collector",device).is_err());
+            assert!(!root.path().join("collector").exists());
+            assert_eq!(parent.metadata().unwrap().mode()&0o7777,0o775);
+        }
+
+        #[test]
+        fn platform_support_activation_accepts_a_socket_created_during_checkin(){
+            for (name,access,mode) in [("browser",Access::Browser,0o666),("service",Access::Service,0o660)]{
+                let directory=tempfile::tempdir().unwrap();let path=directory.path().join(format!("{name}.sock"));
+                assert!(!path.exists());
+                let listener=activate_listener(&path,unsafe{libc::geteuid()},access,||{
+                    let listener=UnixListener::bind(&path)?;
+                    std::fs::set_permissions(&path,std::fs::Permissions::from_mode(mode))?;
+                    Ok(listener)
+                }).unwrap();
+                assert_eq!(listener.local_addr().unwrap().as_pathname(),Some(path.as_path()));
+                assert!(socket_file(&path,unsafe{libc::geteuid()},access).is_ok());
+            }
+        }
+
+        #[test]
+        fn platform_support_activation_refuses_a_different_listener_even_with_a_valid_leaf(){
+            let directory=tempfile::tempdir().unwrap();let expected=directory.path().join("expected.sock");
+            let _registered=UnixListener::bind(&expected).unwrap();
+            std::fs::set_permissions(&expected,std::fs::Permissions::from_mode(0o666)).unwrap();
+            let foreign=UnixListener::bind(directory.path().join("foreign.sock")).unwrap();
+            assert!(activate_listener(&expected,unsafe{libc::geteuid()},Access::Browser,||Ok(foreign)).is_err());
+        }
+
+        #[test]
+        fn platform_support_activation_refuses_unsafe_published_metadata(){
+            use std::os::unix::fs::symlink;
+            for kind in 0..4{
+                let directory=tempfile::tempdir().unwrap();let path=directory.path().join("published.sock");
+                let listener=UnixListener::bind(&path).unwrap();
+                std::fs::set_permissions(&path,std::fs::Permissions::from_mode(if kind==0{0o600}else{0o666})).unwrap();
+                if kind>=2{std::fs::remove_file(&path).unwrap();}
+                let _other=if kind==2{
+                    let other=directory.path().join("other.sock");let bound=UnixListener::bind(&other).unwrap();
+                    std::fs::set_permissions(&other,std::fs::Permissions::from_mode(0o666)).unwrap();
+                    symlink(&other,&path).unwrap();Some(bound)
+                }else{None};
+                if kind==3{std::fs::write(&path,b"not a socket").unwrap();std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o666)).unwrap();}
+                let owner=if kind==1{u32::MAX}else{unsafe{libc::geteuid()}};
+                assert!(activate_listener(&path,owner,Access::Browser,||Ok(listener)).is_err());
+            }
+        }
+
+        #[test]
+        fn platform_support_activation_preserves_the_activation_failure(){
+            let directory=tempfile::tempdir().unwrap();let path=directory.path().join("absent.sock");
+            let called=std::cell::Cell::new(false);
+            let error=activate_listener(&path,unsafe{libc::geteuid()},Access::Browser,||{
+                called.set(true);Err(io::Error::new(io::ErrorKind::TimedOut,"synthetic activation timeout").into())
+            }).unwrap_err();
+            assert!(called.get());
+            assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(),io::ErrorKind::TimedOut);
+            assert!(!path.exists());
+        }
+
+        #[test]
+        fn platform_support_activated_listener_requires_a_listening_unix_socket_at_the_exact_path(){
+            use std::os::fd::OwnedFd;
+            let directory=tempfile::tempdir().unwrap();let path=directory.path().join("activated.sock");
+            let listener=UnixListener::bind(&path).unwrap();
+            assert!(validate_activated_listener(&listener,&path).is_ok());
+            assert!(validate_activated_listener(&listener,&directory.path().join("other.sock")).is_err());
+            let (stream,_other)=UnixStream::pair().unwrap();
+            let connected=UnixListener::from(OwnedFd::from(stream));
+            assert!(validate_activated_listener(&connected,&path).is_err());
+            let tcp=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            assert!(validate_activated_listener(&UnixListener::from(OwnedFd::from(tcp)),&path).is_err());
+        }
+
+        #[test]
+        fn platform_support_activated_listener_refuses_a_bound_socket_that_is_not_listening(){
+            use std::os::{fd::{AsRawFd,FromRawFd,OwnedFd},unix::ffi::OsStrExt};
+            let directory=tempfile::tempdir().unwrap();let path=directory.path().join("bound.sock");
+            let raw=unsafe{libc::socket(libc::AF_UNIX,libc::SOCK_STREAM,0)};assert!(raw>=0);
+            let listener=UnixListener::from(unsafe{OwnedFd::from_raw_fd(raw)});
+            let mut address=unsafe{std::mem::zeroed::<libc::sockaddr_un>()};
+            address.sun_family=libc::AF_UNIX as libc::sa_family_t;
+            let bytes=path.as_os_str().as_bytes();assert!(bytes.len()<address.sun_path.len());
+            for (target,source) in address.sun_path.iter_mut().zip(bytes){*target=*source as libc::c_char;}
+            let length=(std::mem::offset_of!(libc::sockaddr_un,sun_path)+bytes.len()+1) as libc::socklen_t;
+            #[cfg(target_os="macos")]{address.sun_len=length as u8;}
+            assert_eq!(unsafe{libc::bind(listener.as_raw_fd(),std::ptr::from_ref(&address).cast(),length)},0);
+            assert_eq!(listener.local_addr().unwrap().as_pathname(),Some(path.as_path()));
+            assert!(validate_activated_listener(&listener,&path).is_err());
+            assert_eq!(unsafe{libc::listen(listener.as_raw_fd(),8)},0);
+            assert!(validate_activated_listener(&listener,&path).is_ok());
+        }
+
+        #[test]
+        fn platform_support_unix_connect_has_an_absolute_deadline_and_never_waits_for_a_full_queue(){
+            use std::{os::fd::AsRawFd,time::{Instant,Duration}};
+            let directory=tempfile::tempdir().unwrap();let path=directory.path().join("bounded.sock");
+            let listener=UnixListener::bind(&path).unwrap();
+            assert_eq!(unsafe{libc::listen(listener.as_raw_fd(),1)},0);
+            let first=connect_unix_until(&path,Instant::now()+Duration::from_secs(1)).unwrap();
+            assert_eq!(peer_uid(&first),Some(unsafe{libc::geteuid()}));
+            assert_eq!(connect_unix_until(&path,Instant::now()).unwrap_err().kind(),io::ErrorKind::TimedOut);
+            let start=Instant::now();let mut held=vec![first];let mut refused=false;
+            for _ in 0..32{
+                match connect_unix_until(&path,Instant::now()+Duration::from_millis(50)){
+                    Ok(stream)=>held.push(stream),Err(_)=>{refused=true;break;}
+                }
+            }
+            assert!(refused);assert!(start.elapsed()<Duration::from_secs(5));
+            assert!(connect_unix_until(&directory.path().join("absent.sock"),Instant::now()+Duration::from_millis(50)).is_err());
+            assert!(connect_unix_until(Path::new("relative.sock"),Instant::now()+Duration::from_secs(1)).is_err());
+        }
     }
 }
 

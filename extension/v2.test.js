@@ -283,10 +283,36 @@ test('picker change delivers the same actual FileList once after durable validat
   assert.equal(JSON.stringify(checks).includes('Synthetic file body'),false);assert.equal(JSON.stringify(checks).includes('synthetic.txt'),false);
  }finally{f.close();}
 });
+for(const operation of ['reset','cancel','replace','move','reselect','dispose']){
+ test('a late inspection cannot restore files after '+operation,async()=>{
+  let finish;const gate=new Promise(resolve=>finish=resolve);
+  const f=await fixture('chatgpt',()=>gate);try{
+   const {input}=selectedFile(f);
+   const form=f.doc.createElement('form');f.doc.body.append(form);form.append(input);input.name='fixture';
+   let delivered=0;input.addEventListener('change',()=>{delivered++;});
+   const pending=f.controller.upload(trusted('change',input));
+   assert.equal(input.files.length,0);
+   assert.equal(new f.dom.window.FormData(form).get('fixture')?.size,0);
+   if(operation==='reset'){form.reset();}
+   if(operation==='cancel'){input.dispatchEvent(new f.dom.window.Event('cancel'));}
+   if(operation==='move'){f.doc.body.append(input);}
+   if(operation==='dispose'){f.controller.dispose();}
+   if(operation==='replace'||operation==='reselect'){
+    const other=selectedFile(f,'other.txt');input.files=other.input.files;
+    if(operation==='reselect'){await f.controller.upload(trusted('input',input));}
+   }
+   finish({ok:true,action:'observe',text:''});await pending;
+   assert.equal(delivered,0);
+   assert.equal(f.messages.some(m=>m.type==='submit'),false);
+   if(operation==='replace'){assert.equal(input.files[0]?.name,'other.txt');}
+   else{assert.equal(input.files.length,0);}
+  }finally{f.close();}
+ });
+}
 test('refused final upload never dispatches the selected FileList',async()=>{
  const f=await fixture('chatgpt',undefined,false,()=>({ok:false,reason:'Unavailable'}));try{
   const {input}=selectedFile(f);let delivered=0;input.addEventListener('change',()=>delivered++);
-  await f.controller.upload(trusted('change',input));assert.equal(delivered,0);assert.ok(f.dialog());
+  await f.controller.upload(trusted('change',input));assert.equal(input.files.length,0);assert.equal(delivered,0);assert.ok(f.dialog());
  }finally{f.close();}
 });
 test('policy changed while durable prompt is pending never replays',async()=>{
@@ -311,6 +337,7 @@ test('file input is held before change and both replay once only after validatio
   const {input,file}=selectedFile(f);const delivered=[];
   for(const type of ['input','change']){input.addEventListener(type,e=>{assert.ok(e.target.files instanceof f.dom.window.FileList);assert.equal(e.target.files[0],file);delivered.push(e.type);});}
   const first=trusted('input',input);const sending=f.controller.upload(first);const second=trusted('change',input);await f.controller.upload(second);
+  assert.equal(input.files.length,0);assert.equal(input.value,'');
   assert.equal(first.prevented,true);assert.equal(second.prevented,true);assert.deepEqual(delivered,[]);assert.equal(f.messages.filter(m=>m.type==='inspect').length,1);
   finish({ok:true,action:'observe',text:''});await sending;
   assert.deepEqual(delivered,['input','change']);assert.equal(f.messages.filter(m=>m.type==='submit').length,1);

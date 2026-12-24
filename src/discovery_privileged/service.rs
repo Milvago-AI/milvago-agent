@@ -5,7 +5,7 @@ use crate::{
     Envelope, Result,
     discovery::{Acquisition, Cache, Policy},
 };
-use chrono::Utc;
+use milvago_browser_agent::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -115,6 +115,10 @@ struct Collector {
     active: Option<(Policy, Instant)>,
 }
 impl Collector {
+    fn current_anchor(&self)->Result<super::files::EnrollmentLock>{
+        let lock=self.state.enrollment_lock()?;
+        self.check_anchor()?;Ok(lock)
+    }
     fn check_anchor(&self) -> Result<()> {
         if self.configuration.read("anchor.json", 16384)? != self.anchor_bytes {
             return Err("system discovery anchor changed".into());
@@ -156,7 +160,7 @@ impl Collector {
         let Some((policy, deadline)) = &self.active else {
             return;
         };
-        if policy.expires_at <= Utc::now() || Instant::now() >= *deadline {
+        if policy.expires_at <= Timestamp::now() || Instant::now() >= *deadline {
             self.observer = None;
             self.active = None;
             return;
@@ -176,7 +180,7 @@ impl Collector {
         request: Request,
         stop: &AtomicBool,
     ) -> Result<()> {
-        self.check_anchor()?;
+        let enrollment_lock=self.current_anchor()?;
         if request.version != 1
             || (request.collect && (request.sequence == 0 || request.sequence > i64::MAX as u64))
         {
@@ -194,6 +198,7 @@ impl Collector {
             }
             self.observer = None;
             self.active = None;
+            drop(enrollment_lock);
             return send(
                 stream,
                 &Response {
@@ -215,12 +220,15 @@ impl Collector {
             stream, &request.authorization, request.collect,
             |policy| {
                 let keep = policy.configuration.network
-                    && active.as_ref().is_some_and(|(old, deadline)| old.expires_at>Utc::now() && *deadline>Instant::now() && policy.expires_at>=old.expires_at)
+                    && active.as_ref().is_some_and(|(old, deadline)| old.expires_at>Timestamp::now() && *deadline>Instant::now() && policy.expires_at>=old.expires_at)
                     && observer.as_ref().is_some_and(|observer| observer.can_keep(
                         &policy.catalog, policy.revision, policy.expires_at.timestamp()));
                 if !keep { *observer = None; *active = None; }
             }, persist,
         )?;
+        // The ledger now records any admitted policy before a manual binding
+        // change can validate it. Slow collection and replies do not hold this lock.
+        drop(enrollment_lock);
         let (policy, status, retry, snapshot) = match decision {
             Decision::Disabled { policy } => {
                 self.observer = None;
@@ -231,8 +239,7 @@ impl Collector {
                 policy,
                 retry_after,
             } => {
-                let validity = (policy.expires_at - Utc::now())
-                    .to_std()
+                let validity = std::time::Duration::try_from(policy.expires_at - Timestamp::now())
                     .unwrap_or_default()
                     .min(Duration::from_secs(600));
                 self.observation(&policy, Instant::now() + validity)?;
@@ -270,7 +277,7 @@ impl Collector {
                     &mut persist_guest,
                 )?;
                 self.persist_cache()?;
-                if Instant::now() >= deadline || policy.expires_at <= Utc::now() {
+                if Instant::now() >= deadline || policy.expires_at <= Timestamp::now() {
                     return Err("system discovery authorization expired".into());
                 }
                 self.check_anchor()?;
@@ -390,6 +397,39 @@ mod tests {
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, Stdio};
 
+    fn root_collector()->(tempfile::TempDir,Collector){
+        assert_eq!(unsafe{libc::geteuid()},0);
+        let root=tempfile::tempdir_in(std::env::var_os("TMPDIR").expect("isolated temporary directory required")).unwrap();
+        let configuration=Directory::create(&root.path().join("configuration"),0o700).unwrap();
+        let state=Directory::create(&root.path().join("state"),0o700).unwrap();
+        let(anchor,_,_)=rpc_fixture();let anchor_bytes=serde_json::to_vec(&anchor).unwrap();configuration.write("anchor.json",&anchor_bytes).unwrap();
+        let collector=Collector{configuration,anchor_bytes,authority:Authority::new(anchor,Ledger::default()).unwrap(),state,
+            home:root.path().join("state"),cache:Cache::default(),observer:None,active:None};
+        (root,collector)
+    }
+    #[test]#[ignore="Requires isolated root filesystem"]
+    fn linux_proxy_root_collector_fence_covers_ledger_persistence_before_manual_change(){
+        let(_root,mut collector)=root_collector();let(_,policy,key)=rpc_fixture();
+        let other=Directory::open(&collector.home).unwrap();let fence=collector.current_anchor().unwrap();
+        let state=&collector.state;
+        collector.authority.authorize_peer(1000,&rpc_envelope(&policy,&key),Timestamp::now(),Instant::now(),|ledger|{
+            assert!(other.enrollment_lock().is_err());state.write("authority.json",&serde_json::to_vec(ledger)?)
+        }).unwrap();
+        drop(fence);
+        let _manual=other.enrollment_lock().unwrap();
+        let ledger:Ledger=serde_json::from_slice(&other.read("authority.json",128*1024).unwrap()).unwrap();
+        assert!(!ledger.binding.is_empty());let mut replacement=collector.authority.anchor.clone();replacement.device_id="22222222-2222-4222-8222-222222222222".into();
+        assert!(Authority::new(replacement,ledger).is_err());
+    }
+    #[test]#[ignore="Requires isolated root filesystem"]
+    fn linux_proxy_root_collector_checks_anchor_after_acquiring_enrollment_fence(){
+        let(_root,collector)=root_collector();let other=Directory::open(&collector.home).unwrap();
+        let manual=other.enrollment_lock().unwrap();assert!(collector.current_anchor().is_err());
+        let mut replacement=collector.authority.anchor.clone();replacement.device_id="22222222-2222-4222-8222-222222222222".into();
+        collector.configuration.write("anchor.json",&serde_json::to_vec(&replacement).unwrap()).unwrap();drop(manual);
+        assert!(collector.current_anchor().is_err());assert!(other.read_optional("authority.json",128*1024).unwrap().is_none());
+    }
+
     struct Process(Child);
     impl Drop for Process {
         fn drop(&mut self) {
@@ -418,12 +458,12 @@ mod tests {
             public_key: STANDARD.encode(key.verifying_key().to_bytes()),
             device_id: "11111111-1111-4111-8111-111111111111".into(),
         };
-        let now = Utc::now();
+        let now = Timestamp::now();
         let catalog: serde_json::Value = serde_json::from_slice(include_bytes!(
             "../../discovery-engine/catalog/factory.json"
         ))
         .unwrap();
-        let policy = serde_json::json!({"kind":"discovery_policy","version":1,"device_id":anchor.device_id,"revision":7,"issued_at":now,"expires_at":now+chrono::Duration::minutes(10),"configuration":{"host":true,"containers":false,"virtual_machines":false,"guest_read":false,"guest_execute":false,"http":false,"network":false,"interval_seconds":300},"catalog":catalog,"runs":[]});
+        let policy = serde_json::json!({"kind":"discovery_policy","version":1,"device_id":anchor.device_id,"revision":7,"issued_at":now,"expires_at":now+time::Duration::minutes(10),"configuration":{"host":true,"containers":false,"virtual_machines":false,"guest_read":false,"guest_execute":false,"http":false,"network":false,"interval_seconds":300},"catalog":catalog,"runs":[]});
         (anchor, policy, key)
     }
     fn rpc_envelope(value: &serde_json::Value, key: &ed25519_dalek::SigningKey) -> Envelope {
@@ -701,7 +741,7 @@ mod tests {
                 ..Default::default()
             };
             let policy =
-                crate::discovery::verify(&rpc_envelope(&policy, &key), &state, Utc::now()).unwrap();
+                crate::discovery::verify(&rpc_envelope(&policy, &key), &state, Timestamp::now()).unwrap();
             let mut cache = Cache::default();
             let mut observer = None;
             let stop = AtomicBool::new(false);

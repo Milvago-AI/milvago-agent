@@ -1,6 +1,5 @@
 use crate::*;
 use std::{
-    io::Read,
     net::{IpAddr, SocketAddr},
 };
 
@@ -105,23 +104,10 @@ pub fn collect_paths_with_connections(
         } else {
             30
         }));
-        let Ok(timeout) = target_budget.remaining() else {
-            complete = false;
-            break;
-        };
-        // Literal IPs, no ambient credentials/proxies, no redirects and only GET.
-        let client = match reqwest::blocking::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(timeout)
-            .timeout(timeout)
-            .build()
-        {
+        if target_budget.check().is_err() { complete = false; break; }
+        let client = match crate::http_transport::Transport::new(target, allowed) {
             Ok(client) => client,
-            Err(_) => {
-                complete = false;
-                continue;
-            }
+            Err(_) => { complete = false; continue; }
         };
         let mut endpoint_scheme = None;
         for path in &paths {
@@ -138,27 +124,10 @@ pub fn collect_paths_with_connections(
                     complete = false;
                     break 'targets;
                 }
-                let Ok(timeout) = target_budget.remaining() else {
-                    complete = false;
-                    break;
-                };
+                if target_budget.check().is_err() { complete = false; break; }
                 attempts += 1;
-                if let Ok(found) = client
-                    .get(format!("{scheme}://{}{path}", target.address))
-                    .timeout(timeout)
-                    .header(
-                        "Accept",
-                        "text/html, application/json, application/manifest+json",
-                    )
-                    .header("User-Agent", "Milvago-Discovery/1")
-                    .send()
-                {
-                    if endpoint_scheme.is_none()
-                        && scheme == "http"
-                        && found.status().as_u16() == 400
-                    {
-                        continue;
-                    }
+                if let Ok(found) = client.get(path, scheme == "https", endpoint_scheme.is_none() && scheme == "http", &target_budget) {
+                    if endpoint_scheme.is_none() && scheme == "http" && found.status == 400 { continue; }
                     // A response group describes one origin, including transport.
                     // An error on a later path must not switch to another protocol.
                     endpoint_scheme = Some(scheme);
@@ -170,36 +139,10 @@ pub fn collect_paths_with_connections(
                 complete = false;
                 continue;
             };
-            if response.status().is_redirection()
-                || response.content_length().is_some_and(|size| size > 65536)
-            {
-                complete = false;
-                continue;
-            }
-            #[cfg(target_os = "linux")]
-            let connection = response
-                .extensions()
-                .get::<hyper_util::client::legacy::connect::HttpInfo>()
-                .filter(|info| info.remote_addr() == target.address)
-                .map(|info| Connection {
-                    remote: info.remote_addr(),
-                    local: info.local_addr(),
-                });
-            #[cfg(not(target_os = "linux"))]
-            let connection: Option<Connection> = None;
-            let status = response.status().as_u16().to_string();
-            let content_type = response
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .filter(|value| value.len() <= 256)
-                .and_then(|value| value.split(';').next())
-                .map(|value| value.trim().to_ascii_lowercase());
-            let mut bytes = vec![];
-            if response.take(65537).read_to_end(&mut bytes).is_err() || bytes.len() > 65536 {
-                complete = false;
-                continue;
-            }
+            let status = response.status.to_string();
+            let content_type = response.content_type;
+            let connection = response.connection;
+            let Some(bytes) = response.body else { complete = false; continue; };
             let Ok(body) = String::from_utf8(bytes) else {
                 complete = false;
                 continue;
@@ -256,9 +199,7 @@ pub fn collect_paths_with_connections(
                 complete = false;
                 break 'targets;
             }
-            if let Some(connection) = connection {
-                connections.push(connection);
-            }
+            connections.push(connection);
         }
     }
     coverage(

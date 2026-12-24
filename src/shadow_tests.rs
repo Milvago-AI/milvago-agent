@@ -1,17 +1,17 @@
 use crate::{Envelope, State, Store, shadow::*};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::Utc;
+use milvago_browser_agent::Timestamp;
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::json;
 
 fn prepared(content: bool) -> State {
     let key = SigningKey::from_bytes(&[29; 32]);
-    let now = Utc::now();
+    let now = Timestamp::now();
     let policy = ShadowPolicy {
         version: 2,
         revision: 1,
         issued_at: now,
-        expires_at: now + chrono::Duration::minutes(10),
+        expires_at: now + time::Duration::minutes(10),
         capabilities: vec![],
         config: json!({"collection":{"enabled":true,"store_content":content},"services":[{"domains":["chatgpt.com"],"enabled":true,"mode":"observe"}],"protection":{"keywords":["confidential"],"exact":"block","unicode":"block","fuzzy":"block","exceptions":[],"message":"Envoi bloqué"},"privacy":{"enabled":true,"review":true,"types":["email"],"custom_rules":[]}}),
     };
@@ -30,9 +30,9 @@ fn prepared(content: bool) -> State {
 // The policy config as signed, with `blocked_platforms` set to the given value.
 fn with_blocked(blocked: serde_json::Value) -> State {
     let key = SigningKey::from_bytes(&[29; 32]);
-    let now = Utc::now();
+    let now = Timestamp::now();
     let policy = ShadowPolicy {
-        version: 3, revision: 1, issued_at: now, expires_at: now + chrono::Duration::minutes(10), capabilities: vec![],
+        version: 3, revision: 1, issued_at: now, expires_at: now + time::Duration::minutes(10), capabilities: vec![],
         config: json!({"collection":{"enabled":true},"services":[],"blocked_platforms":blocked}),
     };
     let bytes = serde_json::to_vec(&policy).unwrap();
@@ -201,19 +201,19 @@ fn expired_permission_strips_unsent_body() {
 fn shadow_signature_and_expiration_are_verified() {
     let s = prepared(true);
     let env = s.shadow_policy.as_ref().unwrap();
-    assert!(verify(env, &s.public_key, 2, Utc::now()).is_err());
+    assert!(verify(env, &s.public_key, 2, Timestamp::now()).is_err());
     assert!(
         verify(
             env,
             &s.public_key,
             1,
-            Utc::now() + chrono::Duration::hours(1)
+            Timestamp::now() + time::Duration::hours(1)
         )
         .is_err()
     );
     let mut fake = env.clone();
     fake.payload = STANDARD.encode(b"{}");
-    assert!(verify(&fake, &s.public_key, 1, Utc::now()).is_err());
+    assert!(verify(&fake, &s.public_key, 1, Timestamp::now()).is_err());
 }
 #[test]
 fn navigation_has_no_conversation_content_or_private_query() {
@@ -357,7 +357,7 @@ fn every_browser_the_agent_reports_can_deliver_events() {
     }
     let mut s = prepared(false);
     let mut e = input();
-    e["tool"] = json!("safari");
+    e["tool"] = json!("unknown-browser");
     assert!(enqueue_browser(&mut s, e).is_err());
     assert!(s.shadow_queue.is_empty());
 }

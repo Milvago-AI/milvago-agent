@@ -1,5 +1,5 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::{Duration as ChronoDuration, Utc};
+use time::Duration as SignedDuration; use milvago_browser_agent::Timestamp;
 use ed25519_dalek::{Signer, SigningKey};
 use milvago_browser_agent::{Envelope, State, Store, native::native_message, shadow};
 use serde_json::{Value, json};
@@ -12,11 +12,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn envelope(issued: chrono::DateTime<Utc>) -> (Envelope, String) {
+fn envelope(issued: Timestamp) -> (Envelope, String) {
     let key = SigningKey::from_bytes(&[61; 32]);
     let payload = serde_json::to_vec(&json!({
         "version":3,"revision":7,"issued_at":issued,
-        "expires_at":issued+ChronoDuration::minutes(15),"capabilities":[],
+        "expires_at":issued+SignedDuration::minutes(15),"capabilities":[],
         "config":{
             "collection":{"enabled":true,"store_content":true},
             "services":[{"id":"chatgpt","domains":["chatgpt.com"],"enabled":true,"mode":"observe"}],
@@ -35,10 +35,10 @@ impl Drop for Agent {
 
 #[test]
 fn expired_local_cache_is_verified_but_expired_network_policy_is_refused() {
-    let issued=Utc::now()-ChronoDuration::hours(2);
+    let issued=Timestamp::now()-SignedDuration::hours(2);
     let (signed,key)=envelope(issued);
     assert!(shadow::verify(&signed,&key,7,issued).is_ok());
-    assert!(shadow::verify(&signed,&key,7,Utc::now()).is_err());
+    assert!(shadow::verify(&signed,&key,7,Timestamp::now()).is_err());
     let mut state=State{public_key:key,shadow_policy:Some(signed),shadow_revision:7,..State::default()};
     assert_eq!(shadow::cached(&state).unwrap().revision,7);
     state.shadow_revision=8;
@@ -91,7 +91,7 @@ fn running_agent_retains_encrypted_events_offline_and_recovers_without_restart()
             } else if !server_online.load(Ordering::Acquire) {
                 ("503 Service Unavailable",json!({"error":"offline"}))
             } else if route=="/v3/policy" {
-                ("200 OK",serde_json::to_value(envelope(Utc::now()).0).unwrap())
+                ("200 OK",serde_json::to_value(envelope(Timestamp::now()).0).unwrap())
             } else if route=="/v2/events" {
                 let request:Value=serde_json::from_slice(&body).unwrap();
                 let events=request["events"].as_array().unwrap();
@@ -108,7 +108,7 @@ fn running_agent_retains_encrypted_events_offline_and_recovers_without_restart()
     });
     let directory=tempfile::tempdir().unwrap();
     let home=directory.path();
-    let issued=Utc::now()-ChronoDuration::hours(2);
+    let issued=Timestamp::now()-SignedDuration::hours(2);
     let (signed,key)=envelope(issued);
     assert!(shadow::verify(&signed,&key,7,issued).is_ok(),"fixture was valid before disconnection");
     let state=State{server_url:format!("http://{address}"),credential:"synthetic-offline-credential".into(),
@@ -118,8 +118,8 @@ fn running_agent_retains_encrypted_events_offline_and_recovers_without_restart()
     let began=Instant::now();
     let policy=native_message(home,json!({"op":"policy_v3"})).unwrap();
     assert_eq!(policy["online"],false);
-    assert!(chrono::DateTime::parse_from_rfc3339(policy["policy"]["expires_at"].as_str().unwrap()).unwrap()>Utc::now());
-    assert!(chrono::DateTime::parse_from_rfc3339(policy["policy"]["signed_expires_at"].as_str().unwrap()).unwrap()<Utc::now());
+    assert!(Timestamp::parse_rfc3339(policy["policy"]["expires_at"].as_str().unwrap()).unwrap()>Timestamp::now());
+    assert!(Timestamp::parse_rfc3339(policy["policy"]["signed_expires_at"].as_str().unwrap()).unwrap()<Timestamp::now());
     let inspection=native_message(home,json!({"op":"inspect","provider":"chatgpt.com","text":"synthetic-denied","upload":false})).unwrap();
     assert_eq!(inspection["action"],"block","offline policy must actually be enforced");
     let receipt=native_message(home,json!({"op":"event_v2","event":{

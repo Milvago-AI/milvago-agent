@@ -69,7 +69,7 @@ pub struct Observer {
     thread: Option<thread::JoinHandle<()>>,
 }
 fn now() -> i64 {
-    chrono::Utc::now().timestamp()
+    milvago_browser_agent::Timestamp::now().timestamp()
 }
 impl Observer {
     pub fn start(catalog: &Catalog, epoch: u64, expires: i64) -> std::io::Result<Self> {

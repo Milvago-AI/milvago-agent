@@ -1,6 +1,11 @@
 //! Dedicated system collector. It never starts the browser bridge.
 #[cfg(target_os = "linux")]
 fn main() {
+    #[cfg(all(target_os = "linux", feature = "hybrid-channel"))]
+    milvago_browser_agent::linux_package::check_if_requested(
+        "milvago-discovery-system",
+        env!("CARGO_PKG_VERSION"),
+    );
     use milvago_browser_agent::discovery_privileged::{enrollment, service};
     use std::{
         io::Read,

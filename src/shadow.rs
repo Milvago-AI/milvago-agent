@@ -1,10 +1,13 @@
 use crate::{Envelope, Result, State};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::{DateTime, Utc};
+use milvago_browser_agent::Timestamp;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::HashSet, io::Read};
+use std::{
+    collections::{HashMap, HashSet},
+    io::Read,
+};
 use uuid::Uuid;
 use zeroize::Zeroize;
 
@@ -111,8 +114,8 @@ pub fn fit_event(event: &mut ShadowEvent) -> Result<usize> {
 pub struct ShadowPolicy {
     pub version: u32,
     pub revision: u64,
-    pub issued_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub issued_at: Timestamp,
+    pub expires_at: Timestamp,
     pub config: Value,
     #[serde(default)]
     pub capabilities: Vec<String>,
@@ -136,7 +139,7 @@ pub struct ShadowEvent {
     pub characters_known: bool,
     pub id: Uuid,
     pub kind: String,
-    pub occurred_at: DateTime<Utc>,
+    pub occurred_at: Timestamp,
     pub provider: String,
     pub source: String,
     pub tool: String,
@@ -198,7 +201,7 @@ pub fn verify(
     envelope: &Envelope,
     key: &str,
     minimum: u64,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<ShadowPolicy> {
     verify_cached(envelope, key, minimum, now, false)
 }
@@ -209,7 +212,7 @@ fn verify_cached(
     envelope: &Envelope,
     key: &str,
     minimum: u64,
-    now: DateTime<Utc>,
+    now: Timestamp,
     allow_expired: bool,
 ) -> Result<ShadowPolicy> {
     if envelope.payload.len() > 512 * 1024 {
@@ -228,12 +231,16 @@ fn verify_cached(
     if !matches!(p.version, 2 | 3 | 4)
         || p.revision < minimum
         || (!allow_expired && p.expires_at <= now)
-        || p.issued_at > now + chrono::Duration::seconds(60)
+        || p.issued_at > now + time::Duration::seconds(60)
         || p.expires_at <= p.issued_at
-        || p.expires_at - p.issued_at > chrono::Duration::minutes(15)
+        || p.expires_at - p.issued_at > time::Duration::minutes(15)
     {
         return Err("policy authorization expired or invalid".into());
     }
+    validate_configuration(p)
+}
+
+pub(crate) fn validate_configuration(p: ShadowPolicy) -> Result<ShadowPolicy> {
     if !p.config.is_object()
         || !p.config["collection"].is_object()
         || !p.config["services"].is_array()
@@ -282,6 +289,9 @@ fn valid_blocked_platform(item: &Value) -> bool {
         && item.get("paths").is_none_or(|paths| strings(paths, 8, |s| !s.is_empty() && crate::detection::path(s)))
 }
 pub fn cached(state: &State) -> Result<ShadowPolicy> {
+    #[cfg(feature="hybrid-channel")]
+    if let Some(binding)=&state.hybrid {return binding.cached(state);}
+    if option_env!("MILVAGO_HYBRID_BOOTSTRAP").is_some(){return Err("hybrid shadow policy required".into());}
     verify_cached(
         state
             .shadow_policy
@@ -289,7 +299,7 @@ pub fn cached(state: &State) -> Result<ShadowPolicy> {
             .ok_or("version 2 policy unavailable")?,
         &state.public_key,
         state.shadow_revision,
-        Utc::now(),
+        Timestamp::now(),
         true,
     )
 }
@@ -303,15 +313,19 @@ pub(crate) fn content_expired(policy:&ShadowPolicy,event:&ShadowEvent)->bool {
     // Older local contracts without this field get the shortest supported
     // retention. Invalid explicit values never authorize additional storage.
     let days=policy.config["collection"]["content_retention_days"].as_i64().unwrap_or(1);
-    let now=Utc::now();
-    !(1..=30).contains(&days)||event.occurred_at>now+chrono::Duration::seconds(60)
-        ||event.occurred_at<=now-chrono::Duration::days(days.clamp(0,30))
+    let now=Timestamp::now();
+    !(1..=30).contains(&days)||event.occurred_at>now+time::Duration::seconds(60)
+        ||event.occurred_at<=now-time::Duration::days(days.clamp(0,30))
 }
 pub fn discard_unpermitted(state: &mut State) -> bool {
-    let mut changed = false;
     let policy = cached(state).ok();
+    discard_under_policy(state, policy.as_ref())
+}
+
+pub(crate) fn discard_under_policy(state: &mut State, policy: Option<&ShadowPolicy>) -> bool {
+    let mut changed = false;
     for e in &mut state.shadow_queue {
-        if policy.as_ref().is_none_or(|p| {
+        if policy.is_none_or(|p| {
             !p.config["collection"]["store_content"]
                 .as_bool()
                 .unwrap_or(false)
@@ -323,7 +337,7 @@ pub fn discard_unpermitted(state: &mut State) -> bool {
         }
         // File names answer to their own switch, under the same revision check: a
         // policy that turns them off must also drop what is already queued.
-        if policy.as_ref().is_none_or(|p| {
+        if policy.is_none_or(|p| {
             !p.config["collection"]["store_file_names"]
                 .as_bool()
                 .unwrap_or(false)
@@ -351,21 +365,37 @@ pub fn discard_unpermitted(state: &mut State) -> bool {
 /// Execute HTTP without holding the state lock, then merge only policy and queue
 /// results into the latest state. Concurrent browser events and connector cursors
 /// are never replaced with the old snapshot.
-pub fn refresh_home(home: &std::path::Path, cooldown: chrono::Duration) -> Result<ShadowPolicy> {
+pub fn refresh_home(home: &std::path::Path, cooldown: time::Duration) -> Result<ShadowPolicy> {
+    #[cfg(feature="hybrid-channel")]
+    crate::hybrid::maintain(home)?;
     network_pass(home, true, false, cooldown)?;
     cached(&crate::Store::open(home)?.load()?)
 }
 
-pub fn refresh_legacy_home(home: &std::path::Path, cooldown: chrono::Duration) -> Result<()> {
+pub fn refresh_legacy_home(home: &std::path::Path, cooldown: time::Duration) -> Result<()> {
+    #[cfg(feature="hybrid-channel")]
+    crate::hybrid::maintain(home)?;
     network_pass(home, true, true, cooldown).map(|_| ())
 }
 
-pub fn flush_home(home: &std::path::Path, legacy: bool, cooldown: chrono::Duration) -> Result<usize> {
+pub fn flush_home(home: &std::path::Path, legacy: bool, cooldown: time::Duration) -> Result<usize> {
     network_pass(home, false, legacy, cooldown)
 }
 
+#[cfg(all(feature="portable-proxy",any(windows,target_os="macos",target_os="linux")))]
+pub(crate) struct ProxyOnlineCommit<'a>{state:&'a State}
+#[cfg(all(feature="portable-proxy",any(windows,target_os="macos",target_os="linux")))]
+impl ProxyOnlineCommit<'_>{pub(crate) fn state(&self)->&State{self.state}}
+
 pub(crate) fn revoke_authorization(state: &mut State) {
+    #[cfg(all(target_os="macos",feature="hybrid-channel"))]
+    { state.managed_browser = None; }
+    #[cfg(all(feature="portable-proxy",any(windows,target_os="macos",target_os="linux")))]
+    crate::proxy::owner::note_refusal(state);
+    if let Some(floor)=state.proxy_authority_floor.as_mut(){floor.revoke_through(state.authorization_generation);}
     state.authorization_generation = state.authorization_generation.saturating_add(1);
+    #[cfg(feature="hybrid-channel")]
+    if let Some(binding)=state.hybrid.as_mut(){binding.clear_policy();}
     state.shadow_policy = None;
     state.policy = None;
     state.shadow_online = false;
@@ -385,12 +415,12 @@ where
     before.into_iter().filter(|id| !remaining.contains(id)).collect()
 }
 
-fn network_pass(home: &std::path::Path, policy: bool, legacy: bool, cooldown: chrono::Duration) -> Result<usize> {
+fn network_pass(home: &std::path::Path, policy: bool, legacy: bool, cooldown: time::Duration) -> Result<usize> {
     let mut snapshot = {
         let store = crate::Store::open(home)?;
         let mut state = store.load()?;
         let last = if policy { state.shadow_synced_at } else { state.shadow_flushed_at };
-        let now = Utc::now();
+        let now = Timestamp::now();
         // A date ahead of the clock (a clock that jumped forward and back) is no reason to wait.
         if last.is_some_and(|last| last <= now && now - last < cooldown) {
             if policy && !state.shadow_online {
@@ -411,19 +441,23 @@ fn network_pass(home: &std::path::Path, policy: bool, legacy: bool, cooldown: ch
     let generation = snapshot.authorization_generation;
     let before: Vec<_> = snapshot.shadow_queue.iter().map(|e| e.id).collect();
     let before_legacy: Vec<_> = snapshot.queue.iter().map(|e| e.id).collect();
-    let before_completions: Vec<_> = snapshot.shadow_completions.iter().map(|c| c.id).collect();
+    let mut receipt = DeliveryReceipt::default();
     let outcome = if policy && legacy {
         let result = crate::refresh(&mut snapshot).map(|_| 0);
         snapshot.shadow_online = result.is_ok();
         result
-    } else if policy { refresh(&mut snapshot).map(|_| 0) }
+    } else if policy { refresh_watch_policy(&mut snapshot).map(|_| 0) }
         else if legacy { crate::flush(&mut snapshot) }
-        else { flush(&mut snapshot) };
+        else { flush_tracking(&mut snapshot, &mut receipt) };
     let store = crate::Store::open(home)?;
     let mut current = store.load()?;
     if !same_identity(&current, &snapshot) {
         return Err("installation changed during synchronization".into());
     }
+    #[cfg(all(feature="portable-proxy",any(windows,target_os="macos",target_os="linux")))]
+    let accepted_online=policy&&!legacy&&outcome.is_ok()
+        &&snapshot.authorization_generation==generation&&current.authorization_generation==generation
+        &&current.shadow_synced_at==policy_attempt;
     if snapshot.authorization_generation != generation {
         // Refusal invalidates both protocol generations and every in-flight
         // result that was obtained under the earlier authorization.
@@ -436,11 +470,19 @@ fn network_pass(home: &std::path::Path, policy: bool, legacy: bool, cooldown: ch
             if snapshot.shadow_revision >= current.shadow_revision {
                 current.shadow_revision = snapshot.shadow_revision;
                 current.shadow_policy = snapshot.shadow_policy.take();
+                #[cfg(feature="hybrid-channel")]
+                if let (Some(to),Some(from))=(&mut current.hybrid,&mut snapshot.hybrid) {
+                    to.merge_policy(from);
+                }
             }
         }
         if legacy && policy && snapshot.max_revision >= current.max_revision {
             current.max_revision = snapshot.max_revision;
             current.policy = snapshot.policy.take();
+            #[cfg(feature="hybrid-channel")]
+            if let (Some(to),Some(from))=(&mut current.hybrid,&mut snapshot.hybrid) {
+                to.legacy_proof=from.legacy_proof.take();
+            }
         }
         if policy || snapshot.shadow_synced_at != policy_attempt {
             current.shadow_online = snapshot.shadow_online;
@@ -455,37 +497,102 @@ fn network_pass(home: &std::path::Path, policy: bool, legacy: bool, cooldown: ch
         .map(|event| (event.id, event.reason.clone()))
         .collect();
     quarantine_reasons(&mut current, &rejected);
-    current.shadow_queue.retain(|e| !removed.contains(&e.id));
+    // A browser may have completed an event in place while HTTP was in flight.
+    // Only acknowledged events can move new metadata to the completion queue.
+    let mut late = Vec::new();
+    current.shadow_queue.retain(|event| {
+        if !removed.contains(&event.id) {
+            return true;
+        }
+        if let Some(fields) = receipt.events.get(&event.id) {
+            late.extend(fields.added(event));
+        }
+        false
+    });
     crate::browser_queue_quota::prune(&mut current);
-    // A completion this pass placed leaves the reloaded queue too; one queued while
-    // the pass was running stays, because it was never part of the batch.
-    let placed = removed_ids(
-        before_completions,
-        snapshot.shadow_completions.iter().map(|completion| completion.id),
-    );
-    current.shadow_completions.retain(|c| !placed.contains(&c.id));
+    // A concurrent writer may have filled another field for the same event.
+    // Only retire the exact version sent. A later pass can fill the new field.
+    current.shadow_completions.retain(|c| receipt.completions.get(&c.id) != Some(c));
+    if current.authorization_generation == generation {
+        for completion in late {
+            complete(&mut current, completion)?;
+        }
+    }
     let removed_legacy = removed_ids(before_legacy, snapshot.queue.iter().map(|event| event.id));
     current.queue.retain(|event| !removed_legacy.contains(&event.id));
     discard_unpermitted(&mut current);
     store.save(&current)?;
+    #[cfg(all(feature="portable-proxy",any(windows,target_os="macos",target_os="linux")))]
+    if accepted_online&&current.shadow_online&&current.shadow_synced_at==snapshot.shadow_synced_at{
+        crate::proxy::owner::note_online_policy(ProxyOnlineCommit{state:&current});
+        #[cfg(all(target_os = "macos", feature = "hybrid-channel"))]
+        if current.hybrid.is_some() && current.managed_browser.is_none() {
+            // Only a committed online policy for this exact enrollment may
+            // initialize the key. A failure is retried on the next refresh.
+            if crate::browser_broker::macos::after_policy_commit(
+                &store, &mut current, snapshot.shadow_revision,
+            ).is_err() {
+                crate::log::debug("managed browser provisioning deferred");
+            }
+        }
+    }
     outcome
+}
+
+// The first signed DLP projection depends on the advertised engine. Announce
+// only its version over the active certificate, before asking for that policy.
+// Leave presence, user and collector reports to the normal watch heartbeat.
+#[cfg(all(target_os = "linux", feature = "hybrid-channel"))]
+fn announce_initial_engine(
+    state: &mut State,
+    post: impl FnOnce(&State, Value) -> Result<reqwest::StatusCode>,
+) -> Result<()> {
+    if state.shadow_revision != 0 {
+        return Ok(());
+    }
+    state.shadow_online = false;
+    let status = post(state, json!({"dlp_engine": DLP_ENGINE_VERSION}))?;
+    if matches!(status.as_u16(), 401 | 403) {
+        revoke_authorization(state);
+    }
+    if status != reqwest::StatusCode::OK {
+        return Err("initial engine announcement refused".into());
+    }
+    Ok(())
+}
+
+fn refresh_watch_policy(state: &mut State) -> Result<ShadowPolicy> {
+    #[cfg(all(target_os = "linux", feature = "hybrid-channel"))]
+    if state.hybrid.is_some() {
+        announce_initial_engine(state, |snapshot, body| {
+            let binding = snapshot.hybrid.as_ref().ok_or("missing hybrid identity")?;
+            Ok(binding
+                .client(snapshot)?
+                .request(reqwest::Method::POST, "/v2/heartbeat")?
+                .json(&body)
+                .timeout(std::time::Duration::from_secs(5))
+                .send()?
+                .status())
+        })?;
+    }
+    refresh(state)
 }
 
 pub fn refresh(state: &mut State) -> Result<ShadowPolicy> {
     let outcome = synchronize(state);
     state.shadow_online = outcome.is_ok();
-    state.shadow_synced_at = Some(Utc::now());
+    state.shadow_synced_at = Some(Timestamp::now());
     outcome
 }
 fn synchronize(state: &mut State) -> Result<ShadowPolicy> {
     discard_unpermitted(state);
-    let mut response = crate::client()?
-        .get(crate::api_url(state, "/v4/policy")?)
+    #[cfg(feature="hybrid-channel")]
+    if state.hybrid.is_some(){ return crate::hybrid::refresh(state); }
+    let mut response = crate::device_request(state,reqwest::Method::GET,"/v4/policy")?
         .header("X-Milvago-Native-Services", "1")
-        .bearer_auth(&state.credential)
         .send()?;
     if matches!(response.status().as_u16(),404|405) {
-        response = crate::client()?.get(crate::api_url(state,"/v3/policy")?).header("X-Milvago-Native-Services","1").bearer_auth(&state.credential).send()?;
+        response = crate::device_request(state,reqwest::Method::GET,"/v3/policy")?.header("X-Milvago-Native-Services","1").send()?;
     }
     if matches!(response.status().as_u16(), 401 | 403) {
         revoke_authorization(state);
@@ -498,7 +605,7 @@ fn synchronize(state: &mut State) -> Result<ShadowPolicy> {
         return Err("policy response exceeds limit".into());
     }
     let env: Envelope = serde_json::from_slice(&bytes)?;
-    let p = verify(&env, &state.public_key, state.shadow_revision, Utc::now())?;
+    let p = verify(&env, &state.public_key, state.shadow_revision, Timestamp::now())?;
     if cached(state).is_ok_and(|previous| previous.version >= 4) && p.version < 4 {
         return Err("policy protocol downgrade refused".into());
     }
@@ -529,7 +636,7 @@ pub fn enroll(
     let mut capabilities = capabilities.to_vec();
     if !capabilities.contains(&"dlp-v1") { capabilities.push("dlp-v1"); }
     if !capabilities.contains(&"dlp-confirm-v1") {capabilities.push("dlp-confirm-v1");}
-    let reply=crate::client()?.post(origin.join("/v2/enroll")?).json(&json!({"token":provision.token,"hostname":hostname,"platform":std::env::consts::OS,"version":env!("CARGO_PKG_VERSION"),"kind":kind,"capabilities":capabilities})).send()?.error_for_status()?;
+    let reply=crate::enrollment_request(&origin,"/v2/enroll")?.json(&json!({"token":provision.token,"hostname":hostname,"platform":std::env::consts::OS,"version":env!("CARGO_PKG_VERSION"),"kind":kind,"capabilities":capabilities})).send()?.error_for_status()?;
     let reply: Value = crate::bounded_json(reply, 64 * 1024)?;
     state.device_id = reply["device_id"]
         .as_str()
@@ -564,15 +671,16 @@ pub fn report_enforcement(state: &State, report: &Value) -> Result<()> {
         || !matches!((r.channel.as_str(),r.mechanism.as_str()),("browser","browser-request")|("native","local-proxy")) {
         return Err("invalid enforcement report".into());
     }
-    crate::client()?.post(crate::api_url(state,"/v3/enforcement")?)
-        .bearer_auth(&state.credential).json(report).send()?.error_for_status()?;
+    crate::device_request(state, reqwest::Method::POST, "/v3/enforcement")?.json(report).send()?.error_for_status()?;
     Ok(())
 }
 // Informational presence report: the interactive OS user of the machine.
 // Best effort by callers (a server without the route must not stop a pass).
 /// Browsers whose extension may report. The server bounds the same vocabulary; a
 /// value outside it is dropped here rather than sent and refused.
-pub const BROWSER_TOOLS: [&str; 5] = ["chrome", "edge", "firefox", "chromium", "brave"];
+// Reporting a browser does not qualify its request enforcement transport.
+pub const BROWSER_TOOLS: [&str; 8] = ["chrome", "edge", "firefox", "chromium", "brave", "safari", "vivaldi", "arc"];
+pub const BROWSER_CONTROL_TOOLS: [&str; 5] = ["chrome", "edge", "firefox", "chromium", "brave"];
 
 /// Record that a browser extension just talked to this agent. Liveness only: it
 /// says the extension is running, never what it did. Returns whether the state
@@ -582,11 +690,11 @@ pub fn observe_browser(state: &mut State, tool: &str) -> bool {
     if !BROWSER_TOOLS.contains(&tool) {
         return false;
     }
-    let now = Utc::now();
+    let now = Timestamp::now();
     if state
         .browsers
         .get(tool)
-        .is_some_and(|seen| *seen <= now && now - *seen < chrono::Duration::minutes(5))
+        .is_some_and(|seen| *seen <= now && now - *seen < time::Duration::minutes(5))
     {
         return false;
     }
@@ -594,11 +702,13 @@ pub fn observe_browser(state: &mut State, tool: &str) -> bool {
     true
 }
 
+const DLP_ENGINE_VERSION: u8 = 3;
+
 pub fn heartbeat(state: &State) -> Result<()> {
     let user = crate::session_user::current();
     // Only browsers seen within the reporting window travel: an extension removed
     // last month must stop appearing as present.
-    let cutoff = Utc::now() - chrono::Duration::hours(24);
+    let cutoff = Timestamp::now() - time::Duration::hours(24);
     let browsers: Vec<Value> = state
         .browsers
         .iter()
@@ -606,15 +716,13 @@ pub fn heartbeat(state: &State) -> Result<()> {
         .map(|(tool, seen)| json!({"tool": tool, "last_seen": seen}))
         .collect();
     let post = |body: &Value| -> Result<reqwest::blocking::Response> {
-        Ok(crate::client()?
-            .post(crate::api_url(state, "/v2/heartbeat")?)
-            .bearer_auth(&state.credential)
+        Ok(crate::device_request(state, reqwest::Method::POST, "/v2/heartbeat")?
             .json(body)
             .send()?)
     };
     let collector_health: Vec<Value> = state.extension_data["health"].as_object()
         .map(|health| health.values().cloned().collect()).unwrap_or_default();
-    let mut body = json!({"os_user": user, "browsers": browsers, "version": env!("CARGO_PKG_VERSION"), "dlp_engine": 3, "discovery_engine": if crate::discovery::ready() {1} else {0}});
+    let mut body = json!({"os_user": user, "browsers": browsers, "version": env!("CARGO_PKG_VERSION"), "dlp_engine": DLP_ENGINE_VERSION, "discovery_engine": if crate::discovery::ready() {1} else {0}});
     // An empty collector_health still invokes the Enterprise-only server check.
     if !collector_health.is_empty() {
         body["collector_health"] = json!(collector_health);
@@ -648,9 +756,7 @@ pub fn heartbeat(state: &State) -> Result<()> {
 }
 
 pub fn association(state: &State) -> Result<Value> {
-    let response = crate::client()?
-        .post(crate::api_url(state, "/v2/identity/start")?)
-        .bearer_auth(&state.credential)
+    let response = crate::device_request(state, reqwest::Method::POST, "/v2/identity/start")?
         .json(&json!({}))
         .send()?
         .error_for_status()?;
@@ -758,7 +864,7 @@ pub fn enqueue_refusal(state: &mut State, tool: &str, text: &str, characters: u3
         dlp: None,
         id,
         kind: "prompt".into(),
-        occurred_at: Utc::now(),
+        occurred_at: Timestamp::now(),
         provider: provider.into(),
         source: "native".into(),
         tool: tool.into(),
@@ -788,6 +894,17 @@ detector:None,catalog_revision:None,input_tokens:None,output_tokens:None,body_by
     state.shadow_queue.push(event);
     Ok(id)
 }
+// Retention privacy is separate from outgoing DLP. Responses never enter the
+// canonical prompt evaluator; a disabled legacy policy must not be resurrected.
+fn stored_browser_response(p:&ShadowPolicy,text:&str,provider:&str)->Result<Option<Inspection>>{
+    if p.config.get("dlp").is_some(){
+        if p.config["dlp_legacy_disabled"]==true{return Ok(None);}
+        let mut legacy=p.clone();
+        legacy.config.as_object_mut().ok_or("policy config must be an object")?.remove("dlp");
+        return inspect(&legacy,text,provider,false).map(Some);
+    }
+    inspect(p,text,provider,false).map(Some)
+}
 pub(crate) fn browser_event(p: &ShadowPolicy, catalog_revision: u64, mut input: Value) -> Result<ShadowEvent> {
     if !p.config["collection"]["enabled"].as_bool().unwrap_or(false) { return Err("collection is disabled".into()); }
     let object = input.as_object_mut().ok_or("event must be an object")?;
@@ -796,7 +913,7 @@ pub(crate) fn browser_event(p: &ShadowPolicy, catalog_revision: u64, mut input: 
     }
     let id = Uuid::new_v4();
     object.insert("id".into(), json!(id));
-    object.insert("occurred_at".into(), json!(Utc::now()));
+    object.insert("occurred_at".into(), json!(Timestamp::now()));
     object.insert("policy_revision".into(), json!(p.revision));
     let mut event: ShadowEvent = serde_json::from_value(input)?;
     // One vocabulary for acceptance and for liveness: a browser the agent reports as
@@ -808,6 +925,15 @@ pub(crate) fn browser_event(p: &ShadowPolicy, catalog_revision: u64, mut input: 
         || event.characters > 1_000_000
     {
         return Err("browser event rejected".into());
+    }
+    // Detection can report a visit independently of request custody. It must
+    // never turn a caller's claim into evidence of preventing a prompt.
+    if !BROWSER_CONTROL_TOOLS.contains(&event.tool.as_str())
+        && ((event.kind != "navigation" && event.action != "observed")
+            || event.decision_reason.as_deref().is_some_and(|reason|
+                !matches!(reason, "service_blocked" | "service_redirected")))
+    {
+        return Err("browser request prevention unavailable".into());
     }
     // A presence record names a platform the catalogue does NOT cover, so it is not an
     // enabled service and service() would refuse it. What it may carry is pinned here
@@ -922,9 +1048,14 @@ pub(crate) fn browser_event(p: &ShadowPolicy, catalog_revision: u64, mut input: 
     {
         return Err("event labels rejected".into());
     }
-    for value in [&mut event.prompt, &mut event.response] {
-        if let Some(text) = value {
-            let checked = inspect(&p, text, &event.provider, false)?;
+    if let Some(text) = &mut event.prompt {
+        let checked = inspect(&p, text, &event.provider, false)?;
+        text.zeroize();
+        *text = checked.text;
+        event.labels.extend(checked.labels);
+    }
+    if let Some(text) = &mut event.response {
+        if let Some(checked) = stored_browser_response(&p, text, &event.provider)? {
             text.zeroize();
             *text = checked.text;
             event.labels.extend(checked.labels);
@@ -961,7 +1092,7 @@ pub fn enqueue_browser(state: &mut State, input: Value) -> Result<Uuid> {
 /// once the request itself is on the wire. They arrive afterwards, as a completion
 /// against the event already stored. A completion only ever fills what is still
 /// empty: it never revises a value already recorded, and never creates an event.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowCompletion {
     /// Assigned locally, like the event's own identity: the browser names the send it
@@ -1047,7 +1178,12 @@ impl ShadowCompletion {
     /// Fill only what is empty, on both queues, exactly as the server does. Keeping
     /// the rule identical in every place a completion lands is what makes a replay
     /// harmless wherever it arrives.
+    fn supports_event(&self, event: &ShadowEvent) -> bool {
+        self.decision_reason.is_none() || event.source != "browser"
+            || BROWSER_CONTROL_TOOLS.contains(&event.tool.as_str())
+    }
     pub fn apply(&self, event: &mut ShadowEvent) {
+        if !self.supports_event(event) { return; }
         for (target, value) in [
             (&mut event.model, &self.model),
             (&mut event.effort, &self.effort),
@@ -1088,6 +1224,7 @@ impl ShadowCompletion {
 /// dropped — a completion never fabricates an event.
 pub fn complete(state: &mut State, completion: ShadowCompletion) -> Result<bool> {
     if let Some(index) = state.shadow_queue.iter().position(|event| event.id == completion.id) {
+        if !completion.supports_event(&state.shadow_queue[index]) { return Ok(false); }
         let before = state.shadow_queue[index].clone();
         completion.apply(&mut state.shadow_queue[index]);
         let allowed = (|| -> Result<()> {
@@ -1137,66 +1274,135 @@ pub fn complete(state: &mut State, completion: ShadowCompletion) -> Result<bool>
 /// Hand queued completions to the server. Every one of them names an event the
 /// server has already accepted — `complete` keeps an event still in the queue local —
 /// so the order that matters is guaranteed before anything is sent.
-fn deliver_completions(state: &mut State) -> Result<()> {
+fn deliver_completions(
+    state: &mut State,
+    placed: &mut HashMap<Uuid, ShadowCompletion>,
+) -> Result<()> {
     if state.shadow_completions.is_empty() {
         return Ok(());
     }
+    // A completion adds browser metadata to an already delivered event.
+    // The policy may have changed during the preceding event request.
+    if cached(state)?.config["collection"]["enabled"].as_bool() != Some(true) {
+        return Ok(());
+    }
     let batch: Vec<_> = state.shadow_completions.iter().take(100).cloned().collect();
-    let response = crate::client()?
-        .post(crate::api_url(state, "/v2/events/complete")?)
-        .bearer_auth(&state.credential)
+    let response = crate::device_request(state, reqwest::Method::POST, "/v2/events/complete")?
         .json(&json!({ "completions": batch }))
         .send()?;
     if matches!(response.status().as_u16(), 401 | 403) {
         revoke_authorization(state);
         return Err("installation authorization refused".into());
     }
-    if response.status().as_u16() == 400 {
-        // A completion the server refuses will never be accepted: drop the batch
-        // rather than retry it forever. The events themselves keep what they have.
-        let sent: HashSet<_> = batch.iter().map(|c| c.id).collect();
-        state.shadow_completions.retain(|c| !sent.contains(&c.id));
+    let rejected = response.status().as_u16() == 400;
+    if !rejected {
+        response.error_for_status_ref()?;
+        if !response.status().is_success() {
+            return Err("unexpected completion response".into());
+        }
+    }
+    // Success and a definitive rejection both retire the submitted version.
+    // Preserve the actual batch for the later merge under the store lock.
+    placed.extend(batch.into_iter().map(|c| (c.id, c)));
+    state.shadow_completions.retain(|c| placed.get(&c.id) != Some(c));
+    if rejected {
         return Err("completion batch rejected".into());
     }
-    response.error_for_status()?;
-    // Applied or not, the question has been put: an identity the server does not know
-    // will not become known later.
-    let sent: HashSet<_> = batch.iter().map(|c| c.id).collect();
-    state.shadow_completions.retain(|c| !sent.contains(&c.id));
     Ok(())
 }
 pub fn flush(state: &mut State) -> Result<usize> {
-    let events = flush_events(state);
+    flush_tracking(state, &mut DeliveryReceipt::default())
+}
+#[derive(Default)]
+struct DeliveryReceipt {
+    events: HashMap<Uuid, SentFields>,
+    completions: HashMap<Uuid, ShadowCompletion>,
+}
+
+// Remember only which metadata was already on the wire, never event content.
+struct SentFields {
+    model: bool,
+    effort: bool,
+    conversation: bool,
+    bytes: bool,
+    session: bool,
+    decision: bool,
+}
+
+impl SentFields {
+    fn capture(event: &ShadowEvent) -> Self {
+        Self {
+            model: event.model.is_some(),
+            effort: event.effort.is_some(),
+            conversation: event.conversation_id.is_some(),
+            bytes: event.body_bytes.is_some(),
+            session: event.session.is_some(),
+            decision: event.decision_reason.is_some(),
+        }
+    }
+
+    fn added(&self, event: &ShadowEvent) -> Option<ShadowCompletion> {
+        if event.source != "browser" {
+            return None;
+        }
+        let decision = !self.decision && event.decision_reason.is_some();
+        let change = ShadowCompletion {
+            id: event.id,
+            model: event.model.as_ref().filter(|_| !self.model).cloned(),
+            effort: event.effort.as_ref().filter(|_| !self.effort).cloned(),
+            conversation_id: event.conversation_id.as_ref().filter(|_| !self.conversation).cloned(),
+            body_bytes: event.body_bytes.filter(|_| !self.bytes),
+            session: event.session.as_ref().filter(|_| !self.session).cloned(),
+            decision_reason: event.decision_reason.as_ref().filter(|_| decision).cloned(),
+            platform_id: event.platform_id.as_ref().filter(|_| decision).cloned(),
+        };
+        (change.model.is_some() || change.effort.is_some() || change.conversation_id.is_some()
+            || change.body_bytes.is_some() || change.session.is_some() || decision).then_some(change)
+    }
+}
+
+fn flush_tracking(state: &mut State, receipt: &mut DeliveryReceipt) -> Result<usize> {
+    let events = flush_events(state, &mut receipt.events);
     // Placing a completion is enrichment, never custody: a failure keeps it queued for
     // the next pass and must not report the events themselves as undelivered.
-    if let Err(e) = deliver_completions(state) {
+    if let Err(e) = deliver_completions(state, &mut receipt.completions) {
         crate::log::warn(&format!("completion delivery deferred: {e}"));
     }
     events
 }
-fn flush_events(state: &mut State) -> Result<usize> {
-    discard_unpermitted(state);
+fn flush_events(state: &mut State, sent: &mut HashMap<Uuid, SentFields>) -> Result<usize> {
+    let policy = cached(state);
+    discard_under_policy(state, policy.as_ref().ok());
     let invalid: Vec<_> = state.shadow_queue.iter().filter(|e| !valid_queued_event(e)).map(|e| e.id).collect();
     quarantine(state, &invalid, "invalid_metadata");
     if state.shadow_queue.is_empty() {
         return Ok(0);
     }
+    let policy = policy?;
+    let collection = policy.config["collection"]["enabled"].as_bool().unwrap_or(false);
+    let journal = dlp_transport::journal(&policy);
+    // Apply the current permissions before the 100-event limit. A backlog in
+    // a paused channel must not prevent delivery from the authorized channel.
+    let eligible = state.shadow_queue.iter().filter(|event| {
+        if event.dlp.is_some() { journal } else { collection }
+    });
     let mut batch = Vec::new();
     let mut size = 32;
-    for event in state.shadow_queue.iter().take(100) {
+    for event in eligible.take(100) {
         let bytes = serialized_size(event)? + 1;
         if size + bytes > 120 * 1024 {
+            if batch.is_empty() {
+                return Err("queued event exceeds batch limit".into());
+            }
             break;
         }
         size += bytes;
         batch.push(event.clone());
     }
     if batch.is_empty() {
-        return Err("queued event exceeds batch limit".into());
+        return Ok(0);
     }
-    let response = crate::client()?
-        .post(crate::api_url(state, "/v2/events")?)
-        .bearer_auth(&state.credential)
+    let response = crate::device_request(state, reqwest::Method::POST, "/v2/events")?
         .json(&json!({"events":batch}))
         .send()?;
     if matches!(response.status().as_u16(), 401 | 403) {
@@ -1243,6 +1449,11 @@ fn flush_events(state: &mut State) -> Result<usize> {
     }
     let before = state.shadow_queue.len();
     let accepted: HashSet<_> = ack.accepted_ids.into_iter().collect();
+    for event in &batch {
+        if event.source == "browser" && accepted.contains(&event.id) {
+            sent.insert(event.id, SentFields::capture(event));
+        }
+    }
     state.shadow_queue.retain(|event| !accepted.contains(&event.id));
     crate::browser_queue_quota::prune(state);
     Ok(before - state.shadow_queue.len())
@@ -1259,9 +1470,9 @@ mod delivery_tests {
 
     fn authorized() -> State {
         let key = SigningKey::from_bytes(&[73; 32]);
-        let now = Utc::now();
+        let now = Timestamp::now();
         let policy = json!({"version":3,"revision":1,"issued_at":now,
-            "expires_at":now+chrono::Duration::minutes(10),"capabilities":[],
+            "expires_at":now+time::Duration::minutes(10),"capabilities":[],
             "config":{"collection":{"enabled":true,"store_content":true},
                 "services":[{"domains":["chatgpt.com"],"enabled":true,"mode":"observe"}],
                 "privacy":{"enabled":false},"protection":{}}});
@@ -1308,12 +1519,12 @@ mod delivery_tests {
 
     // The server must receive and parse the real request before it can answer.
     // Every wait is bounded so a regression fails instead of hanging the suite.
-    fn http(handler: impl Fn(Value) -> (u16, Value) + Send + Sync + 'static)
+    pub(super) fn http(handler: impl Fn(Value) -> (u16, Value) + Send + Sync + 'static)
         -> (String, std::thread::JoinHandle<()>) {
         http_many(1, handler)
     }
 
-    fn http_many(count: usize, handler: impl Fn(Value) -> (u16, Value) + Send + Sync + 'static)
+    pub(super) fn http_many(count: usize, handler: impl Fn(Value) -> (u16, Value) + Send + Sync + 'static)
         -> (String, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1358,11 +1569,56 @@ mod delivery_tests {
         (url, thread)
     }
 
+    #[cfg(all(target_os = "linux", feature = "hybrid-channel"))]
+    #[test]
+    fn first_engine_report_is_minimal_and_never_grants_policy_authority() {
+        let mut state = State::default();
+        state.browsers.insert("chrome".into(), Timestamp::now());
+        state.extension_data = json!({"health":{"ignored":true}});
+        state.shadow_online = true;
+        let mut sent = 0;
+        announce_initial_engine(&mut state, |_, body| {
+            sent += 1;
+            assert_eq!(body, json!({"dlp_engine": 3}));
+            Ok(reqwest::StatusCode::OK)
+        }).unwrap();
+        assert_eq!(sent, 1);
+        assert!(!state.shadow_online);
+        assert_eq!(state.shadow_revision, 0);
+        assert!(state.shadow_policy.is_none());
+        for revision in [1, u64::MAX] {
+            state.shadow_revision = revision;
+            state.shadow_online = true;
+            announce_initial_engine(&mut state, |_, _| panic!("duplicate announcement")).unwrap();
+            assert!(state.shadow_online);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "hybrid-channel"))]
+    #[test]
+    fn first_engine_report_retries_without_accepting_a_refusal() {
+        for code in [201, 204, 301, 400, 401, 403, 409, 429, 503] {
+            let mut state = State::default();
+            state.shadow_online = true;
+            let generation = state.authorization_generation;
+            let refused = reqwest::StatusCode::from_u16(code).unwrap();
+            assert!(announce_initial_engine(&mut state, |_, _| Ok(refused)).is_err());
+            assert!(!state.shadow_online);
+            assert_eq!(state.authorization_generation, generation + u64::from(matches!(code, 401 | 403)));
+            assert_eq!(state.shadow_revision, 0);
+            assert!(announce_initial_engine(&mut state, |_, _| Err("offline".into())).is_err());
+            assert!(!state.shadow_online);
+            announce_initial_engine(&mut state, |_, _| Ok(reqwest::StatusCode::OK)).unwrap();
+            assert!(!state.shadow_online);
+        }
+    }
+
+
     #[test]
     fn heartbeat_reports_runtime_and_presence_without_community_collectors() {
         let mut state = authorized();
-        state.browsers.insert("chrome".into(), Utc::now());
-        state.browsers.insert("firefox".into(), Utc::now() - chrono::Duration::hours(25));
+        state.browsers.insert("chrome".into(), Timestamp::now());
+        state.browsers.insert("firefox".into(), Timestamp::now() - time::Duration::hours(25));
         let (url, server) = http(|body| {
             assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
             assert!(body.get("collector_health").is_none());
@@ -1379,7 +1635,7 @@ mod delivery_tests {
     #[test]
     fn heartbeat_preserves_presence_when_older_server_rejects_version() {
         let mut state = authorized();
-        state.browsers.insert("edge".into(), Utc::now());
+        state.browsers.insert("edge".into(), Timestamp::now());
         let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = count.clone();
         let (url, server) = http_many(4, move |body| {
@@ -1400,7 +1656,7 @@ mod delivery_tests {
 
     #[test]
     fn heartbeat_context_fallback_preserves_the_existing_engine_and_discovery() {
-        let mut state=authorized();state.browsers.insert("chrome".into(),Utc::now());
+        let mut state=authorized();state.browsers.insert("chrome".into(),Timestamp::now());
         let count=std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));let observed=count.clone();
         let (url,server)=http_many(2,move |body| {
             let attempt=observed.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
@@ -1416,7 +1672,7 @@ mod delivery_tests {
     #[test]
     fn heartbeat_discovery_fallback_preserves_existing_dlp_support() {
         let mut state = authorized();
-        state.browsers.insert("edge".into(), Utc::now());
+        state.browsers.insert("edge".into(), Timestamp::now());
 
         let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = count.clone();
@@ -1586,6 +1842,143 @@ mod delivery_tests {
     }
 
     #[test]
+    fn unacknowledged_event_keeps_concurrent_fields_in_place() {
+        for status in [200, 503] {
+            let home = tempfile::tempdir().unwrap();
+            let mut state = authorized();
+            let id = enqueue_browser(&mut state, event()).unwrap();
+            let callback_home = home.path().to_path_buf();
+            let (url, server) = http(move |body| {
+                assert_eq!(body["events"][0]["id"], json!(id));
+                let store = Store::open(&callback_home).unwrap();
+                let mut pending = store.load().unwrap();
+                let c = ShadowCompletion::parse_for(id, &json!({"model":"late"})).unwrap();
+                assert!(complete(&mut pending, c).unwrap());
+                store.save(&pending).unwrap();
+                (status, json!({"accepted_ids":[]}))
+            });
+            state.server_url = url;
+            Store::open(home.path()).unwrap().save(&state).unwrap();
+            let result = flush_home(home.path(), false, time::Duration::ZERO);
+            server.join().unwrap();
+            if status == 200 {
+                assert_eq!(result.unwrap(), 0);
+            } else {
+                assert!(result.is_err());
+            }
+            let current = Store::open(home.path()).unwrap().load().unwrap();
+            assert!(current.shadow_completions.is_empty());
+            assert_eq!(current.shadow_queue.len(), 1);
+            assert_eq!(current.shadow_queue[0].model.as_deref(), Some("late"));
+        }
+    }
+
+    #[test]
+    fn completion_receipt_is_limited_to_the_submitted_batch() {
+        for status in [200, 400, 503] {
+            let home = tempfile::tempdir().unwrap();
+            let mut state = authorized();
+            let ids: Vec<_> = (0..101).map(|_| Uuid::new_v4()).collect();
+            for id in &ids {
+                let c = ShadowCompletion::parse_for(*id, &json!({"model":"synthetic"})).unwrap();
+                assert!(complete(&mut state, c).unwrap());
+            }
+            let last = ids[100];
+            let (url, server) = http(move |body| {
+                let batch = body["completions"].as_array().unwrap();
+                assert_eq!(batch.len(), 100);
+                assert!(batch.iter().all(|item| item["id"] != json!(last)));
+                (status, json!({"applied_ids":[]}))
+            });
+            state.server_url = url;
+            Store::open(home.path()).unwrap().save(&state).unwrap();
+            assert_eq!(flush_home(home.path(), false, time::Duration::ZERO).unwrap(), 0);
+            server.join().unwrap();
+            let current = Store::open(home.path()).unwrap().load().unwrap();
+            let pending: Vec<_> = current.shadow_completions.iter().map(|c| c.id).collect();
+            assert_eq!(pending, if status == 503 { ids } else { vec![last] });
+        }
+    }
+
+
+    #[test]
+    fn ack_preserves_metadata_arriving_during_event_delivery() {
+        let home = tempfile::tempdir().unwrap();
+        let mut state = authorized();
+        let id = enqueue_browser(&mut state, event()).unwrap();
+        state.shadow_queue[0].model = Some("already-sent".into());
+        let callback_home = home.path().to_path_buf();
+        let (url, server) = http(move |body| {
+            assert_eq!(body["events"][0]["id"], json!(id));
+            assert_eq!(body["events"][0]["model"], "already-sent");
+            let store = Store::open(&callback_home).unwrap();
+            let mut state = store.load().unwrap();
+            let late = ShadowCompletion::parse_for(id, &json!({
+                "effort":"high", "model":"ignored", "conversation_id":"synthetic", "body_bytes":321,
+                "session":"signed_in"
+            })).unwrap();
+            assert!(complete(&mut state, late).unwrap());
+            assert!(state.shadow_completions.is_empty());
+            store.save(&state).unwrap();
+            (200, json!({"accepted_ids":[id]}))
+        });
+        state.server_url = url;
+        Store::open(home.path()).unwrap().save(&state).unwrap();
+        assert_eq!(flush_home(home.path(), false, time::Duration::ZERO).unwrap(), 1);
+        server.join().unwrap();
+        let mut current = Store::open(home.path()).unwrap().load().unwrap();
+        assert!(current.shadow_queue.is_empty());
+        assert_eq!(current.shadow_completions.len(), 1);
+        let (url, server) = http(move |body| {
+            assert_eq!(body["completions"], json!([{
+                "id":id, "effort":"high", "conversation_id":"synthetic", "body_bytes":321, "session":"signed_in"
+            }]));
+            (200, json!({"applied_ids":[id]}))
+        });
+        current.server_url = url;
+        Store::open(home.path()).unwrap().save(&current).unwrap();
+        assert_eq!(flush_home(home.path(), false, time::Duration::ZERO).unwrap(), 0);
+        server.join().unwrap();
+        assert!(Store::open(home.path()).unwrap().load().unwrap().shadow_completions.is_empty());
+    }
+
+
+    #[test]
+    fn ack_preserves_completion_extended_during_delivery() {
+        let home = tempfile::tempdir().unwrap();
+        let mut state = authorized();
+        let id = Uuid::new_v4();
+        let first = ShadowCompletion::parse_for(id, &json!({"model":"first"})).unwrap();
+        assert!(complete(&mut state, first).unwrap());
+        let callback_home = home.path().to_path_buf();
+        let (url, server) = http(move |body| {
+            assert_eq!(body["completions"], json!([{"id":id,"model":"first"}]));
+            let store = Store::open(&callback_home).unwrap();
+            let mut state = store.load().unwrap();
+            let late = ShadowCompletion::parse_for(id, &json!({"model":"later","effort":"high"})).unwrap();
+            assert!(complete(&mut state, late).unwrap());
+            store.save(&state).unwrap();
+            (200, json!({"applied_ids":[id]}))
+        });
+        state.server_url = url;
+        Store::open(home.path()).unwrap().save(&state).unwrap();
+        assert_eq!(flush_home(home.path(), false, time::Duration::ZERO).unwrap(), 0);
+        server.join().unwrap();
+        let mut current = Store::open(home.path()).unwrap().load().unwrap();
+        assert_eq!(current.shadow_completions.len(), 1);
+        let (url, server) = http(move |body| {
+            assert_eq!(body["completions"], json!([{"id":id,"model":"first","effort":"high"}]));
+            (200, json!({"applied_ids":[id]}))
+        });
+        current.server_url = url;
+        Store::open(home.path()).unwrap().save(&current).unwrap();
+        assert_eq!(flush_home(home.path(), false, time::Duration::ZERO).unwrap(), 0);
+        server.join().unwrap();
+        assert!(Store::open(home.path()).unwrap().load().unwrap().shadow_completions.is_empty());
+    }
+
+
+    #[test]
     fn flush_releases_store_during_http_and_preserves_concurrent_event_and_cursor() {
         use fs2::FileExt;
         let dir = tempfile::tempdir().unwrap();
@@ -1608,7 +2001,7 @@ mod delivery_tests {
         });
         state.server_url = url;
         { Store::open(&home).unwrap().save(&state).unwrap(); }
-        assert_eq!(flush_home(&home, false, chrono::Duration::zero()).unwrap(), 1);
+        assert_eq!(flush_home(&home, false, time::Duration::ZERO).unwrap(), 1);
         server.join().unwrap();
         let current = Store::open(&home).unwrap().load().unwrap();
         assert_eq!(current.shadow_queue.len(), 1);
@@ -1624,9 +2017,9 @@ mod delivery_tests {
             let mut state = authorized();
             let id = enqueue_browser(&mut state, event()).unwrap();
             let key = SigningKey::from_bytes(&[73; 32]);
-            let now = Utc::now();
+            let now = Timestamp::now();
             let raw = serde_json::to_vec(&json!({"version":1,"revision":1,"issued_at":now,
-                "expires_at":now+chrono::Duration::minutes(10),"rules":[],
+                "expires_at":now+time::Duration::minutes(10),"rules":[],
                 "collection":{"prompt_content":false}})).unwrap();
             state.policy = Some(Envelope {payload:STANDARD.encode(&raw),
                 signature:STANDARD.encode(key.sign(&raw).to_bytes())});
@@ -1653,12 +2046,12 @@ mod delivery_tests {
             { Store::open(dir.path()).unwrap().save(&state).unwrap(); }
             let home = dir.path().to_path_buf();
             let pending = std::thread::spawn(move || {
-                if fetch_policy && legacy { refresh_legacy_home(&home, chrono::Duration::zero()).map(|_| 0) }
-                else if fetch_policy { refresh_home(&home, chrono::Duration::zero()).map(|_| 0) }
-                else { flush_home(&home, legacy, chrono::Duration::zero()) }
+                if fetch_policy && legacy { refresh_legacy_home(&home, time::Duration::ZERO).map(|_| 0) }
+                else if fetch_policy { refresh_home(&home, time::Duration::ZERO).map(|_| 0) }
+                else { flush_home(&home, legacy, time::Duration::ZERO) }
             });
             first_arrived.recv_timeout(Duration::from_secs(3)).unwrap();
-            assert!(flush_home(dir.path(), false, chrono::Duration::zero()).is_err());
+            assert!(flush_home(dir.path(), false, time::Duration::ZERO).is_err());
             {
                 let revoked = Store::open(dir.path()).unwrap().load().unwrap();
                 assert!(revoked.shadow_policy.is_none());
@@ -1732,10 +2125,10 @@ mod delivery_tests {
         });
         state.server_url = url;
         { Store::open(dir.path()).unwrap().save(&state).unwrap(); }
-        assert!(flush_home(dir.path(), false, chrono::Duration::seconds(5)).is_err());
+        assert!(flush_home(dir.path(), false, time::Duration::seconds(5)).is_err());
         server.join().unwrap();
         // The listener is now gone; a second HTTP call could not succeed.
-        assert_eq!(flush_home(dir.path(), true, chrono::Duration::seconds(5)).unwrap(), 0);
+        assert_eq!(flush_home(dir.path(), true, time::Duration::seconds(5)).unwrap(), 0);
         let current = Store::open(dir.path()).unwrap().load().unwrap();
         assert_eq!(current.shadow_queue[0].id, id);
         assert!(current.shadow_flushed_at.is_some());

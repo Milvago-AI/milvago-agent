@@ -834,7 +834,7 @@ impl Reader for NativeReader {
         if vbox {
             command.stderr(Stdio::piped());
         }
-        let mut child = command.spawn().map_err(|_| "access_denied")?;
+        let mut child = crate::child_process::spawn(command).map_err(|_| "access_denied")?;
         #[cfg(windows)]
         let mut stderr = child.stderr.take();
         #[cfg_attr(not(windows), allow(unused_mut))]

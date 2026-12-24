@@ -1,7 +1,7 @@
 //! Signed opt-in discovery, isolated from browser capture and conversation collection.
 use crate::{Envelope, Result, State, Store};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use chrono::{DateTime, Utc};
+use milvago_browser_agent::Timestamp;
 use ed25519_dalek::{Signature, VerifyingKey};
 use milvago_discovery_collector as collector;
 use milvago_discovery_engine::{Catalog, CoverageStatus, Engine, Report, report};
@@ -20,7 +20,7 @@ use std::{
 const QUEUE_BYTES: usize = 8 * 1024 * 1024;
 // Covers every early return as well as the normal evaluation path. Transport
 // libraries may keep their own buffers; raw fact values never enter the queue.
-pub(crate) struct Collected(milvago_discovery_engine::Snapshot);
+pub(crate) struct Collected(pub(crate) milvago_discovery_engine::Snapshot);
 impl std::ops::Deref for Collected {
     type Target = milvago_discovery_engine::Snapshot;
     fn deref(&self) -> &Self::Target {
@@ -54,14 +54,25 @@ pub struct Cache {
     pub settings_revision: u64,
     pub catalog_revision: u64,
     pub sequence: u64,
-    pub last_collected: Option<DateTime<Utc>>,
+    pub last_collected: Option<Timestamp>,
     pub pending: Vec<Report>,
     pub http_cursor: usize,
+    pub macos_install_cursor: usize,
+    pub macos_host_cursor: usize,
     pub vm_http_cursor: usize,
-    pub report_retry_after: Option<DateTime<Utc>>,
+    pub report_retry_after: Option<Timestamp>,
     pub completed_runs: Vec<String>,
     pub guest_failures: Vec<String>,
     pub docker_cursor: collector::docker::Cursor,
+}
+impl Cache {
+    // Merge scan progress into the freshly revalidated durable cache only.
+    pub(crate) fn retain_acquired_cursors(&mut self, acquired: &Self) {
+        self.http_cursor = acquired.http_cursor;
+        self.vm_http_cursor = acquired.vm_http_cursor;
+        self.macos_install_cursor = acquired.macos_install_cursor;
+        self.macos_host_cursor = acquired.macos_host_cursor;
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -95,8 +106,8 @@ pub struct Policy {
     pub version: u32,
     pub device_id: String,
     pub revision: u64,
-    pub issued_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub issued_at: Timestamp,
+    pub expires_at: Timestamp,
     pub configuration: Configuration,
     pub catalog: Catalog,
     pub runs: Vec<String>,
@@ -106,7 +117,7 @@ pub struct Policy {
     authorization: Option<Envelope>,
 }
 
-pub fn verify(envelope: &Envelope, state: &State, now: DateTime<Utc>) -> Result<Policy> {
+pub fn verify(envelope: &Envelope, state: &State, now: Timestamp) -> Result<Policy> {
     if envelope.payload.len() > 256 * 1024 || envelope.signature.len() > 128 {
         return Err("discovery policy exceeds its limit".into());
     }
@@ -124,10 +135,10 @@ pub fn verify(envelope: &Envelope, state: &State, now: DateTime<Utc>) -> Result<
         || policy.device_id != state.device_id
         || policy.revision < state.discovery.settings_revision
         || policy.catalog.revision < state.discovery.catalog_revision
-        || policy.issued_at > now + chrono::Duration::seconds(60)
+        || policy.issued_at > now + time::Duration::seconds(60)
         || policy.expires_at <= now
         || policy.expires_at <= policy.issued_at
-        || policy.expires_at - policy.issued_at > chrono::Duration::minutes(10)
+        || policy.expires_at - policy.issued_at > time::Duration::minutes(10)
         || !policy.configuration.valid()
         || policy.runs.len() > 1
         || policy
@@ -224,8 +235,8 @@ fn system_snapshot(
     milvago_discovery_engine::validate_snapshot(&snapshot)?;
     if snapshot.scope != "endpoint"
         || snapshot.sequence != sequence
-        || snapshot.observed_at > Utc::now().timestamp().saturating_add(60)
-        || Utc::now().timestamp().saturating_sub(snapshot.observed_at) > 60
+        || snapshot.observed_at > Timestamp::now().timestamp().saturating_add(60)
+        || Timestamp::now().timestamp().saturating_sub(snapshot.observed_at) > 60
     {
         return Err("stale system discovery snapshot".into());
     }
@@ -302,12 +313,16 @@ fn same(current: &State, previous: &State) -> bool {
         && current.authorization_generation == previous.authorization_generation
 }
 
-fn identity(state: State) -> State {
+/// Keep only the identity and revision floors needed for a discovery poll.
+/// This snapshot contains credentials and must stay in the local process.
+pub fn policy_snapshot(state: State) -> State {
     State {
         server_url: state.server_url,
         public_key: state.public_key,
         device_id: state.device_id,
         credential: state.credential,
+        #[cfg(feature="hybrid-channel")]
+        hybrid: state.hybrid,
         authorization_generation: state.authorization_generation,
         discovery: Cache {
             settings_revision: state.discovery.settings_revision,
@@ -357,12 +372,12 @@ pub fn spawn(home: PathBuf, stop: Arc<AtomicBool>) -> Result<std::thread::JoinHa
                 if outcome.is_err()
                     || policy
                         .as_ref()
-                        .is_none_or(|p| !p.configuration.network || p.expires_at <= Utc::now())
+                        .is_none_or(|p| !p.configuration.network || p.expires_at <= Timestamp::now())
                 {
                     observer = None;
                     #[cfg(any(windows, target_os = "linux"))]
                     if outcome.is_err()
-                        || policy.as_ref().is_none_or(|p| !p.configuration.network || p.expires_at <= Utc::now())
+                        || policy.as_ref().is_none_or(|p| !p.configuration.network || p.expires_at <= Timestamp::now())
                     {
                         withdraw_system();
                     }
@@ -394,6 +409,11 @@ pub(crate) struct Acquisition<'a> {
     pub observer: &'a mut Option<crate::discovery_network::Observer>,
 }
 
+#[cfg(target_os="macos")]
+pub(crate) struct RootHost{pub snapshot:Collected,pub listeners:Vec<collector::host::Listener>,pub host_cursor:usize}
+#[cfg(target_os="macos")]
+pub(crate) enum RootHostReply{Collected(RootHost),Waiting,Disabled}
+
 pub(crate) fn acquire_for_worker(
     context: Acquisition<'_>,
     persist_guest_failures: &mut dyn FnMut(&[String]) -> Result<()>,
@@ -418,7 +438,16 @@ pub(crate) fn acquire_for_worker(
     };
     #[cfg(not(any(windows, target_os = "linux")))]
     let system_failed = false;
-    let mut snapshot = acquire(context, persist_guest_failures)?;
+    #[cfg(target_os="macos")]
+    let root_host=if context.policy.configuration.host{
+        #[cfg(feature="portable-proxy")]
+        {match crate::proxy::host_metadata(context.policy.authorization.clone().ok_or("missing discovery envelope")?,true,context.sequence,context.cache.macos_host_cursor){
+            Ok(RootHostReply::Collected(host))=>Some(host),Ok(RootHostReply::Waiting|RootHostReply::Disabled)=>return Ok(None),Err(_)=>None,
+        }}
+        #[cfg(not(feature="portable-proxy"))]
+        {None}
+    }else{None};
+    let mut snapshot = acquire_parts(context, persist_guest_failures,#[cfg(target_os="macos")] root_host)?;
     if system_failed {
         collector::coverage(
             &mut snapshot,
@@ -431,12 +460,23 @@ pub(crate) fn acquire_for_worker(
     Ok(Some(snapshot))
 }
 
+// Keep scoped native endpoints intact from the listener observation to the probe.
+pub(crate) fn host_target(listener: collector::host::Listener) -> collector::http::Target {
+    let address = if listener.address.ip().is_unspecified() {
+        SocketAddr::new(if listener.address.is_ipv4() { IpAddr::V4(Ipv4Addr::LOCALHOST) } else { IpAddr::V6(Ipv6Addr::LOCALHOST) }, listener.address.port())
+    } else { listener.address };
+    collector::http::Target { address, origin: listener.owner, published: false }
+}
+
 // Shared by the ordinary worker and the isolated system collector. Its inputs
 // select only fixed adapters; no catalogue or IPC field selects a program.
 pub(crate) fn acquire(
     context: Acquisition<'_>,
     persist_guest_failures: &mut dyn FnMut(&[String]) -> Result<()>,
 ) -> Result<Collected> {
+    acquire_parts(context,persist_guest_failures,#[cfg(target_os="macos")] None)
+}
+fn acquire_parts(context:Acquisition<'_>,persist_guest_failures:&mut dyn FnMut(&[String])->Result<()>,#[cfg(target_os="macos")] mut root_host:Option<RootHost>)->Result<Collected>{
     let Acquisition {
         policy,
         home,
@@ -446,13 +486,13 @@ pub(crate) fn acquire(
         stop,
         observer,
     } = context;
-    if stop.load(Ordering::Acquire) || policy.expires_at <= Utc::now() {
+    if stop.load(Ordering::Acquire) || policy.expires_at <= Timestamp::now() {
         return Err("discovery collection cancelled".into());
     }
     let mut snapshot = Collected(collector::empty(
         "endpoint",
         sequence,
-        Utc::now().timestamp(),
+        Timestamp::now().timestamp(),
     ));
     snapshot.entities.push(milvago_discovery_engine::Entity {
         display: None,
@@ -464,31 +504,27 @@ pub(crate) fn acquire(
     let mut vm_probes = vec![];
     // Per-source quotas leave time for later sources; the parent also bounds
     // their combined wall time, including gaps between adapters.
-    let available = (policy.expires_at - Utc::now())
-        .to_std()
+    let available = std::time::Duration::try_from(policy.expires_at - Timestamp::now())
         .map_err(|_| "discovery authorization expired")?;
     let scan_budget = collector::Budget::new(available.min(Duration::from_secs(30)), stop);
     if policy.configuration.host {
         let budget = scan_budget.child(Duration::from_secs(3));
-        for listener in collector::host::collect(&mut snapshot, &budget) {
+        #[cfg(target_os="macos")]
+        let host_listeners = if let Some(host)=root_host.take(){
+            if host.snapshot.sequence!=sequence||host.snapshot.observed_at>Timestamp::now().timestamp().saturating_add(60)||Timestamp::now().timestamp().saturating_sub(host.snapshot.observed_at)>60{return Err("stale Root host snapshot".into());}
+            snapshot=host.snapshot;cache.macos_host_cursor=host.host_cursor;host.listeners
+        }else{
+            collector::coverage(&mut snapshot,"host",CoverageStatus::Unavailable,false);
+            vec![]
+        };
+        #[cfg(not(target_os="macos"))]
+        let host_listeners = collector::host::collect(&mut snapshot, &budget);
+        for listener in host_listeners {
             if !listener.address.ip().is_unspecified() && !allowed.contains(&listener.address.ip())
             {
                 allowed.push(listener.address.ip());
             }
-            let ip = if listener.address.ip().is_unspecified() {
-                if listener.address.is_ipv4() {
-                    IpAddr::V4(Ipv4Addr::LOCALHOST)
-                } else {
-                    IpAddr::V6(Ipv6Addr::LOCALHOST)
-                }
-            } else {
-                listener.address.ip()
-            };
-            targets.push(collector::http::Target {
-                address: SocketAddr::new(ip, listener.address.port()),
-                origin: listener.owner,
-                published: false,
-            });
+            targets.push(host_target(listener));
         }
         #[cfg(windows)]
         {
@@ -500,6 +536,9 @@ pub(crate) fn acquire(
             );
         }
         let budget = scan_budget.child(Duration::from_secs(1));
+        #[cfg(target_os="macos")]
+        crate::discovery_macos::collect(&mut snapshot,&mut cache.macos_install_cursor,&budget);
+        #[cfg(not(target_os="macos"))]
         collector::installation::collect(&mut snapshot, &budget);
     } else {
         collector::coverage(&mut snapshot, "host", CoverageStatus::Disabled, false);
@@ -621,7 +660,7 @@ pub(crate) fn acquire(
         persist_guest_failures(&cache.guest_failures)?;
     }
     if policy.configuration.network {
-        snapshot.observed_at = Utc::now().timestamp();
+        snapshot.observed_at = Timestamp::now().timestamp();
         if let Some(observer) = observer.as_ref() {
             observer.drain(&mut snapshot);
         } else {
@@ -649,16 +688,28 @@ pub(crate) fn acquire(
     } else {
         collector::coverage(&mut snapshot, "http", CoverageStatus::Disabled, false);
     }
-    snapshot.observed_at = Utc::now().timestamp();
+    snapshot.observed_at = Timestamp::now().timestamp();
     snapshot.complete = snapshot
         .coverage
         .iter()
         .filter(|c| c.status != CoverageStatus::Disabled)
         .all(|c| c.complete);
-    if stop.load(Ordering::Acquire) || policy.expires_at <= Utc::now() {
+    if stop.load(Ordering::Acquire) || policy.expires_at <= Timestamp::now() {
         return Err("discovery collection cancelled".into());
     }
     Ok(snapshot)
+}
+
+// The request deadline includes TLS setup. On Linux an RPM transition can
+// delay the hybrid handshake beyond the legacy discovery budget.
+fn request_timeout(state: &State) -> Duration {
+    #[cfg(all(feature = "hybrid-channel", target_os = "linux"))]
+    if state.hybrid.is_some() {
+        return crate::agent_channel::REQUEST_TIMEOUT;
+    }
+    #[cfg(not(all(feature = "hybrid-channel", target_os = "linux")))]
+    let _ = state;
+    Duration::from_secs(3)
 }
 
 fn pass(
@@ -672,10 +723,10 @@ fn pass(
     let initial = {
         let store = Store::open(home)?;
         let mut state = store.load()?;
-        if expire_pending(&mut state.discovery, Utc::now().timestamp()) {
+        if expire_pending(&mut state.discovery, Timestamp::now().timestamp()) {
             store.save(&state)?;
         }
-        identity(state)
+        policy_snapshot(state)
     };
     if initial.credential.is_empty() {
         *system_active = false;
@@ -688,15 +739,13 @@ fn pass(
     if cached.as_ref().is_none_or(|p| {
         p.identity_binding != policy_binding(&initial)
             || !p.configuration.network
-            || p.expires_at <= Utc::now()
+            || p.expires_at <= Timestamp::now()
     }) {
         *observer = None;
     }
     if refresh {
-        let response = crate::client()?
-            .get(crate::api_url(&initial, "/v1/discovery/policy")?)
-            .bearer_auth(&initial.credential)
-            .timeout(Duration::from_secs(3))
+        let response = crate::device_request(&initial, reqwest::Method::GET, "/v1/discovery/policy")?
+            .timeout(request_timeout(&initial))
             .send()?;
         if matches!(response.status().as_u16(), 401 | 403 | 404 | 405) {
             *cached = None;
@@ -709,14 +758,11 @@ fn pass(
             return Ok(());
         }
         let response = response.error_for_status()?;
-        let mut bytes = vec![];
-        response.take(256 * 1024 + 1).read_to_end(&mut bytes)?;
-        if bytes.len() > 256 * 1024 {
-            *cached = None;
-            return Err("discovery response exceeds its limit".into());
-        }
-        let envelope: Envelope = serde_json::from_slice(&bytes)?;
-        let policy = match verify(&envelope, &initial, Utc::now()) {
+        let envelope = match crate::read_short_policy(&initial,"discovery",response,256*1024) {
+            Ok((envelope,_)) => envelope,
+            Err(error) => { *cached=None; return Err(error); }
+        };
+        let policy = match verify(&envelope, &initial, Timestamp::now()) {
             Ok(p) => p,
             Err(error) => {
                 *cached = None;
@@ -750,6 +796,8 @@ fn pass(
                 let _ = system_request(policy, None);
             }
         }
+        #[cfg(all(target_os="macos",feature="portable-proxy"))]
+        if let Some(policy)=cached.as_ref(){if let Some(envelope)=&policy.authorization{let _=crate::proxy::host_metadata(envelope.clone(),false,0,0);}}
         #[cfg(windows)]
         {
             // Close the fallback observer before the root component acquires its
@@ -776,9 +824,9 @@ fn pass(
     }
     let Some(policy) = cached
         .as_ref()
-        .filter(|p| p.expires_at > Utc::now() && p.configuration.active())
+        .filter(|p| p.expires_at > Timestamp::now() && p.configuration.active())
     else {
-        if cached.as_ref().is_some_and(|p| p.expires_at <= Utc::now()) {
+        if cached.as_ref().is_some_and(|p| p.expires_at <= Timestamp::now()) {
             *cached = None;
         }
         return Ok(());
@@ -831,7 +879,7 @@ fn pass(
     {
         return Err("discovery queue exceeds its limit".into());
     }
-    if !delivery_ready(&current.discovery, Utc::now()) {
+    if !delivery_ready(&current.discovery, Timestamp::now()) {
         return Ok(());
     }
     let has_run = policy
@@ -839,8 +887,8 @@ fn pass(
         .iter()
         .any(|run| !current.discovery.completed_runs.contains(run));
     let due = current.discovery.last_collected.is_none_or(|last| {
-        Utc::now() < last
-            || Utc::now().signed_duration_since(last).num_seconds()
+        Timestamp::now() < last
+            || (Timestamp::now() - last).whole_seconds()
                 >= policy.configuration.interval_seconds as i64
     });
     if current.discovery.pending.is_empty() && (due || has_run) && !stop.load(Ordering::Acquire) {
@@ -849,7 +897,7 @@ fn pass(
             .sequence
             .checked_add(1)
             .ok_or("discovery sequence exhausted")?
-            .max(Utc::now().timestamp_millis().max(1) as u64);
+            .max(Timestamp::now().timestamp_millis().max(1) as u64);
         if sequence > i64::MAX as u64 {
             return Err("discovery sequence exhausted".into());
         }
@@ -946,15 +994,14 @@ fn pass(
             return Err("discovery authorization changed".into());
         }
         checked.discovery.pending = pages;
-        checked.discovery.last_collected = Some(Utc::now());
-        checked.discovery.http_cursor = current.discovery.http_cursor;
-        checked.discovery.vm_http_cursor = current.discovery.vm_http_cursor;
+        checked.discovery.last_collected = Some(Timestamp::now());
+        checked.discovery.retain_acquired_cursors(&current.discovery);
         checked.discovery.guest_failures = current.discovery.guest_failures;
         checked.discovery.docker_cursor = current.discovery.docker_cursor;
         store.save(&checked)?;
     }
     for _ in 0..16 {
-        if stop.load(Ordering::Acquire) || policy.expires_at <= Utc::now() {
+        if stop.load(Ordering::Acquire) || policy.expires_at <= Timestamp::now() {
             break;
         }
         let state = { Store::open(home)?.load()? };
@@ -964,29 +1011,25 @@ fn pass(
         let Some(page) = state.discovery.pending.first() else {
             break;
         };
-        let response = crate::client()?
-            .post(crate::api_url(&state, "/v1/discovery/reports")?)
-            .bearer_auth(&state.credential)
+        if page.settings_revision != policy.revision
+            || page.catalog_revision != policy.catalog.revision
+            || state.discovery.settings_revision != policy.revision
+            || state.discovery.catalog_revision != policy.catalog.revision
+        {
+            return Err("discovery authorization changed".into());
+        }
+        let response = crate::device_request(&state, reqwest::Method::POST, "/v1/discovery/reports")?
             .json(page)
-            .timeout(Duration::from_secs(3))
+            .timeout(request_timeout(&state))
             .send()?;
-        if matches!(response.status().as_u16(), 400 | 401 | 403 | 409 | 413) {
-            let status = response.status().as_u16();
-            let mut bytes = vec![];
-            response.take(2049).read_to_end(&mut bytes)?;
-            let capacity = status == 409
-                && bytes.len() <= 2048
-                && serde_json::from_slice::<serde_json::Value>(&bytes)
-                    .ok()
-                    .is_some_and(|value| {
-                        value.get("error").and_then(serde_json::Value::as_str)
-                            == Some("discovery_capacity")
-                    });
+        let outcome = report_outcome(response)?;
+        if outcome != ReportOutcome::Acknowledged {
+            let capacity = outcome == ReportOutcome::Capacity;
             let store = Store::open(home)?;
             let mut checked = store.load()?;
-            if same(&checked, &state) {
+            if current_report(&checked, &state, page)? {
                 if capacity {
-                    defer_capacity(&mut checked.discovery, Utc::now());
+                    defer_capacity(&mut checked.discovery, Timestamp::now());
                 } else {
                     checked.discovery.pending.clear();
                     checked.discovery.last_collected = None;
@@ -999,32 +1042,117 @@ fn pass(
             }
             return Err("discovery report rejected".into());
         }
-        response.error_for_status()?;
         let store = Store::open(home)?;
         let mut checked = store.load()?;
-        if same(&checked, &state)
-            && checked
-                .discovery
-                .pending
-                .first()
-                .is_some_and(|p| p.sequence == page.sequence && p.page == page.page)
-        {
-            checked.discovery.pending.remove(0);
-            checked.discovery.report_retry_after = None;
-            if checked.discovery.pending.is_empty() {
-                if let Some(run) = &page.run_id {
-                    if !checked.discovery.completed_runs.contains(run) {
-                        checked.discovery.completed_runs.push(run.clone());
-                        if checked.discovery.completed_runs.len() > 16 {
-                            checked.discovery.completed_runs.remove(0);
-                        }
+        if !current_report(&checked, &state, page)? {
+            return Err("discovery queue changed during delivery".into());
+        }
+        checked.discovery.pending.remove(0);
+        checked.discovery.report_retry_after = None;
+        if checked.discovery.pending.is_empty() {
+            if let Some(run) = &page.run_id {
+                if !checked.discovery.completed_runs.contains(run) {
+                    checked.discovery.completed_runs.push(run.clone());
+                    if checked.discovery.completed_runs.len() > 16 {
+                        checked.discovery.completed_runs.remove(0);
                     }
                 }
             }
-            store.save(&checked)?;
         }
+        store.save(&checked)?;
     }
     Ok(())
+}
+
+#[derive(PartialEq, Eq)]
+enum ReportOutcome {
+    Acknowledged,
+    Capacity,
+    Rejected,
+}
+
+// A status line alone is not a receipt. In particular redirects are not
+// errors to reqwest, and the connection can close after only the headers.
+fn report_outcome(response: reqwest::blocking::Response) -> Result<ReportOutcome> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Receipt {
+        ok: bool,
+        #[serde(default = "missing_duplicate")]
+        duplicate: bool,
+    }
+    fn missing_duplicate() -> bool {
+        true
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Rejection {
+        error: String,
+        #[serde(default, rename = "message")]
+        _message: String,
+    }
+    let status = response.status().as_u16();
+    match status {
+        401 | 403 | 413 => return Ok(ReportOutcome::Rejected),
+        200 | 400 | 409 => {}
+        _ => return Err("discovery receipt unavailable".into()),
+    }
+    let headers = response.headers().get_all(reqwest::header::CONTENT_TYPE);
+    let mut types = headers.iter();
+    let json = types
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+    if !json || types.next().is_some() {
+        return Err("unconfirmed discovery content type".into());
+    }
+    let mut bytes = Vec::new();
+    response.take(2049).read_to_end(&mut bytes)?;
+    // Serde also accepts positional arrays for structs. The endpoint only
+    // returns objects. Reject duplicate fields and oversized bodies as well.
+    if bytes.len() > 2048 || bytes.trim_ascii_start().first() != Some(&b'{') {
+        return Err("invalid discovery receipt".into());
+    }
+    if status == 200 {
+        let receipt: Receipt =
+            serde_json::from_slice(&bytes).map_err(|_| "invalid discovery receipt")?;
+        if receipt.ok && receipt.duplicate {
+            return Ok(ReportOutcome::Acknowledged);
+        }
+        return Err("invalid discovery receipt".into());
+    }
+    let rejection: Rejection =
+        serde_json::from_slice(&bytes).map_err(|_| "unconfirmed discovery rejection")?;
+    match (status, rejection.error.as_str()) {
+        (409, "discovery_capacity") => Ok(ReportOutcome::Capacity),
+        (400, "invalid_request" | "discovery_invalid")
+        | (
+            409,
+            "stale_snapshot"
+            | "snapshot_conflict"
+            | "revision_conflict"
+            | "discovery_disabled"
+            | "run_not_active"
+            | "discovery_identity_conflict",
+        ) => Ok(ReportOutcome::Rejected),
+        _ => Err("unconfirmed discovery rejection".into()),
+    }
+}
+
+// A long request may outlive a policy change or a replacement of the queue.
+// Check the full page under the store lock, even for rejection and backoff.
+fn current_report(current: &State, sent: &State, page: &Report) -> Result<bool> {
+    if !same(current, sent)
+        || current.discovery.settings_revision != page.settings_revision
+        || current.discovery.catalog_revision != page.catalog_revision
+    {
+        return Ok(false);
+    }
+    let Some(front) = current.discovery.pending.first() else {
+        return Ok(false);
+    };
+    Ok(serde_json::to_vec(front)? == serde_json::to_vec(page)?)
 }
 
 fn expire_pending(cache: &mut Cache, now: i64) -> bool {
@@ -1040,13 +1168,13 @@ fn expire_pending(cache: &mut Cache, now: i64) -> bool {
     false
 }
 
-fn defer_capacity(cache: &mut Cache, now: DateTime<Utc>) {
-    cache.report_retry_after = Some(now + chrono::Duration::seconds(60));
+fn defer_capacity(cache: &mut Cache, now: Timestamp) {
+    cache.report_retry_after = Some(now + time::Duration::seconds(60));
 }
-fn delivery_ready(cache: &Cache, now: DateTime<Utc>) -> bool {
+fn delivery_ready(cache: &Cache, now: Timestamp) -> bool {
     cache
         .report_retry_after
-        .is_none_or(|until| until <= now || until.signed_duration_since(now).num_seconds() > 60)
+        .is_none_or(|until| until <= now || (until - now).whole_seconds() > 60)
 }
 
 fn delivery_pages(
@@ -1149,6 +1277,30 @@ fn endpoint_targets(
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+    #[test]
+    fn discovery_without_a_binding_keeps_its_deadline() {
+        assert_eq!(request_timeout(&State::default()), Duration::from_secs(3));
+    }
+
+    #[cfg(all(feature = "hybrid-channel", target_os = "linux"))]
+    #[test]
+    fn hybrid_discovery_uses_the_bounded_channel_deadline() {
+        // Only exercise timeout selection. This fixture has no usable keys.
+        let binding = serde_json::from_value(serde_json::json!({
+            "profile": {
+                "enrollment":"", "operational":"", "anchor":"", "edition":"",
+                "organization":"", "keyset":"", "durable":"", "online":"", "slh":"", "ml":""
+            },
+            "signed_profile":{"payload":"","signature":""},
+            "cache":{"revision":0,"issued":0,"document":[]},
+            "journal_id":""
+        })).unwrap();
+        let state = State { hybrid: Some(binding), ..Default::default() };
+        assert_eq!(request_timeout(&state), crate::agent_channel::REQUEST_TIMEOUT);
+        assert_eq!(request_timeout(&state), Duration::from_secs(8));
+        assert!(crate::device_request(&state, reqwest::Method::GET, "/v1/discovery/policy").is_err());
+    }
+
     fn fixture() -> (State, serde_json::Value, SigningKey) {
         let key = SigningKey::from_bytes(&[37; 32]);
         let state = State {
@@ -1156,11 +1308,11 @@ mod tests {
             public_key: STANDARD.encode(key.verifying_key().to_bytes()),
             ..Default::default()
         };
-        let now = Utc::now();
+        let now = Timestamp::now();
         let catalog: Catalog =
             serde_json::from_slice(include_bytes!("../discovery-engine/catalog/factory.json"))
                 .unwrap();
-        let value = serde_json::json!({"kind":"discovery_policy","version":1,"device_id":"fixture-device","revision":7,"issued_at":now,"expires_at":now+chrono::Duration::minutes(10),"configuration":{"host":true,"containers":false,"virtual_machines":false,"guest_read":false,"guest_execute":false,"http":false,"network":false,"interval_seconds":300},"catalog":catalog,"runs":[]});
+        let value = serde_json::json!({"kind":"discovery_policy","version":1,"device_id":"fixture-device","revision":7,"issued_at":now,"expires_at":now+time::Duration::minutes(10),"configuration":{"host":true,"containers":false,"virtual_machines":false,"guest_read":false,"guest_execute":false,"http":false,"network":false,"interval_seconds":300},"catalog":catalog,"runs":[]});
         (state, value, key)
     }
     fn envelope(value: &serde_json::Value, key: &SigningKey) -> Envelope {
@@ -1176,9 +1328,9 @@ mod tests {
         use crate::discovery_privileged::service::Response;
         use milvago_discovery_engine::{Entity, EntityKind, Source};
         let (state, value, key) = fixture();
-        let mut policy = verify(&envelope(&value, &key), &state, Utc::now()).unwrap();
+        let mut policy = verify(&envelope(&value, &key), &state, Timestamp::now()).unwrap();
         let response = |source, kind| {
-            let mut snapshot = collector::empty("endpoint", 42, Utc::now().timestamp());
+            let mut snapshot = collector::empty("endpoint", 42, Timestamp::now().timestamp());
             snapshot.entities.push(Entity {
                 id: "entity".into(),
                 kind,
@@ -1249,7 +1401,7 @@ mod tests {
     fn shared_acquisition_honors_disabled_sources_expiry_and_cancellation() {
         let (state, mut value, key) = fixture();
         value["configuration"]["host"] = false.into();
-        let mut policy = verify(&envelope(&value, &key), &state, Utc::now()).unwrap();
+        let mut policy = verify(&envelope(&value, &key), &state, Timestamp::now()).unwrap();
         let home = tempfile::tempdir().unwrap();
         let mut cache = Cache::default();
         let mut observer = None;
@@ -1296,7 +1448,7 @@ mod tests {
             .is_err()
         );
         stop.store(false, Ordering::Release);
-        policy.expires_at = Utc::now() - chrono::Duration::seconds(1);
+        policy.expires_at = Timestamp::now() - time::Duration::seconds(1);
         assert!(
             acquire(
                 Acquisition {
@@ -1317,24 +1469,24 @@ mod tests {
     fn signed_discovery_policy_binds_device_expiry_and_revision() {
         let (mut state, value, key) = fixture();
         let signed = envelope(&value, &key);
-        let verified = verify(&signed, &state, Utc::now()).unwrap();
+        let verified = verify(&signed, &state, Timestamp::now()).unwrap();
         assert!(verified.configuration.host);
         assert_eq!(verified.revision, 7);
         state.device_id = "other-device".into();
-        assert!(verify(&signed, &state, Utc::now()).is_err());
+        assert!(verify(&signed, &state, Timestamp::now()).is_err());
         state.device_id = "fixture-device".into();
         state.discovery.settings_revision = 8;
-        assert!(verify(&signed, &state, Utc::now()).is_err());
+        assert!(verify(&signed, &state, Timestamp::now()).is_err());
         state.discovery.settings_revision = 0;
         state.discovery.catalog_revision = verified.catalog.revision + 1;
-        assert!(verify(&signed, &state, Utc::now()).is_err());
+        assert!(verify(&signed, &state, Timestamp::now()).is_err());
         state.discovery.catalog_revision = 0;
-        assert!(verify(&signed, &state, Utc::now() + chrono::Duration::minutes(11)).is_err());
+        assert!(verify(&signed, &state, Timestamp::now() + time::Duration::minutes(11)).is_err());
         let mut bad = value.clone();
         bad["configuration"]["guest_execute"] = true.into();
-        assert!(verify(&envelope(&bad, &key), &state, Utc::now()).is_err());
+        assert!(verify(&envelope(&bad, &key), &state, Timestamp::now()).is_err());
         let wrong = SigningKey::from_bytes(&[38; 32]);
-        assert!(verify(&envelope(&value, &wrong), &state, Utc::now()).is_err());
+        assert!(verify(&envelope(&value, &wrong), &state, Timestamp::now()).is_err());
     }
     #[test]
     fn signed_policy_rejects_unknown_fields_images_and_future_schema() {
@@ -1346,7 +1498,7 @@ mod tests {
         ] {
             let mut bad = value.clone();
             bad[field] = data;
-            assert!(verify(&envelope(&bad, &key), &state, Utc::now()).is_err());
+            assert!(verify(&envelope(&bad, &key), &state, Timestamp::now()).is_err());
         }
     }
     #[test]
@@ -1368,7 +1520,7 @@ mod tests {
     #[test]
     fn cached_authorization_binds_every_enrollment_identity_component() {
         let (state, value, key) = fixture();
-        let policy = verify(&envelope(&value, &key), &state, Utc::now()).unwrap();
+        let policy = verify(&envelope(&value, &key), &state, Timestamp::now()).unwrap();
         assert_eq!(policy.identity_binding, policy_binding(&state));
         for field in ["device", "server", "trust", "credential", "generation"] {
             let (mut changed, _, _) = fixture();
@@ -1429,7 +1581,7 @@ mod tests {
         };
         let mut cache = Cache {
             pending: report::pages(&snapshot, &result, 1, 1).unwrap(),
-            last_collected: Some(Utc::now()),
+            last_collected: Some(Timestamp::now()),
             ..Default::default()
         };
         assert!(!expire_pending(&mut cache, 100 + 48 * 3600));
@@ -1443,7 +1595,7 @@ mod tests {
 
     #[test]
     fn capacity_backoff_keeps_unacknowledged_pages_and_is_bounded_after_clock_changes() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let snapshot = collector::empty("endpoint", 1, now.timestamp());
         let result = milvago_discovery_engine::Evaluation {
             identifications: vec![],
@@ -1460,9 +1612,9 @@ mod tests {
         defer_capacity(&mut cache, now);
         assert_eq!(cache.pending.len(), 1);
         assert!(!delivery_ready(&cache, now));
-        assert!(!delivery_ready(&cache, now + chrono::Duration::seconds(59)));
-        assert!(delivery_ready(&cache, now + chrono::Duration::seconds(60)));
-        assert!(delivery_ready(&cache, now - chrono::Duration::minutes(5)));
+        assert!(!delivery_ready(&cache, now + time::Duration::seconds(59)));
+        assert!(delivery_ready(&cache, now + time::Duration::seconds(60)));
+        assert!(delivery_ready(&cache, now - time::Duration::minutes(5)));
         assert!(expire_pending(&mut cache, now.timestamp() + 48 * 3600 + 1));
         assert!(cache.report_retry_after.is_none());
     }
@@ -1511,5 +1663,215 @@ mod tests {
         assert_eq!(pages[0].coverage[0].status, CoverageStatus::Saturated);
         assert!(!pages[0].complete);
         report::validate(&pages[0], &catalog).unwrap();
+    }
+
+    // Exercise the real persistent queue with a local synthetic server. Never
+    // use provisioning credentials or change the configured transport policy.
+    #[cfg(target_os = "linux")]
+    fn exercise_report_receipt(status: u16, body: &[u8], extra: usize, replace: bool) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let home = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (mut state, value, key) = fixture();
+        state.server_url = format!("http://{}", listener.local_addr().unwrap());
+        state.credential = "fixture-only".into();
+        let now = Timestamp::now();
+        let policy = verify(&envelope(&value, &key), &state, now).unwrap();
+        let result = milvago_discovery_engine::Evaluation {
+            identifications: vec![],
+            communications: vec![],
+            queries: vec![],
+            evaluated_facts: 0,
+            unknown_conditions: 0,
+            saturated: false,
+        };
+        let snapshot = collector::empty("endpoint", 42, now.timestamp());
+        let cache = &mut state.discovery;
+        cache.settings_revision = policy.revision;
+        cache.catalog_revision = policy.catalog.revision;
+        cache.sequence = 42;
+        cache.last_collected = Some(now);
+        cache.pending =
+            report::pages(&snapshot, &result, cache.catalog_revision, policy.revision).unwrap();
+        assert_eq!(cache.pending.len(), 1);
+        let run = "2e196e6e-a758-46ac-a8cf-b7300d792348";
+        cache.pending[0].run_id = Some(run.to_owned());
+        let sent = serde_json::to_vec(&cache.pending[0]).unwrap();
+        Store::open(home.path()).unwrap().save(&state).unwrap();
+        let mut cached = Some(policy);
+        let exchange = |cached: &mut Option<Policy>,
+                        status: u16,
+                        body: &[u8],
+                        extra: usize,
+                        replace: bool| {
+            std::thread::scope(|scope| {
+                let handle = scope.spawn(|| {
+                            let end = Instant::now()+Duration::from_secs(5);
+                            let mut socket = loop {
+                                match listener.accept() {
+                                    Ok((stream,_)) => break stream,
+                                    Err(e) if e.kind()==std::io::ErrorKind::WouldBlock && Instant::now()<end =>
+                                        std::thread::sleep(Duration::from_millis(5)),
+                                    Err(e)=>panic!("missing report request: {e}"),
+                                }
+                            };
+                            socket.set_nonblocking(false).unwrap();
+                            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                            let mut input = BufReader::new(&socket);
+                            let mut first = String::new();
+                            input.read_line(&mut first).unwrap();
+                            assert!(first.starts_with("POST /v1/discovery/reports "));
+                            let mut len = None;
+                            loop {
+                                let mut line = String::new();
+                                assert!(input.read_line(&mut line).unwrap()>0);
+                                if line=="\r\n"{break;}
+                                if let Some(size)=line.to_ascii_lowercase().strip_prefix("content-length:"){
+                                    len=Some(size.trim().parse::<usize>().unwrap());
+                                }
+                            }
+                            assert_eq!(len,Some(sent.len()));
+                            let mut actual=vec![0;sent.len()];
+                            input.read_exact(&mut actual).unwrap();
+                            assert_eq!(actual,sent);
+                            if replace {
+                                let store=Store::open(home.path()).unwrap();
+                                let mut latest=store.load().unwrap();
+                                latest.discovery.pending[0].scope="replacement".into();
+                                store.save(&latest).unwrap();
+                            }
+                            if status!=0 {
+                                write!(socket,"HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",body.len()+extra).unwrap();
+                                let _ = socket.write_all(body);
+                            }
+                        });
+                let outcome = pass(
+                    home.path(),
+                    &AtomicBool::new(false),
+                    cached,
+                    false,
+                    &mut None,
+                    &mut false,
+                );
+                handle.join().unwrap();
+                outcome
+            })
+        };
+        let first = exchange(&mut cached, status, body, extra, replace);
+        let after = Store::open(home.path()).unwrap().load().unwrap().discovery;
+        if matches!(status, 401 | 403 | 413)
+            || (status == 400 && body == br#"{"error":"invalid_request"}"#)
+            || (status == 409 && body == br#"{"error":"run_not_active"}"#)
+        {
+            assert!(first.is_err() && cached.is_none());
+            assert!(after.pending.is_empty() && after.completed_runs.is_empty());
+            assert!(after.last_collected.is_none() && after.report_retry_after.is_none());
+            return;
+        }
+        assert_eq!(
+            after.pending.len(),
+            1,
+            "unconfirmed report removed for status {status}"
+        );
+        assert!(after.completed_runs.is_empty());
+        if replace {
+            assert!(after.report_retry_after.is_none());
+            assert_eq!(after.pending[0].scope, "replacement");
+            return;
+        }
+        assert!(first.is_err());
+        assert_eq!(serde_json::to_vec(&after.pending[0]).unwrap(), sent);
+        if status == 409 && body == br#"{"error":"discovery_capacity","message":"full"}"# {
+            assert!(cached.is_some());
+            assert!(!delivery_ready(&after, Timestamp::now()));
+            return;
+        }
+        // Reopening the store and replaying exactly the same bytes must accept
+        // either the first receipt or an acknowledgement after a lost reply.
+        let ack: &[u8] = if status == 0 {
+            br#"{"ok":true}"#
+        } else {
+            br#"{"duplicate":true,"ok":true}"#
+        };
+        exchange(&mut cached, 200, ack, 0, false).unwrap();
+        let final_state = Store::open(home.path()).unwrap().load().unwrap().discovery;
+        assert!(final_state.pending.is_empty());
+        assert_eq!(final_state.completed_runs, [run]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn report_receipt_requires_complete_success() {
+        let mut oversized = br#"{"ok":true}"#.to_vec();
+        oversized.resize(2049, b' ');
+        for (status, body, extra) in [
+            (200, &b""[..], 0),
+            (200, br#"{"ok":true}"#, 5),
+            (204, b"", 0),
+            (200, oversized.as_slice(), 0),
+            (200, br#"[true,true]"#, 0),
+            (200, br#"{"ok":true,"duplicate":false}"#, 0),
+            (400, br#"{"error":"unknown"}"#, 0),
+            (302, br#"{"ok":true}"#, 0),
+            (200, br#"{"ok":false}"#, 0),
+            (200, br#"{"ok":true,"ok":true}"#, 0),
+            (200, br#"{"ok":true,"duplicate":null}"#, 0),
+            (200, br#"{"ok":true,"error":"unknown"}"#, 0),
+            (200, br#"{"ok":"true"}"#, 0),
+            (200, br#"{"ok":true}{}"#, 0),
+            (200, b"\x89PNG\r\n\x1a\n", 0),
+            (200, &[b' '; 2049], 0),
+        ] {
+            exercise_report_receipt(status, body, extra, false);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn report_receipt_preserves_unknown_conflicts() {
+        for body in [
+            &b""[..],
+            br#"{"error":"unknown"}"#,
+            br#"{"error":"discovery_capacity","error":"stale_snapshot"}"#,
+        ] {
+            exercise_report_receipt(409, body, 0, false);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn report_receipt_respects_authority_and_backoff() {
+        for (status, body) in [
+            (401, &b""[..]),
+            (403, b""),
+            (413, b""),
+            (400, br#"{"error":"invalid_request"}"#),
+            (409, br#"{"error":"run_not_active"}"#),
+            (409, br#"{"error":"discovery_capacity","message":"full"}"#),
+        ] {
+            exercise_report_receipt(status, body, 0, false);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn report_receipt_survives_disconnect_and_temporary_failure() {
+        for status in [0, 429, 500, 503] {
+            exercise_report_receipt(status, b"", 0, false);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn report_receipt_cannot_consume_replaced_page() {
+        for (status, body) in [
+            (200, &br#"{"ok":true}"#[..]),
+            (409, br#"{"error":"stale_snapshot"}"#),
+            (409, br#"{"error":"discovery_capacity"}"#),
+        ] {
+            exercise_report_receipt(status, body, 0, true);
+        }
     }
 }

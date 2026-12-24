@@ -1,7 +1,7 @@
 use super::*;
 use crate::{browser_broker::{self as broker, PendingHealth}, detection, shadow};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::{Duration, Utc};
+use time::Duration; use milvago_browser_agent::Timestamp;
 use ed25519_dalek::{Signer, SigningKey};
 use serde::Serialize;
 
@@ -16,7 +16,7 @@ fn signed<T: Serialize>(key: &SigningKey, value: &T) -> Envelope {
 }
 
 fn live_policy(key: &SigningKey, revision: u64) -> Envelope {
-    let now = Utc::now();
+    let now = Timestamp::now();
     signed(key, &json!({
         "version":3,"revision":revision,"issued_at":now,"expires_at":now+Duration::minutes(10),
         "capabilities":[],"config":{
@@ -30,7 +30,7 @@ fn live_policy(key: &SigningKey, revision: u64) -> Envelope {
 }
 
 fn live_catalog(key: &SigningKey) -> Envelope {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let content = detection::Content {
         providers: vec![detection::Provider {
             id: "chatgpt".into(), label: "Synthetic provider".into(), domains: vec!["chatgpt.com".into()],
@@ -41,6 +41,7 @@ fn live_catalog(key: &SigningKey) -> Envelope {
         native_tools: vec![],
         heuristics: detection::Heuristics { keys: vec![], mime_types: vec![] },
         known_platforms: vec![],
+        proxy_applications: None,
     };
     let raw = serde_json::to_vec(&content).unwrap();
     signed(key, &detection::Header {
@@ -63,7 +64,7 @@ fn memory_authority() -> (Authority, Value, shadow::ShadowPolicy, String) {
     let policy_envelope = live_policy(&authority_key, 1);
     let catalog_envelope = live_catalog(&authority_key);
     cache::prepare(&mut journal, &keys, &policy_envelope, &catalog_envelope).unwrap();
-    let policy = shadow::verify(&policy_envelope, &journal.pin.organization_anchor, 1, Utc::now()).unwrap();
+    let policy = shadow::verify(&policy_envelope, &journal.pin.organization_anchor, 1, Timestamp::now()).unwrap();
     let boot = uuid::Uuid::new_v4().to_string();
     journal.recovered(&boot, 100).unwrap();
     let response = json!({

@@ -1,0 +1,1 @@
+{"schema":1,"edition":"community","resource_root":"","agent_manifest":"Cargo.toml","agent_binary":"milvago-browser-agent","agent_features":["portable-proxy","safari-browser"]}

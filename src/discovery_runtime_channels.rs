@@ -194,9 +194,26 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn configured_custom_socket_identifies_execution_without_exporting_local_path() {
+        check_custom_socket(true);
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn protected_custom_socket_keeps_unverified_inventory_partial() {
+        check_custom_socket(true);
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn unverified_socket_cannot_establish_execution() {
+        check_custom_socket(false);
+    }
+
+    #[cfg(unix)]
+    fn check_custom_socket(from_protected_file: bool) {
         use std::{
             io::Write,
             os::unix::{fs::PermissionsExt, net::UnixListener},
@@ -210,7 +227,9 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let server = std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(5);
-            for index in 0..3 {
+            // Only Linux can authenticate the peer for the process request.
+            let requests = if cfg!(target_os = "linux") { 3 } else { 2 };
+            for index in 0..requests {
                 let mut stream = loop {
                     match listener.accept() {
                         Ok((stream, _)) => break stream,
@@ -223,6 +242,9 @@ mod tests {
                         Err(error) => panic!("fixture accept: {error}"),
                     }
                 };
+                // macOS inherits O_NONBLOCK from the listening socket.
+                // Use the bounded read and write timeouts on accepted streams.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(1)))
                     .unwrap();
@@ -253,13 +275,27 @@ mod tests {
                 )
                 .unwrap();
             }
+            listener
         });
-        let path = home.path().join("config/discovery-runtime-channels.json");
-        std::fs::write(&path, bytes(serde_json::json!([socket.to_str().unwrap()]))).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let raw = bytes(serde_json::json!([socket.to_str().unwrap()]));
         let mut snapshot = collector::empty("endpoint", 1, 100);
-        let mut engines = vec![];
-        extend(&mut snapshot, home.path(), "fixture-device", &mut engines);
+        let engines = if from_protected_file {
+            let path = home.path().join("config/discovery-runtime-channels.json");
+            std::fs::write(&path, raw).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let mut configured = vec![];
+            extend(
+                &mut snapshot,
+                home.path(),
+                "fixture-device",
+                &mut configured,
+            );
+            configured
+        } else {
+            configuration(&raw, "fixture-device", false).unwrap()
+        };
+        assert_eq!(engines.len(), 1);
+        assert_eq!(engines[0].socket, socket);
         let stop = AtomicBool::new(false);
         assert!(
             collector::docker::collect(
@@ -269,7 +305,8 @@ mod tests {
             )
             .is_empty()
         );
-        server.join().unwrap();
+        let listener = server.join().unwrap();
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
         let catalog =
             serde_json::from_slice(include_bytes!("../discovery-engine/catalog/factory.json"))
                 .unwrap();
@@ -277,13 +314,37 @@ mod tests {
             .unwrap()
             .evaluate(&snapshot)
             .unwrap();
-        assert!(
-            result
-                .identifications
-                .iter()
-                .any(|item| item.application_id == "openclaw"
-                    && item.state == milvago_discovery_engine::State::Executed)
-        );
+        #[cfg(target_os = "linux")]
+        assert!(result.identifications.iter().any(|item| {
+            item.application_id == "openclaw"
+                && item.state == milvago_discovery_engine::State::Executed
+        }));
+        #[cfg(not(target_os = "linux"))]
+        {
+            use milvago_discovery_engine::{EntityKind, State};
+            assert_eq!(
+                snapshot.coverage.last().unwrap().status,
+                CoverageStatus::Partial
+            );
+            assert!(
+                snapshot
+                    .entities
+                    .iter()
+                    .any(|e| e.kind == EntityKind::Container)
+            );
+            assert!(
+                !snapshot
+                    .entities
+                    .iter()
+                    .any(|e| e.kind == EntityKind::Process)
+            );
+            assert!(
+                !result
+                    .identifications
+                    .iter()
+                    .any(|item| item.state == State::Executed)
+            );
+        }
         let report = serde_json::to_string(&snapshot).unwrap();
         assert!(!report.contains("private-custom.sock"));
         assert!(!report.contains("PRIVATE_FIXTURE"));

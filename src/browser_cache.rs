@@ -43,13 +43,20 @@ pub struct SealedCache { pub aad: String, pub nonce: String, pub ciphertext: Str
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct ProfileFloor {
+    pub device:String, pub issued:i64, pub digest:String,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Journal {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    profile_floor:Option<ProfileFloor>,
     pub pin: Pin,
     pub generation: u64,
     pub policy_revision: u64,
     pub policy_hash: String,
     pub policy_content_hash: String,
-    pub policy_issued_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub policy_issued_at: Option<milvago_browser_agent::Timestamp>,
     pub catalog_revision: u64,
     pub catalog_hash: String,
     pub catalog_content_hash: String,
@@ -67,7 +74,7 @@ pub enum Presence { Valid, Unreachable, Refused }
 impl Journal {
     pub fn new(pin: Pin) -> Result<Self> {
         pin.validate()?;
-        Ok(Self { pin, generation: 0, policy_revision: 0, policy_hash: String::new(), policy_content_hash: String::new(), policy_issued_at: None,
+        Ok(Self { profile_floor:None, pin, generation: 0, policy_revision: 0, policy_hash: String::new(), policy_content_hash: String::new(), policy_issued_at: None,
             catalog_revision: 0, catalog_hash: String::new(), catalog_content_hash: String::new(), cache_hash: String::new(), cache: None,
             boot: String::new(), deadline: None, armed: false, last_tick: 0 })
     }
@@ -146,15 +153,47 @@ fn browser_config(config: &Value, edition: &str) -> Result<Value> {
     Ok(out)
 }
 
+pub fn source(state:&crate::State)->Result<Value>{
+    #[cfg(feature="hybrid-channel")]
+    if let Some(binding)=&state.hybrid{return binding.browser_source(state)}
+    Ok(serde_json::to_value(state.shadow_policy.as_ref().ok_or("cache source absent")?)?)
+}
+pub fn source_hash(source:&Value)->Result<String>{
+    #[cfg(feature="hybrid-channel")]
+    if source.get("hybrid").is_some(){return Ok(hash(&serde_json::to_vec(source)?))}
+    envelope_hash(&serde_json::from_value(source.clone())?)
+}
+pub fn prepare_source(journal:&mut Journal,keys:&Keys,source:&Value,catalog:&Envelope)->Result<()>{
+    #[cfg(feature="hybrid-channel")]
+    if source.get("hybrid").is_some(){
+        journal.pin.validate()?;
+        if keys.public()!=journal.pin.signing_key{return Err("cache key mismatch".into())}
+        let (p,c,floor)=crate::hybrid::browser_documents(journal,source,catalog)?;
+        if let Some(old)=&journal.profile_floor {
+            if old.device!=floor.device || floor.issued<old.issued ||
+                (floor.issued==old.issued && old.digest!=floor.digest) {
+                return Err("browser profile rollback".into());
+            }
+        }
+        prepare_verified(journal,keys,p,c,source_hash(source)?,envelope_hash(catalog)?)?;
+        journal.profile_floor=Some(floor);
+        return Ok(());
+    }
+    prepare(journal,keys,&serde_json::from_value(source.clone())?,catalog)
+}
+
 /// Admission on the service-only channel. Same-revision equivocation is refused.
 /// An expired envelope may only be reused when its exact bytes were already
 /// admitted by this independent authority.
 pub fn prepare(journal: &mut Journal, keys: &Keys, policy: &Envelope, catalog: &Envelope) -> Result<()> {
     journal.pin.validate()?;
     if keys.public()!=journal.pin.signing_key { return Err("cache key mismatch".into()); }
+    if journal.profile_floor.is_some() || option_env!("MILVAGO_HYBRID_BOOTSTRAP").is_some(){
+        return Err("browser cache requires hybrid evidence".into());
+    }
     let policy_hash=envelope_hash(policy)?;
     let catalog_envelope_hash=envelope_hash(catalog)?;
-    let now=chrono::Utc::now();
+    let now=milvago_browser_agent::Timestamp::now();
     let raw_policy:crate::shadow::ShadowPolicy=serde_json::from_slice(&STANDARD.decode(&policy.payload)?)?;
     let content_hash=policy_content_hash(&raw_policy)?;
     let policy_time=if content_hash==journal.policy_content_hash && journal.cache.is_some() {
@@ -162,19 +201,27 @@ pub fn prepare(journal: &mut Journal, keys: &Keys, policy: &Envelope, catalog: &
         p.issued_at
     } else { now };
     let p=crate::shadow::verify(policy,&journal.pin.organization_anchor,journal.policy_revision,policy_time)?;
-    if journal.policy_issued_at.is_some_and(|issued| p.issued_at < issued ||
-        (p.issued_at == issued && content_hash != journal.policy_content_hash)) {
-        return Err("policy issue time replay or equivocation".into());
-    }
     let catalog_time=if catalog_envelope_hash==journal.catalog_hash && journal.cache.is_some() {
         let c:crate::detection::Header=serde_json::from_slice(&STANDARD.decode(&catalog.payload)?)?;
         c.issued_at
     } else { now };
     let c=crate::detection::verify(catalog,&journal.pin.organization_anchor,journal.catalog_revision,&journal.catalog_content_hash,catalog_time)?;
+    prepare_verified(journal,keys,p,c,policy_hash,catalog_envelope_hash)
+}
+
+fn prepare_verified(journal:&mut Journal,keys:&Keys,p:crate::shadow::ShadowPolicy,c:crate::detection::Catalog,policy_hash:String,catalog_envelope_hash:String)->Result<()>{
+    let content_hash=policy_content_hash(&p)?;
+    if p.version==5 && journal.policy_revision==p.revision && !journal.policy_content_hash.is_empty() && content_hash!=journal.policy_content_hash{
+        return Err("policy revision equivocation".into())
+    }
+    if journal.policy_issued_at.is_some_and(|issued| p.issued_at < issued ||
+        (p.issued_at == issued && content_hash != journal.policy_content_hash)) {
+        return Err("policy issue time replay or equivocation".into());
+    }
     if c.header.revision==journal.catalog_revision && !journal.catalog_content_hash.is_empty() && c.header.content_hash!=journal.catalog_content_hash {
         return Err("catalog revision equivocation".into());
     }
-    if content_hash==journal.policy_content_hash && c.header.content_hash==journal.catalog_content_hash
+    if (p.version!=5||policy_hash==journal.policy_hash) && content_hash==journal.policy_content_hash && c.header.content_hash==journal.catalog_content_hash
         && p.revision==journal.policy_revision && c.header.revision==journal.catalog_revision && journal.cache.is_some() {
         journal.policy_hash=policy_hash;journal.catalog_hash=catalog_envelope_hash;journal.policy_issued_at=Some(p.issued_at);
         return Ok(());
@@ -267,6 +314,7 @@ pub(crate) fn open(journal:&Journal,keys:&Keys)->Result<Value>{
     let parsed=serde_json::from_slice::<Value>(&document_bytes);document_bytes.zeroize();let document=parsed?;
     if document["metadata"]!=expected{return Err("cache signed identity invalid".into())}
     let policy:crate::shadow::ShadowPolicy=serde_json::from_value(document["policy"].clone())?;
+    if policy.version==5 && policy.expires_at<=milvago_browser_agent::Timestamp::now(){return Err("hybrid browser proof expired".into())}
     if policy.revision!=journal.policy_revision{return Err("cache revision invalid".into())}
     Ok(document)
 }

@@ -1,4 +1,4 @@
-use chrono::Utc;
+use milvago_browser_agent::Timestamp;
 use milvago_browser_agent::update::{Release, install};
 
 #[test]
@@ -18,7 +18,7 @@ fn installs_a_real_binary_and_checks_its_reported_version() {
         protocol: 2,
         sha256: hash.clone(),
         size: bytes.len() as u64,
-        expires_at: Utc::now() + chrono::Duration::hours(1),
+        expires_at: Timestamp::now() + time::Duration::hours(1),
         artifact: format!("/v2/update/artifact/{hash}"),
         rollback_from: vec![],
     };

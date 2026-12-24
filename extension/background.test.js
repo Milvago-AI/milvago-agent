@@ -18,6 +18,57 @@ function fakeChrome(bridge,storage,{dnr,rules,set,onMessage,webRequest=true}={})
 async function settled(storage,timeoutMs=10000){const deadline=Date.now()+timeoutMs;while(!storage.status&&Date.now()<deadline){await new Promise(r=>setTimeout(r,5));}}
 const policy={version:2,revision:4,expires_at:'2099-01-01T00:00:00Z',config:{collection:{enabled:true,store_content:false},services:[{id:'chatgpt',domains:['chatgpt.com'],enabled:true,mode:'observe'}]}};
 const policyHandlers={browser_policy:()=>({online:true,policy}),browser_catalog:()=>({catalog:null,revision:0,catalog_state:'missing'}),browser_health:req=>({accepted_health_ids:[req.batch.id]})};
+test('Firefox reopens an updated add-on once on the next browser start, never on a worker wake',async()=>{
+ const original=Object.getOwnPropertyDescriptor(globalThis,'navigator');
+ const store={},version='0.7.45';
+ let count=0,broken=false;
+ async function boot(agent='Firefox/153.0'){
+  Object.defineProperty(globalThis,'navigator',{value:{userAgent:agent},configurable:true});
+  const state={},api=fakeChrome(managedBridge(policyHandlers),state),events={};
+  api.runtime.getManifest=()=>({version,content_scripts:[]});
+  api.runtime.reload=()=>{assert.equal(store.firefox_restart,undefined);count++;};
+  for(const name of ['onInstalled','onStartup']){api.runtime[name]={addListener(fn){events[name]=fn;}};}
+  api.storage.local.get=async k=>({[k]:store[k]});
+  api.storage.local.set=async v=>{Object.assign(state,v);Object.assign(store,v);};
+  api.storage.local.remove=async k=>{if(broken){throw new Error('unavailable');}delete store[k];};
+  globalThis.browser=api;
+  await import('./background.js?restart='+crypto.randomUUID());
+  await settled(state);
+  assert.ok(state.status);
+  return events;
+ }
+ try{
+  let events=await boot();
+  await events.onInstalled({reason:'install'});
+  assert.equal(store.firefox_restart,undefined);
+  await events.onInstalled({reason:'update',previousVersion:version});
+  assert.equal(store.firefox_restart,undefined);
+  await events.onInstalled({reason:'update',previousVersion:'0.7.44'});
+  assert.equal(store.firefox_restart,true);
+  events=await boot();
+  assert.equal(count,0);
+  broken=true;
+  await events.onStartup();
+  assert.equal(count,0);
+  broken=false;
+  events=await boot();
+  await Promise.all([events.onStartup(),events.onStartup()]);
+  assert.equal(count,1);
+  events=await boot();
+  await events.onStartup();
+  assert.equal(count,1);
+  store.firefox_restart='true';
+  await (await boot()).onStartup();
+  assert.equal(count,1);
+  store.firefox_restart=true;
+  await (await boot('Chrome/152.0')).onStartup();
+  assert.equal(count,1);
+ }finally{
+  delete globalThis.browser;
+  if(original){Object.defineProperty(globalThis,'navigator',original);}else{delete globalThis.navigator;}
+ }
+});
+
 // A DNR that keeps its rules and rejects an already-present id, like the real one: this
 // is the rejection that two simultaneous seals used to trigger.
 function dnrStore(rules){

@@ -2,6 +2,10 @@
 use crate::Result;
 use std::{ffi::c_void, fs::{self, File, OpenOptions}, io::Read, path::{Path, PathBuf}};
 use std::os::windows::{fs::{OpenOptionsExt, MetadataExt}, io::AsRawHandle};
+use std::os::windows::{ffi::{OsStrExt,OsStringExt},io::FromRawHandle};
+use crate::windows_source::Access;
+#[path="windows_state.rs"]
+pub(crate) mod service_state;
 #[repr(C)] struct AceHeader { kind:u8, flags:u8, size:u16 }
 #[repr(C)] struct Acl { revision:u8, reserved:u8, size:u16, count:u16, reserved2:u16 }
 #[link(name="advapi32")]
@@ -17,7 +21,65 @@ unsafe extern "system" {
     fn ConvertStringSecurityDescriptorToSecurityDescriptorW(text:*const u16,revision:u32,out:*mut *mut c_void,size:*mut u32)->i32;
 }
 #[link(name="kernel32")]
-unsafe extern "system" { fn LocalFree(memory:*mut c_void)->*mut c_void; fn GetTickCount64()->u64; }
+unsafe extern "system" {
+    fn LocalFree(memory:*mut c_void)->*mut c_void; fn GetTickCount64()->u64; fn GetDriveTypeW(root:*const u16)->u32;
+    fn GetFinalPathNameByHandleW(file:*mut c_void,path:*mut u16,capacity:u32,flags:u32)->u32;
+}
+#[repr(C)]
+struct UnicodeName{length:u16,capacity:u16,buffer:*mut u16}
+#[repr(C)]
+struct ObjectAttributes{length:u32,root:*mut c_void,name:*mut UnicodeName,attributes:u32,security:*mut c_void,quality:*mut c_void}
+#[repr(C)]
+struct IoStatus{status:usize,information:usize}
+#[link(name="ntdll")]
+unsafe extern "system" {
+    fn NtCreateFile(file:*mut *mut c_void,access:u32,attributes:*mut ObjectAttributes,status:*mut IoStatus,allocation:*const i64,
+        file_attributes:u32,sharing:u32,disposition:u32,options:u32,extended:*const c_void,extended_len:u32)->i32;
+    fn RtlNtStatusToDosError(status:i32)->u32;
+}
+fn relative(parent:&File,name:&std::ffi::OsStr,directory:bool)->Result<File>{
+    let mut units:Vec<u16>=name.encode_wide().collect();
+    if !crate::windows_source::component(&units){return Err("invalid protected source component".into());}
+    let length=u16::try_from(units.len().checked_mul(2).ok_or("protected source name overflow")?)?;
+    let mut name=UnicodeName{length,capacity:length,buffer:units.as_mut_ptr()};
+    let mut attributes=ObjectAttributes{length:std::mem::size_of::<ObjectAttributes>() as u32,root:parent.as_raw_handle(),name:&mut name,
+        attributes:0x40,security:std::ptr::null_mut(),quality:std::ptr::null_mut()};
+    let mut status=IoStatus{status:0,information:0};let mut handle=std::ptr::null_mut();
+    // Do not combine FILE_DIRECTORY_FILE with FILE_OPEN_REPARSE_POINT: that
+    // combination is not in NtCreateFile's documented directory option list.
+    // Confirm the actual directory kind before using a returned handle as RootDirectory.
+    let code=unsafe{NtCreateFile(&mut handle,if directory{0x1200a0}else{0x80120000},&mut attributes,&mut status,
+        std::ptr::null(),0,if directory{3}else{1},1,0x00200020|if directory{0}else{0x40},std::ptr::null(),0)};
+    let valid=!handle.is_null() && handle as isize != -1;
+    if code!=0 || !valid {
+        if valid{drop(unsafe{File::from_raw_handle(handle)});}
+        return Err(std::io::Error::from_raw_os_error(if code==0{6}else{(unsafe{RtlNtStatusToDosError(code)}) as i32}).into());
+    }
+    let file=unsafe{File::from_raw_handle(handle)};
+    let metadata=file.metadata()?;
+    if metadata.file_attributes()&0x400!=0 || if directory{!metadata.is_dir()}else{!metadata.is_file()}{return Err("redirected or wrong-kind protected source".into());}
+    Ok(file)
+}
+fn volume_path(file:&File)->Result<PathBuf>{
+    let mut capacity=256;
+    for _ in 0..3 {
+        let mut path=vec![0u16;capacity as usize];
+        let count=unsafe{GetFinalPathNameByHandleW(file.as_raw_handle(),path.as_mut_ptr(),capacity,1)};
+        if count==0{return Err(std::io::Error::last_os_error().into());}
+        if count>=capacity {
+            if count>32768{return Err("protected source path exceeds limit".into());}
+            capacity=count;continue;
+        }
+        path.truncate(count as usize);
+        // A GUID path comes from this held object's volume, not a mutable DOS
+        // drive mapping. SMB shares do not provide volume GUID paths here.
+        let root=crate::windows_source::volume_root(&path).ok_or("protected source volume unavailable")?;
+        let root:Vec<u16>=root.iter().copied().chain(Some(0)).collect();
+        if unsafe{GetDriveTypeW(root.as_ptr())}!=3{return Err("protected source is not on a fixed local volume".into());}
+        return Ok(PathBuf::from(std::ffi::OsString::from_wide(&path)));
+    }
+    Err("protected source name did not stabilize".into())
+}
 struct Allocation(*mut c_void);
 impl Drop for Allocation { fn drop(&mut self) { unsafe{LocalFree(self.0);} } }
 fn wide(text:&str)->Vec<u16>{text.encode_utf16().chain(Some(0)).collect()}
@@ -35,13 +97,19 @@ fn verify(file:&File,private:bool,installer:bool)->Result<()>{
     verify_security(file.as_raw_handle() as isize,1,private,installer)
 }
 fn verify_security(handle:isize,kind:i32,private:bool,installer:bool)->Result<()>{
+    verify_security_mode(handle,kind,if private{Access::Private}else{Access::Public},installer)
+}
+fn verify_security_mode(handle:isize,kind:i32,access:Access,installer:bool)->Result<()>{
     let(mut owner,mut dacl,mut descriptor)=(std::ptr::null_mut(),std::ptr::null_mut(),std::ptr::null_mut());
     let status=unsafe{GetSecurityInfo(handle,kind,5,&mut owner,std::ptr::null_mut(),&mut dacl,std::ptr::null_mut(),&mut descriptor)};
     let _memory=Allocation(descriptor);
     if status!=0{return Err("cache ownership or ACL rejected".into())}
-    verify_descriptor(owner,dacl,private,installer)
+    verify_descriptor_mode(owner,dacl,access,installer)
 }
 fn verify_descriptor(owner:*mut c_void,dacl:*mut c_void,private:bool,installer:bool)->Result<()>{
+    verify_descriptor_mode(owner,dacl,if private{Access::Private}else{Access::Public},installer)
+}
+fn verify_descriptor_mode(owner:*mut c_void,dacl:*mut c_void,access:Access,installer:bool)->Result<()>{
     if dacl.is_null()||!privileged(owner,installer)?{return Err("cache ownership or ACL rejected".into())}
     let acl=dacl as *const Acl;
     for index in 0..unsafe{(*acl).count} as u32{
@@ -55,37 +123,52 @@ fn verify_descriptor(owner:*mut c_void,dacl:*mut c_void,private:bool,installer:b
         // native-messaging session. The condition is ignored, as if the grant always applied.
         if !matches!(header.kind,0|9)||header.size<12{return Err("unsupported cache ACL".into())}
         let mask=unsafe{*((ace as *const u8).add(4) as *const u32)};
-        let dangerous=if private {0xffff_ffff} else {0x10000000|0x40000000|0x000d0156};
-        if mask&dangerous!=0&&!privileged(unsafe{(ace as *const u8).add(8).cast()},installer)?{return Err("cache ACL permits untrusted access".into())}
+        if !access.permits(header.kind,header.flags,mask,privileged(unsafe{(ace as *const u8).add(8).cast()},installer)?){return Err("cache ACL permits untrusted access".into())}
     }
     Ok(())
 }
-pub struct Directory { path:PathBuf, _handle:File, private:bool, installer:bool }
+pub struct Directory { path:PathBuf, _handle:File, _ancestors:Vec<File>, private:bool, installer:bool }
 fn legacy_snapshot(name:&str)->bool {
     name.strip_prefix("state.").and_then(|n|n.strip_suffix(".tmp"))
         .is_some_and(|id|uuid::Uuid::parse_str(id).is_ok_and(|value|value.to_string()==id))
 }
 impl Directory {
+    pub(crate) fn verify_root_document(&self,file:&File)->Result<()>{
+        if self.private||self.installer{return Err("installed authority requires its strict public root".into());}
+        for ancestor in &self._ancestors{
+            verify_security_mode(ancestor.as_raw_handle()as isize,1,Access::Ancestor,true)?;
+        }
+        verify(&self._handle,false,false)?;verify(file,false,false)
+    }
     pub fn open(path:&Path,private:bool)->Result<Self>{Self::open_mode(path,private,false)}
     /// Only fixed installed browser/runtime/MSI paths may trust Windows servicing.
     /// Authorization keys and journals deliberately never use this exception.
     pub fn installed(path:&Path)->Result<Self>{Self::open_mode(path,false,true)}
     fn open_mode(path:&Path,private:bool,installer:bool)->Result<Self>{
-        for part in path.ancestors(){let metadata=fs::symlink_metadata(part)?;if metadata.file_attributes()&0x400!=0{return Err("redirected cache ancestor".into())}}
-        let handle=OpenOptions::new().access_mode(0x20080).share_mode(1)
-            .custom_flags(0x02000000|0x00200000).open(path)?;
-        verify(&handle,private,installer)?;
-        Ok(Self{path:path.to_path_buf(),_handle:handle,private,installer})
+        let route=crate::windows_source::DrivePath::parse(&path.as_os_str().encode_wide().collect::<Vec<_>>()).ok_or("cache requires a bounded local absolute path")?;
+        let root=String::from_utf16(&[route.drive,58,92])?;
+        if unsafe{GetDriveTypeW(wide(&root).as_ptr())}!=3{return Err("cache requires a fixed local volume".into());}
+        let root=OpenOptions::new().access_mode(0x20080).share_mode(3).custom_flags(0x02000000|0x00200000).open(root)?;
+        if !root.metadata()?.is_dir() || root.metadata()?.file_attributes()&0x400!=0{return Err("cache volume directory refused".into());}
+        let mut chain=vec![root];
+        for name in route.names {
+            // Windows servicing may own OS ancestors, never an authorization leaf.
+            verify_security_mode(chain.last().ok_or("cache source absent")?.as_raw_handle() as isize,1,Access::Ancestor,true)?;
+            let child=relative(chain.last().ok_or("cache source absent")?,&std::ffi::OsString::from_wide(&name),true)?;
+            chain.push(child);
+        }
+        let handle=chain.pop().ok_or("cache source absent")?;verify(&handle,private,installer)?;
+        let path=volume_path(&handle)?;
+        Ok(Self{path,_handle:handle,_ancestors:chain,private,installer})
     }
     pub fn hold_file(&self,name:&std::ffi::OsStr)->Result<File>{
-        if Path::new(name).components().count()!=1{return Err("invalid protected leaf".into())}
-        let file=OpenOptions::new().access_mode(0x80020000).share_mode(1).custom_flags(0x00200000).open(self.path.join(name))?;
+        let file=relative(&self._handle,name,false)?;
         verify(&file,self.private,self.installer)?;if !file.metadata()?.is_file(){return Err("protected leaf is not a file".into())}Ok(file)
     }
     pub fn contains(&self,name:&str)->Result<bool>{Ok(self.path.join(name).try_exists()?)}
     pub fn read(&self,name:&str,limit:u64)->Result<Vec<u8>>{
         if !matches!(name,"anchor.json"|"state.bin"|"pending.bin"|"custody.json"|"release.json"|"guest-failures.json")&&!legacy_snapshot(name){return Err("invalid cache file".into())}
-        let file=OpenOptions::new().access_mode(0x80020000).share_mode(1).custom_flags(0x00200000).open(self.path.join(name))?;
+        let file=relative(&self._handle,std::ffi::OsStr::new(name),false)?;
         verify(&file,self.private,self.installer)?;
         if !file.metadata()?.is_file()||file.metadata()?.len()>limit{return Err("cache file exceeds limit".into())}
         let mut bytes=Vec::new();file.take(limit+1).read_to_end(&mut bytes)?;
@@ -132,8 +215,7 @@ impl Directory {
 }
 pub fn root(edition:&str)->Result<PathBuf>{
     if !matches!(edition,"community"|"commercial"){return Err("invalid cache edition".into())}
-    // SCM receives its environment from the machine, not a browser request.
-    Ok(PathBuf::from(std::env::var_os("ProgramData").ok_or("machine data root absent")?).join("MilvagoAuthorization").join(edition))
+    Ok(service_state::program_data()?.join("MilvagoAuthorization").join(edition))
 }
 pub fn tick()->u64{unsafe{GetTickCount64()}}
 struct Registry(isize);
@@ -258,5 +340,33 @@ mod acl_tests {
         check(&format!("O:SYD:(A;;FA;;;SY)(XD;;FA;;;BU;{CONDITION})"),false).unwrap();
         // An untrusted owner stays refused.
         assert!(check(&format!("O:BUD:(A;;FA;;;SY)(XA;;0x1200a9;;;BU;{CONDITION})"),false).is_err());
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+    fn parent(path:&Path)->File {
+        OpenOptions::new().access_mode(0x120080).share_mode(7).custom_flags(0x02000000|0x00200000).open(path).unwrap()
+    }
+    #[test]
+    fn windows_source_native_relative_read_keeps_original_directory_after_rename() {
+        let temporary=tempfile::tempdir().unwrap();let original=temporary.path().join("original");let moved=temporary.path().join("moved");
+        fs::create_dir(&original).unwrap();fs::write(original.join("document"),b"original").unwrap();let held=parent(&original);
+        fs::rename(&original,&moved).unwrap();fs::create_dir(&original).unwrap();fs::write(original.join("document"),b"replacement").unwrap();
+        let mut file=relative(&held,std::ffi::OsStr::new("document"),false).unwrap();let mut bytes=Vec::new();file.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes,b"original");
+    }
+    #[test]
+    fn windows_source_native_relative_open_refuses_wrong_object_kind_and_name() {
+        let temporary=tempfile::tempdir().unwrap();let held=parent(temporary.path());fs::write(temporary.path().join("regular"),b"data").unwrap();
+        fs::create_dir(temporary.path().join("directory")).unwrap();
+        assert!(relative(&held,std::ffi::OsStr::new("regular"),true).is_err());assert!(relative(&held,std::ffi::OsStr::new("directory"),false).is_err());
+        for name in ["..","regular:stream","directory\\regular","regular.",""] {assert!(relative(&held,std::ffi::OsStr::new(name),false).is_err());}
+    }
+    #[test]
+    fn windows_source_native_ffi_layout_matches_supported_64_bit_abi() {
+        assert_eq!(std::mem::size_of::<usize>(),8);assert_eq!(std::mem::size_of::<UnicodeName>(),16);
+        assert_eq!(std::mem::size_of::<ObjectAttributes>(),48);assert_eq!(std::mem::size_of::<IoStatus>(),16);
     }
 }

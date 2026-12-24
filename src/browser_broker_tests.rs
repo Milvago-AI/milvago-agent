@@ -3,7 +3,7 @@
 // protocol values; it does not mock cryptography or queue accounting.
 use crate::{Envelope, State, browser_broker as broker, browser_cache as cache, detection, shadow};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::{Duration, Utc};
+use time::Duration; use milvago_browser_agent::Timestamp;
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 
 use serde::Serialize;
@@ -26,7 +26,7 @@ fn signed<T: Serialize>(key: &SigningKey, value: &T) -> Envelope {
 }
 
 fn policy(key: &SigningKey) -> Envelope {
-    let now = Utc::now();
+    let now = Timestamp::now();
     signed(
         key,
         &json!({
@@ -34,15 +34,15 @@ fn policy(key: &SigningKey) -> Envelope {
             "capabilities": [],
             "config": {
                 "collection": {"enabled": true, "store_content": true, "store_file_names": true},
-                "services": [{"domains": ["chatgpt.com"], "enabled": true, "mode": "observe"}],
+                "services": [{"id":"chatgpt", "domains": ["chatgpt.com"], "enabled": true, "mode": "observe"}],
                 "privacy": {"enabled": false}, "protection": {}
             }
         }),
     )
 }
 
-fn catalog(key: &SigningKey) -> Envelope {
-    let now = Utc::now();
+fn catalog_header() -> detection::Header {
+    let now = Timestamp::now();
     let content = detection::Content {
         providers: vec![detection::Provider {
             id: "chatgpt".into(),
@@ -67,6 +67,7 @@ fn catalog(key: &SigningKey) -> Envelope {
             mime_types: vec![],
         },
         known_platforms: vec![],
+        proxy_applications: None,
     };
     let raw = serde_json::to_vec(&content).unwrap();
     let header = detection::Header {
@@ -82,23 +83,59 @@ fn catalog(key: &SigningKey) -> Envelope {
         content_hash: crate::sha256_hex(&raw),
         content: STANDARD.encode(raw),
     };
-    signed(key, &header)
+    header
 }
 
-fn prepared() -> (cache::Journal, cache::Keys, Envelope, SigningKey) {
+#[cfg(feature = "hybrid-channel")]
+#[path = "browser_test_v5.rs"]
+pub(crate) mod v5;
+
+fn issue(state: &mut State, key: &SigningKey, policy: &shadow::ShadowPolicy, catalog: &Envelope) {
+    #[cfg(feature = "hybrid-channel")]
+    if crate::hybrid::PIN.is_some() {
+        v5::apply(state, policy, key, Some(catalog));
+        return;
+    }
+    let _ = catalog;
+    state.shadow_revision = policy.revision;
+    state.shadow_policy = Some(signed(key, policy));
+}
+
+fn prepared() -> (cache::Journal, cache::Keys, State, SigningKey) {
+    let (journal, keys, state, authority, _) = portable_replay_prepared();
+    (journal, keys, state, authority)
+}
+
+fn portable_replay_prepared() -> (cache::Journal, cache::Keys, State, SigningKey, Envelope) {
+    // All cases share a synthetic catalog, but each gets a fresh installation,
+    // cache key, signing authority and independent journal.
+    static CATALOG: std::sync::OnceLock<detection::Header> = std::sync::OnceLock::new();
     let policy_key = authority();
+    let catalogue = signed(&policy_key, CATALOG.get_or_init(catalog_header));
     let keys = cache::Keys::generate();
+    let mut state = State {
+        device_id: "33333333-3333-4333-8333-333333333333".into(),
+        server_url: "https://example.test".into(),
+        public_key: STANDARD.encode(policy_key.verifying_key().as_bytes()),
+        detection: detection::Cache {revision: 1, ..Default::default()},
+        ..Default::default()
+    };
+    let initial = shadow::verify(&policy(&policy_key), &state.public_key, 1, Timestamp::now()).unwrap();
+    issue(&mut state, &policy_key, &initial, &catalogue);
     let pin = cache::Pin {
         installation: uuid::Uuid::new_v4().to_string(),
-        edition: "community".into(),
-        origin: "https://example.test".into(),
-        organization_anchor: STANDARD.encode(policy_key.verifying_key().as_bytes()),
+        edition: crate::extension_update::EDITION.into(),
+        origin: state.server_url.clone(),
+        organization_anchor: state.public_key.clone(),
         signing_key: keys.public(),
     };
     let mut journal = cache::Journal::new(pin).unwrap();
-    let policy = policy(&policy_key);
-    cache::prepare(&mut journal, &keys, &policy, &catalog(&policy_key)).unwrap();
-    (journal, keys, policy, policy_key)
+    let source = cache::source(&state).unwrap();
+    cache::prepare_source(&mut journal, &keys, &source, &catalogue).unwrap();
+    assert_eq!(cache::source_hash(&source).unwrap(), journal.policy_hash);
+    assert_eq!(cache::envelope_hash(&catalogue).unwrap(), journal.catalog_hash);
+    assert_eq!(cache::policy_content_hash(&shadow::cached(&state).unwrap()).unwrap(), journal.policy_content_hash);
+    (journal, keys, state, policy_key, catalogue)
 }
 
 fn wrapped(request: Value) -> Value {
@@ -113,16 +150,377 @@ fn event_request(delivery_id: uuid::Uuid, characters: u32) -> Value {
             "action":"observed","characters":characters,"labels":[],"prompt":"synthetic local text"}}))
 }
 
+
+#[cfg(all(target_os = "macos", feature = "hybrid-channel"))]
+fn managed_fixture() -> State {
+    let (_, _, mut state, _, _) = portable_replay_prepared();
+    state.credential = format!("mtls-v1:{}", uuid::Uuid::new_v4());
+    state
+}
+
+
+#[cfg(all(target_os = "macos", feature = "hybrid-channel", feature = "portable-proxy"))]
+fn managed_registration() -> State {
+    let mut state = managed_fixture();
+    state.machine = Some(crate::bootstrap::MachineBinding {
+        fingerprint: "macos|bb123456-1234-4321-abcd-0123456789ab".into(),
+        host: "lab".into(), label: "lab".into(), provision: None,
+    });
+    state.update_public_key = Some(state.public_key.clone());
+    state
+}
+
+#[cfg(all(target_os = "macos", feature = "hybrid-channel", feature = "portable-proxy"))]
+fn managed_commit(home: &std::path::Path, state: &mut State) -> crate::Result<()> {
+    state.shadow_online = true;
+    state.shadow_synced_at = Some(Timestamp::now());
+    let store = crate::Store::open(home)?;
+    store.save(state)?;
+    broker::macos::after_policy_commit(&store, state, state.shadow_revision)
+}
+
+#[cfg(all(target_os = "macos", feature = "hybrid-channel", feature = "portable-proxy"))]
+fn managed_export(home: &std::path::Path, root: &State) -> crate::Result<Vec<u8>> {
+    use std::os::unix::fs::MetadataExt;
+    let owner = std::fs::metadata(home)?;
+    broker::macos::read_public(home, (owner.uid(), owner.gid()), |state| {
+        broker::macos::matches_registration(state, root)
+    })
+}
+
+#[cfg(all(target_os = "macos", feature = "hybrid-channel", feature = "portable-proxy"))]
+#[test]
+fn managed_browser_public_export_follows_committed_enrollment() -> crate::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use broker::macos::{after_policy_commit, matches_registration, read_public};
+    if crate::hybrid::PIN.is_none() { return Ok(()); }
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let mut state = managed_registration();
+    let revision = state.shadow_revision;
+    let mut root = {
+        let store = crate::Store::open(&home)?;
+        store.save(&state)?;
+        assert!(after_policy_commit(&store, &mut state, revision).is_err());
+        state.shadow_online = true;
+        state.shadow_synced_at = Some(Timestamp::now());
+        assert!(after_policy_commit(&store, &mut state, revision + 1).is_err());
+        assert!(store.load()?.managed_browser.is_none());
+        store.load()?
+    };
+    assert!(managed_export(&home, &root).is_err());
+    managed_commit(&home, &mut state)?;
+    let owner = std::fs::metadata(&home)?;
+    let ids = (owner.uid(), owner.gid());
+    let bytes = managed_export(&home, &root)?;
+    let pin: cache::Pin = serde_json::from_slice(&bytes)?;
+    assert!(pin == broker::macos::prepare(&home)?);
+    let public: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(public.as_object().unwrap().len(), 5);
+    assert_eq!(public["edition"], crate::extension_update::EDITION);
+    let data = home.join("state.bin");
+    let sealed = std::fs::read(&data)?;
+    {
+        let store = crate::Store::open(&home)?;
+        after_policy_commit(&store, &mut state, revision)?;
+    }
+    assert_eq!(std::fs::read(&data)?, sealed);
+    assert!(read_public(&home, (0, 0), |_| Ok(())).is_err());
+    assert!(broker::macos::export_installed(&home).is_err());
+    let lock = home.join("state.lock");
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644))?;
+    assert!(managed_export(&home, &root).is_err());
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600))?;
+    root.machine.as_mut().unwrap().fingerprint.push('x');
+    assert!(matches_registration(&state, &root).is_err());
+    root.machine.as_mut().unwrap().fingerprint.pop();
+    root.credential = format!("mtls-v1:{}", uuid::Uuid::new_v4());
+    assert_eq!(managed_export(&home, &root)?, bytes);
+    root.device_id = uuid::Uuid::new_v4().to_string();
+    assert!(managed_export(&home, &root).is_err());
+    let hits = std::cell::Cell::new(0);
+    assert!(read_public(&home, ids, |_| {
+        hits.set(hits.get() + 1);
+        if hits.get() == 2 {
+            std::fs::rename(&data, home.join("held.bin"))?;
+            std::fs::copy(home.join("held.bin"), &data)?;
+        }
+        Ok(())
+    }).is_err());
+    assert_eq!(hits.get(), 2);
+    state.shadow_online = false;
+    crate::Store::open(&home)?.save(&state)?;
+    assert!(managed_export(&home, &state).is_err());
+    shadow::revoke_authorization(&mut state);
+    crate::Store::open(&home)?.save(&state)?;
+    assert!(managed_export(&home, &state).is_err());
+    Ok(())
+}
+
+
+#[cfg(all(target_os = "macos", feature = "hybrid-channel", feature = "portable-proxy"))]
+#[test]
+fn managed_browser_receipts_survive_retry_but_do_not_authorize_sends() -> crate::Result<()> {
+    if crate::hybrid::PIN.is_none() { return Ok(()); }
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let mut state = managed_registration();
+    managed_commit(&home, &mut state)?;
+    let pin = broker::macos::prepare(&home)?;
+    let (peer, _client) = std::os::unix::net::UnixStream::pair()?;
+    let request = |op: &str, id: uuid::Uuid| json!({"op":op,"protocol":2,"tool":"chrome",
+        "expected_authority":broker::authority_hash(&pin).unwrap(),
+        "delivery_id":id,"challenge":STANDARD.encode([9u8;32])});
+    let send = |value: &Value| -> crate::Result<Value> {
+        let data = json!({"protocol":2,"op":"browser_request",
+            "body":STANDARD.encode(serde_json::to_vec(value)?)});
+        let answer = broker::macos::answer(&home, &peer, &data)?;
+        let bytes = STANDARD.decode(answer["signed"]["payload"].as_str().unwrap())?;
+        let body: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(body["challenge"], value["challenge"]);
+        Ok(body["reply"].clone())
+    };
+    let bytes = || std::fs::read(home.join("state.bin"));
+    let token = uuid::Uuid::new_v4();
+    let mut event = request("browser_event", token);
+    event["event"] = json!({"source":"browser","tool":"chrome","provider":"chatgpt.com",
+        "kind":"prompt","action":"observed","characters":3,"labels":[],"prompt":"abc"});
+    let lookup = request("browser_receipt", token);
+    let initial = bytes()?;
+    let read = crate::Store::read_existing(&home)?;
+    assert!(send(&event).is_err());
+    assert_eq!(send(&lookup)?["durable"], false);
+    assert_eq!(initial, bytes()?);
+    drop(read);
+    let success = send(&event)?;
+    assert_eq!(success["durable"], true);
+    let sealed = bytes()?;
+    event["challenge"] = json!(STANDARD.encode([8u8;32]));
+    assert_eq!(send(&event)?, success);
+    assert_eq!(send(&lookup)?, success);
+    let mut other = lookup.clone();
+    other["tool"] = json!("firefox");
+    assert_eq!(send(&other)?["durable"], false);
+    event["event"]["prompt"] = json!("xyz");
+    assert!(send(&event).is_err());
+    event["delivery_id"] = json!(uuid::Uuid::nil());
+    assert!(send(&event).is_err());
+    event["delivery_id"] = json!(uuid::Uuid::new_v4());
+    event["event"]["user"] = json!("untrusted");
+    assert!(send(&event).is_err());
+    let mut submit = request("browser_submit", uuid::Uuid::new_v4());
+    submit["event"] = json!({"source":"browser","tool":"chrome","provider":"chatgpt.com"});
+    submit["provider"] = json!("chatgpt.com");
+    submit["text"] = json!("first");
+    submit["upload"] = json!(false);
+    submit["approval_id"] = json!(uuid::Uuid::new_v4());
+    assert!(send(&submit).is_err());
+    submit.as_object_mut().unwrap().remove("approval_id");
+    submit["event"]["prompt"] = json!("other");
+    assert!(send(&submit).is_err());
+    assert_eq!(bytes()?, sealed);
+    let mut complete = request("browser_complete", token);
+    complete["completion"] = json!({"model":"example"});
+    assert_eq!(send(&complete)?["applied"], true);
+    let mut held = crate::Store::read_existing(&home)?.load()?;
+    assert_eq!(held.shadow_queue.len(), 1);
+    let id = held.shadow_queue[0].id;
+    assert_eq!(json!(id), success["id"]);
+    assert_eq!(held.shadow_queue[0].model.as_deref(), Some("example"));
+    assert_eq!(held.browser_queue_owners[&id], format!("uid:{}", unsafe { libc::geteuid() }));
+    assert!(held.shadow_queue[0].user.as_ref().is_some_and(|s| !s.is_empty()));
+    // Simulate server acknowledgement. A browser retry must not requeue it.
+    held.shadow_queue.clear();
+    crate::Store::open(&home)?.save(&held)?;
+    assert_eq!(send(&lookup)?, success);
+    let mut resend = request("browser_event", token);
+    resend["event"] = json!({"source":"browser","tool":"chrome","provider":"chatgpt.com",
+        "kind":"prompt","action":"observed","characters":3,"labels":[],"prompt":"abc"});
+    assert_eq!(send(&resend)?, success);
+    assert!(crate::Store::read_existing(&home)?.load()?.shadow_queue.is_empty());
+    shadow::revoke_authorization(&mut held);
+    crate::Store::open(&home)?.save(&held)?;
+    assert!(send(&lookup).is_err());
+    Ok(())
+}
+
+
+#[cfg(all(target_os = "macos", feature = "hybrid-channel", feature = "portable-proxy"))]
+#[test]
+fn managed_browser_save_failure_and_new_policy_cannot_acknowledge_a_submit() -> crate::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if crate::hybrid::PIN.is_none() { return Ok(()); }
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let (_, _, mut state, authority, catalog) = portable_replay_prepared();
+    state.credential = format!("mtls-v1:{}", uuid::Uuid::new_v4());
+    let mut policy = shadow::cached(&state)?;
+    policy.config["collection"]["store_content"] = json!(false);
+    policy.config["collection"]["store_file_names"] = json!(false);
+    issue(&mut state, &authority, &policy, &catalog);
+    managed_commit(&home, &mut state)?;
+    let pin = broker::macos::prepare(&home)?;
+    let (peer, _client) = std::os::unix::net::UnixStream::pair()?;
+    let token = uuid::Uuid::new_v4();
+    let lookup = json!({"op":"browser_receipt","protocol":2,"tool":"firefox",
+        "expected_authority":broker::authority_hash(&pin)?,"delivery_id":token,
+        "challenge":STANDARD.encode([1u8;32])});
+    let mut submit = lookup.clone();
+    submit["op"] = json!("browser_submit");
+    submit["provider"] = json!("chatgpt.com");
+    submit["text"] = json!("synthetic");
+    submit["upload"] = json!(false);
+    submit["event"] = json!({"tool":"firefox","source":"browser","provider":"chatgpt.com"});
+    let send = |body: &Value| -> crate::Result<Value> {
+        let data = json!({"protocol":2,"op":"browser_request",
+            "body":STANDARD.encode(serde_json::to_vec(body)?)});
+        let ack = broker::macos::answer(&home, &peer, &data)?;
+        let decoded = STANDARD.decode(ack["signed"]["payload"].as_str().unwrap())?;
+        let reply: Value = serde_json::from_slice(&decoded)?;
+        Ok(reply["reply"].clone())
+    };
+    let bytes = || std::fs::read(home.join("state.bin"));
+    let initial = bytes()?;
+    assert_ne!(unsafe { libc::geteuid() }, 0);
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o500))?;
+    let failed = send(&submit);
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
+    assert!(failed.is_err());
+    assert_eq!(initial, bytes()?);
+    assert_eq!(send(&lookup)?["durable"], false);
+    let ok = send(&submit)?;
+    assert_eq!(ok["durable"], true);
+    let mut live = crate::Store::read_existing(&home)?.load()?;
+    assert_eq!(live.shadow_queue.len(), 1);
+    assert!(live.shadow_queue[0].prompt.is_none());
+    assert_eq!(live.shadow_queue[0].characters, 9);
+    policy.revision += 1;
+    policy.config["services"][0]["mode"] = json!("block");
+    issue(&mut live, &authority, &policy, &catalog);
+    crate::Store::open(&home)?.save(&live)?;
+    assert!(broker::macos::prepare(&home)? == pin);
+    let sealed = bytes()?;
+    submit["challenge"] = json!(STANDARD.encode([2u8;32]));
+    assert!(send(&submit).is_err());
+    assert_eq!(send(&lookup)?["id"], ok["id"]);
+    assert_eq!(bytes()?, sealed);
+    Ok(())
+}
+
+#[cfg(all(target_os = "macos", feature = "hybrid-channel"))]
+#[test]
+fn managed_browser_identity_requires_provisioning_and_ends_on_revocation() -> crate::Result<()> {
+    if crate::hybrid::PIN.is_none() { return Ok(()); }
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let (peer, _client) = std::os::unix::net::UnixStream::pair()?;
+    let answer = |request: &Value| crate::ipc::managed_answer(&home, &peer, request, || true).unwrap();
+    let denied = json!({"ok":false});
+    let raw = json!({"op":"browser_request"});
+    assert_eq!(answer(&raw), denied);
+    assert_eq!(std::fs::read_dir(&home)?.count(), 0);
+    assert!(crate::ipc::managed_answer(&home, &peer, &json!({"op":"health"}), || panic!()).is_none());
+    let original = managed_fixture();
+    crate::Store::open(&home)?.save(&original)?;
+    let bytes = || std::fs::read(home.join("state.bin"));
+    let initial = bytes()?;
+    assert_eq!(answer(&raw), denied);
+    assert_eq!(bytes()?, initial);
+    let pin = broker::macos::prepare(&home)?;
+    let sealed = bytes()?;
+    assert!(sealed != initial);
+    assert!(pin == broker::macos::prepare(&home)?);
+    let frame = |op: &str| {
+        let mut data = wrapped(json!({"protocol":2,"op":op,"tool":"firefox",
+            "challenge":STANDARD.encode([8u8;32]),"expected_authority":broker::authority_hash(&pin).unwrap()}));
+        data.as_object_mut().unwrap().remove("caller");
+        data
+    };
+    let request = frame("browser_policy");
+    assert_eq!(answer(&request)["ok"], true);
+    assert_eq!(crate::ipc::managed_answer(&home, &peer, &request, || false), Some(denied.clone()));
+    let mut injected = request.clone();
+    injected["caller"] = Value::Null;
+    assert_eq!(answer(&injected), denied);
+    assert_eq!(answer(&frame("browser_submit")), denied);
+    assert_eq!(bytes()?, sealed);
+    let mut live = crate::Store::read_existing(&home)?.load()?;
+    live.credential = format!("mtls-v1:{}", uuid::Uuid::new_v4());
+    crate::Store::open(&home)?.save(&live)?;
+    assert!(pin == broker::macos::prepare(&home)?);
+    live.authorization_generation += 1;
+    crate::Store::open(&home)?.save(&live)?;
+    assert!(broker::macos::prepare(&home).is_err());
+    assert_eq!(answer(&request), denied);
+    live.authorization_generation -= 1;
+    shadow::revoke_authorization(&mut live);
+    assert!(live.managed_browser.is_none());
+    crate::Store::open(&home)?.save(&live)?;
+    assert_eq!(answer(&request), denied);
+    assert!(broker::macos::prepare(&home).is_err());
+    crate::Store::open(&home)?.save(&original)?;
+    let next = broker::macos::prepare(&home)?;
+    assert_ne!(next.signing_key, pin.signing_key);
+    assert_eq!(answer(&request), denied);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn managed_browser_socket_requires_local_peer_and_current_pin() {
+    let (journal, _, _, _) = prepared();
+    let pin = &journal.pin;
+    let (peer, _client) = std::os::unix::net::UnixStream::pair().unwrap();
+    let uid = unsafe { libc::geteuid() };
+    assert_ne!(uid, 0);
+    let bound = broker::authority_hash(pin).unwrap();
+    let request = json!({"protocol":2,"op":"browser_policy","tool":"chrome",
+        "challenge":STANDARD.encode([7u8;32]),"expected_authority":bound});
+    let frame = |value:&Value| json!({"protocol":2,"op":"browser_request",
+        "body":STANDARD.encode(serde_json::to_vec(value).unwrap())});
+    for tool in ["chrome", "firefox"] {
+        let mut inner = request.clone();
+        inner["tool"] = tool.into();
+        let data = frame(&inner);
+        let parsed = broker::parse_macos(&data, &peer, pin).unwrap();
+        assert_eq!(parsed.principal, format!("uid:{uid}"));
+        assert!(!parsed.user.is_empty());
+        assert_eq!(parsed.hash, cache::hash(&serde_json::to_vec(&inner).unwrap()));
+        assert!(broker::parse(&data).is_err());
+    }
+    let data = frame(&request);
+    for supplied in [Value::Null, json!({"uid":501}), json!({"system":true}), wrapped(request.clone())["caller"].clone()] {
+        let mut injected = data.clone();
+        injected["caller"] = supplied;
+        assert!(broker::parse_macos(&injected, &peer, pin).is_err());
+    }
+    for (name, value) in [("tool",json!("safari")), ("expected_authority",json!("a".repeat(64))),
+                          ("expected_authority",Value::Null), ("op",json!("cache_prepare"))] {
+        let mut inner = request.clone();
+        inner[name] = value;
+        assert!(broker::parse_macos(&frame(&inner), &peer, pin).is_err());
+    }
+    let mut unbound = request.clone();
+    unbound.as_object_mut().unwrap().remove("expected_authority");
+    assert!(broker::parse_macos(&frame(&unbound), &peer, pin).is_err());
+    assert!(broker::parse(&wrapped(unbound)).is_ok());
+    let mut changed = pin.clone();
+    changed.installation = uuid::Uuid::new_v4().to_string();
+    assert!(broker::parse_macos(&data, &peer, &changed).is_err());
+    changed.edition = if pin.edition == "commercial" { "community" } else { "commercial" }.into();
+    let mut unbound = request;
+    unbound["expected_authority"] = json!(broker::authority_hash(&changed).unwrap());
+    assert!(broker::parse_macos(&frame(&unbound), &peer, &changed).is_err());
+}
+
 #[test]
 fn encrypted_cache_rejects_signature_nonce_pin_and_generation_tampering() {
-    let (journal, keys, mut policy, authority) = prepared();
-    assert_eq!(
-        cache::open(&journal, &keys).unwrap()["metadata"]["generation"],
-        1
-    );
-
-    policy.signature = STANDARD.encode([0u8; 64]);
-    assert!(cache::prepare(&mut journal.clone(), &keys, &policy, &catalog(&authority)).is_err());
+    let (journal, keys, state, _, catalog) = portable_replay_prepared();
+    assert_eq!(cache::open(&journal, &keys).unwrap()["metadata"]["generation"], 1);
+    let mut source = cache::source(&state).unwrap();
+    let field = if source.get("hybrid").is_some() { "/hybrid/document/1" } else { "/signature" };
+    *source.pointer_mut(field).unwrap() = json!(STANDARD.encode([0u8; 64]));
+    assert!(cache::prepare_source(&mut journal.clone(), &keys, &source, &catalog).is_err());
 
     let mut nonce = journal.clone();
     nonce.cache.as_mut().unwrap().nonce = STANDARD.encode([0u8; 12]);
@@ -188,14 +586,8 @@ fn signed_reply_binds_body_hash_and_challenge_without_key_material() {
 
 #[test]
 fn queue_retains_before_serialization_and_rejects_id_collision() {
-    let (journal, _, policy_envelope, authority) = prepared();
-    let policy = shadow::verify(
-        &policy_envelope,
-        &STANDARD.encode(authority.verifying_key().as_bytes()),
-        1,
-        Utc::now(),
-    )
-    .unwrap();
+    let (journal, _, fixture, _) = prepared();
+    let policy = shadow::cached(&fixture).unwrap();
     let delivery = uuid::Uuid::new_v4();
     let parsed = broker::parse(&event_request(delivery, 21)).unwrap();
     let mut queue = broker::Queue::default();
@@ -236,14 +628,8 @@ fn queue_retains_before_serialization_and_rejects_id_collision() {
 
 #[test]
 fn queue_constructs_count_and_byte_saturation_before_admission() {
-    let (journal, _, policy_envelope, authority) = prepared();
-    let policy = shadow::verify(
-        &policy_envelope,
-        &STANDARD.encode(authority.verifying_key().as_bytes()),
-        1,
-        Utc::now(),
-    )
-    .unwrap();
+    let (journal, _, fixture, _) = prepared();
+    let policy = shadow::cached(&fixture).unwrap();
     let mut queue = broker::Queue::default();
     // One account is refused at its share; the others are still admitted.
     for _ in 0..broker::PRINCIPAL_EVENTS {
@@ -277,24 +663,14 @@ fn queue_constructs_count_and_byte_saturation_before_admission() {
 
 #[test]
 fn native_receive_reloads_encrypted_receipt_and_deduplicates_retry() {
-    let (journal, _, policy_envelope, authority) = prepared();
-    let policy_key = STANDARD.encode(authority.verifying_key().as_bytes());
-    let policy = shadow::verify(&policy_envelope, &policy_key, 1, Utc::now()).unwrap();
+    let (journal, _, fixture, _) = prepared();
+    let policy = shadow::cached(&fixture).unwrap();
     let mut broker_queue = broker::Queue::default();
     let parsed = broker::parse(&event_request(uuid::Uuid::new_v4(), 3)).unwrap();
     broker_queue.admit(&journal, &policy, &parsed).unwrap();
     let event = broker_queue.pending[0].event.clone();
     let installation = uuid::Uuid::new_v4().to_string();
-    let mut state = State {
-        public_key: policy_key,
-        shadow_policy: Some(policy_envelope),
-        shadow_revision: 1,
-        detection: detection::Cache {
-            revision: journal.catalog_revision,
-            ..Default::default()
-        },
-        ..State::default()
-    };
+    let mut state = fixture;
     let request =
         json!({"caller":{"system":true},"installation":installation,"sequence":1,"event":event});
     assert_eq!(
@@ -343,14 +719,8 @@ fn event_for_principal(sid: &str, delivery: uuid::Uuid, characters: u32) -> Valu
 
 #[test]
 fn principal_sid_separates_ids_and_stable_id_survives_receipt_eviction() {
-    let (journal, _, policy_envelope, authority) = prepared();
-    let policy = shadow::verify(
-        &policy_envelope,
-        &STANDARD.encode(authority.verifying_key().as_bytes()),
-        1,
-        Utc::now(),
-    )
-    .unwrap();
+    let (journal, _, fixture, _) = prepared();
+    let policy = shadow::cached(&fixture).unwrap();
     let delivery = uuid::Uuid::new_v4();
     let first = broker::parse(&event_for_principal("S-1-5-21-101", delivery, 1)).unwrap();
     let same_user_other_sid =
@@ -384,8 +754,8 @@ fn principal_sid_separates_ids_and_stable_id_survives_receipt_eviction() {
 // duplicate refusal on its retry, survives.
 #[test]
 fn one_account_delivering_in_a_loop_cannot_evict_another_accounts_receipt() {
-    let (journal, _, policy_envelope, authority) = prepared();
-    let policy = shadow::verify(&policy_envelope, &STANDARD.encode(authority.verifying_key().as_bytes()), 1, Utc::now()).unwrap();
+    let (journal, _, fixture, _) = prepared();
+    let policy = shadow::cached(&fixture).unwrap();
     let victim = broker::parse(&event_for_principal("S-1-5-21-501", uuid::Uuid::new_v4(), 1)).unwrap();
     let mut queue = broker::Queue::default();
     let victim_id = queue.admit(&journal, &policy, &victim).unwrap();
@@ -401,18 +771,12 @@ fn one_account_delivering_in_a_loop_cannot_evict_another_accounts_receipt() {
 
 #[test]
 fn health_admission_shares_event_budget_and_restricts_candidates() {
-    let (journal, _, policy_envelope, authority) = prepared();
-    let mut policy = shadow::verify(
-        &policy_envelope,
-        &STANDARD.encode(authority.verifying_key().as_bytes()),
-        1,
-        Utc::now(),
-    )
-    .unwrap();
+    let (journal, _, fixture, _) = prepared();
+    let mut policy = shadow::cached(&fixture).unwrap();
     policy.config["discovery"] = json!({"enabled":true,"ignored_domains":[]});
-    let now = Utc::now();
+    let now = Timestamp::now();
     let batch = json!({"id":uuid::Uuid::new_v4(),"tool":"chrome","extension_version":"1.0.0",
-        "catalog_revision":journal.catalog_revision,"catalog_state":"ok","window_start":now-chrono::Duration::minutes(1),"window_end":now,
+        "catalog_revision":journal.catalog_revision,"catalog_state":"ok","window_start":now-time::Duration::minutes(1),"window_end":now,
         "providers":[{"provider":"chatgpt","navigations":1,"prompts_network":0,"prompts_dom":0,"responses_dom":0,"candidates":1}],
         "candidates":[{"domain":"candidate.test","count":1,"signals":["json_keys"]}]});
     let health = wrapped_for_principal(
@@ -472,14 +836,8 @@ fn health_admission_shares_event_budget_and_restricts_candidates() {
 
 #[test]
 fn aged_content_is_purged_and_native_receive_keeps_original_revision() {
-    let (journal, _, policy_envelope, authority) = prepared();
-    let mut policy = shadow::verify(
-        &policy_envelope,
-        &STANDARD.encode(authority.verifying_key().as_bytes()),
-        1,
-        Utc::now(),
-    )
-    .unwrap();
+    let (journal, _, fixture, _) = prepared();
+    let mut policy = shadow::cached(&fixture).unwrap();
     policy.config["collection"]["content_retention_days"] = json!(1);
     let parsed = broker::parse(&event_for_principal(
         "S-1-5-21-505",
@@ -490,23 +848,13 @@ fn aged_content_is_purged_and_native_receive_keeps_original_revision() {
     let mut queue = broker::Queue::default();
     queue.admit(&journal, &policy, &parsed).unwrap();
     queue.pending[0].event.files.push("sample.txt".into());
-    queue.pending[0].event.occurred_at = Utc::now() - chrono::Duration::days(2);
+    queue.pending[0].event.occurred_at = Timestamp::now() - time::Duration::days(2);
     queue.restrict(Some(&policy), journal.generation);
     assert!(queue.pending[0].event.prompt.is_none() && queue.pending[0].event.files.is_empty());
 
     let mut event = queue.pending[0].event.clone();
     event.policy_revision = 0;
-    let policy_key = STANDARD.encode(authority.verifying_key().as_bytes());
-    let mut state = State {
-        public_key: policy_key,
-        shadow_policy: Some(policy_envelope),
-        shadow_revision: 1,
-        detection: detection::Cache {
-            revision: journal.catalog_revision,
-            ..Default::default()
-        },
-        ..State::default()
-    };
+    let mut state = fixture;
     let request = json!({"caller":{"system":true},"installation":uuid::Uuid::new_v4().to_string(),"sequence":1,"event":event});
     broker::receive(&mut state, &request).0.unwrap();
     assert_eq!(state.shadow_queue.len(), 1);
@@ -517,15 +865,9 @@ fn aged_content_is_purged_and_native_receive_keeps_original_revision() {
 #[cfg(feature = "model-control")]
 #[test]
 fn authorized_enterprise_inspection_uses_lease_after_signed_expiry_without_mutation() {
-    let (journal, _, policy_envelope, authority) = prepared();
-    let mut policy = shadow::verify(
-        &policy_envelope,
-        &STANDARD.encode(authority.verifying_key().as_bytes()),
-        1,
-        Utc::now(),
-    )
-    .unwrap();
-    policy.expires_at = Utc::now() - chrono::Duration::minutes(50);
+    let (journal, _, fixture, _) = prepared();
+    let mut policy = shadow::cached(&fixture).unwrap();
+    policy.expires_at = Timestamp::now() - time::Duration::minutes(50);
     policy.config["model_access"] = json!([{"platform_id":"chatgpt","channel":"browser","mode":"allowlist","models":["model-alpha"]}]);
     let original_expiry = policy.expires_at;
     let request = |model| {
@@ -547,14 +889,8 @@ fn authorized_enterprise_inspection_uses_lease_after_signed_expiry_without_mutat
 #[cfg(not(feature = "model-control"))]
 #[test]
 fn community_inspection_refuses_model_question() {
-    let (_, _, policy_envelope, authority) = prepared();
-    let policy = shadow::verify(
-        &policy_envelope,
-        &STANDARD.encode(authority.verifying_key().as_bytes()),
-        1,
-        Utc::now(),
-    )
-    .unwrap();
+    let (_, _, fixture, _) = prepared();
+    let policy = shadow::cached(&fixture).unwrap();
     let request = json!({"provider":"chatgpt.com","text":"ordinary text","upload":false,
         "check_model":true,"platform_id":"chatgpt","model":"model-alpha"});
     assert!(crate::native::inspect_authorized_request(&policy, &request).is_err());
@@ -562,19 +898,11 @@ fn community_inspection_refuses_model_question() {
 
 #[test]
 fn health_retry_reapplies_current_discovery_consent_before_ack() {
-    let (_, _, envelope, authority) = prepared();
-    let key = STANDARD.encode(authority.verifying_key().as_bytes());
-    let mut p: Value =
-        serde_json::from_slice(&STANDARD.decode(&envelope.payload).unwrap()).unwrap();
-    p["config"]["discovery"] = json!({"enabled":true,"ignored_domains":[]});
-    let mut state = State {
-        server_url: "https://example.test".into(),
-        public_key: key,
-        shadow_policy: Some(signed(&authority, &p)),
-        shadow_revision: 1,
-        ..State::default()
-    };
-    let now = Utc::now();
+    let (_, _, mut state, authority, catalog) = portable_replay_prepared();
+    let mut p = shadow::cached(&state).unwrap();
+    p.config["discovery"] = json!({"enabled":true,"ignored_domains":[]});
+    issue(&mut state, &authority, &p, &catalog);
+    let now = Timestamp::now();
     let id = uuid::Uuid::new_v4();
     let batch = json!({"id":id,"tool":"chrome","extension_version":"0.5.6","catalog_revision":1,"catalog_state":"ok",
         "window_start":now-Duration::minutes(1),"window_end":now,
@@ -593,10 +921,9 @@ fn health_retry_reapplies_current_discovery_consent_before_ack() {
             .len(),
         1
     );
-    p["revision"] = json!(2);
-    p["config"]["discovery"]["enabled"] = json!(false);
-    state.shadow_policy = Some(signed(&authority, &p));
-    state.shadow_revision = 2;
+    p.revision = 2;
+    p.config["discovery"]["enabled"] = json!(false);
+    issue(&mut state, &authority, &p, &catalog);
     assert_eq!(
         broker::receive(&mut state, &request).0.unwrap()["durable"],
         true
@@ -660,14 +987,8 @@ fn browser_receipt_rejects_content_privilege_and_submit_without_inspection() {
 
 #[test]
 fn browser_receipt_is_read_only_bound_and_survives_pending_removal() {
-    let (journal, keys, envelope, authority) = prepared();
-    let policy = shadow::verify(
-        &envelope,
-        &STANDARD.encode(authority.verifying_key().as_bytes()),
-        1,
-        Utc::now(),
-    )
-    .unwrap();
+    let (journal, keys, fixture, _) = prepared();
+    let policy = shadow::cached(&fixture).unwrap();
     let delivery = uuid::Uuid::new_v4();
     let lookup = broker::parse(&wrapped(receipt_request(delivery))).unwrap();
     let mut queue = broker::Queue::default();
@@ -725,14 +1046,8 @@ fn browser_receipt_is_read_only_bound_and_survives_pending_removal() {
 
 #[test]
 fn browser_receipt_metadata_content_race_cannot_duplicate_custody() {
-    let (journal, _, envelope, authority) = prepared();
-    let policy = shadow::verify(
-        &envelope,
-        &STANDARD.encode(authority.verifying_key().as_bytes()),
-        1,
-        Utc::now(),
-    )
-    .unwrap();
+    let (journal, _, fixture, _) = prepared();
+    let policy = shadow::cached(&fixture).unwrap();
     for metadata_first in [false, true] {
         let delivery = uuid::Uuid::new_v4();
         let content = broker::parse(&event_request(delivery, 21)).unwrap();
@@ -795,14 +1110,8 @@ fn browser_expected_authority_is_optional_but_strict_when_present() {
 
 #[test]
 fn browser_expected_authority_rechecks_mutated_pin_before_custody() {
-    let (journal, _, envelope, authority) = prepared();
-    let policy = shadow::verify(
-        &envelope,
-        &STANDARD.encode(authority.verifying_key().as_bytes()),
-        1,
-        Utc::now(),
-    )
-    .unwrap();
+    let (journal, _, fixture, _) = prepared();
+    let policy = shadow::cached(&fixture).unwrap();
     let delivery = uuid::Uuid::new_v4();
     let mut event = broker::parse(&event_request(delivery, 21)).unwrap();
     event.request.expected_authority = Some(broker::authority_hash(&journal.pin).unwrap());
@@ -825,7 +1134,7 @@ fn browser_expected_authority_rechecks_mutated_pin_before_custody() {
         let mut changed = journal.clone();
         match field {
             "installation" => changed.pin.installation = uuid::Uuid::new_v4().to_string(),
-            "edition" => changed.pin.edition = "commercial".into(),
+            "edition" => changed.pin.edition = if journal.pin.edition == "community" { "commercial" } else { "community" }.into(),
             "origin" => changed.pin.origin = "https://other.test".into(),
             "organization_anchor" => changed.pin.organization_anchor = STANDARD.encode([22u8; 32]),
             "signing_key" => changed.pin.signing_key = STANDARD.encode([23u8; 32]),
@@ -865,14 +1174,8 @@ fn completion_request(delivery_id: uuid::Uuid, completion: Value, sid: &str) -> 
 /// turn into a second event.
 #[test]
 fn a_completion_fills_its_own_event_and_never_another_account_s() {
-    let (journal, _, policy_envelope, authority) = prepared();
-    let policy = shadow::verify(
-        &policy_envelope,
-        &STANDARD.encode(authority.verifying_key().as_bytes()),
-        1,
-        Utc::now(),
-    )
-    .unwrap();
+    let (journal, _, fixture, _) = prepared();
+    let policy = shadow::cached(&fixture).unwrap();
     let mut queue = broker::Queue::default();
     let delivery = uuid::Uuid::new_v4();
     let submitted = broker::parse(&event_for_principal("S-1-5-21-501", delivery, 4)).unwrap();
@@ -964,7 +1267,7 @@ fn the_agent_completes_a_queued_event_in_place_and_queues_the_rest() {
     let mut state = State::default();
     let id = uuid::Uuid::new_v4();
     state.shadow_queue.push(
-        serde_json::from_value(json!({"id":id,"kind":"prompt","occurred_at":Utc::now(),
+        serde_json::from_value(json!({"id":id,"kind":"prompt","occurred_at":Timestamp::now(),
         "provider":"chatgpt.com","source":"browser","tool":"chrome","action":"observed",
         "characters":4,"labels":[],"policy_revision":1,"detector":"dom",
         "conversation_id":"recorded-conversation"}))
@@ -1012,12 +1315,12 @@ fn the_agent_completes_a_queued_event_in_place_and_queues_the_rest() {
 
 #[test]
 fn health_past_its_share_evicts_only_the_same_accounts_oldest_batch() {
-    let (journal, _, policy_envelope, authority) = prepared();
-    let policy = shadow::verify(&policy_envelope, &STANDARD.encode(authority.verifying_key().as_bytes()), 1, Utc::now()).unwrap();
+    let (journal, _, fixture, _) = prepared();
+    let policy = shadow::cached(&fixture).unwrap();
     let health = |sid: &str| {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let batch = json!({"id":uuid::Uuid::new_v4(),"tool":"chrome","extension_version":"1.0.0",
-            "catalog_revision":journal.catalog_revision,"catalog_state":"ok","window_start":now-chrono::Duration::minutes(1),"window_end":now,
+            "catalog_revision":journal.catalog_revision,"catalog_state":"ok","window_start":now-time::Duration::minutes(1),"window_end":now,
             "providers":[{"provider":"chatgpt","navigations":1,"prompts_network":0,"prompts_dom":0,"responses_dom":0,"candidates":0}],"candidates":[]});
         broker::parse(&wrapped_for_principal(json!({"protocol":broker::PROTOCOL,"op":"browser_health",
             "challenge":STANDARD.encode([5u8;32]),"tool":"chrome","batch":batch}), sid)).unwrap()
@@ -1035,8 +1338,8 @@ fn health_past_its_share_evicts_only_the_same_accounts_oldest_batch() {
 
 #[test]
 fn a_completion_that_would_overflow_the_queue_is_not_placed() {
-    let (journal, _, policy_envelope, authority) = prepared();
-    let policy = shadow::verify(&policy_envelope, &STANDARD.encode(authority.verifying_key().as_bytes()), 1, Utc::now()).unwrap();
+    let (journal, _, fixture, _) = prepared();
+    let policy = shadow::cached(&fixture).unwrap();
     let mut queue = broker::Queue::default();
     let parsed = broker::parse(&event_for_principal("S-1-5-21-902", uuid::Uuid::new_v4(), 1)).unwrap();
     let id = queue.admit(&journal, &policy, &parsed).unwrap();
@@ -1055,8 +1358,8 @@ fn a_completion_that_would_overflow_the_queue_is_not_placed() {
 /// browser records the refusal on its own.
 #[test]
 fn a_sealed_send_turns_its_waiting_record_blocked_and_nothing_else() {
-    let (journal, _, policy_envelope, authority) = prepared();
-    let policy = shadow::verify(&policy_envelope, &STANDARD.encode(authority.verifying_key().as_bytes()), 1, Utc::now()).unwrap();
+    let (journal, _, fixture, _) = prepared();
+    let policy = shadow::cached(&fixture).unwrap();
     let mut queue = broker::Queue::default();
     let delivery = uuid::Uuid::new_v4();
     let id = queue.admit(&journal, &policy, &broker::parse(&event_for_principal("S-1-5-21-601", delivery, 4)).unwrap()).unwrap();
@@ -1092,16 +1395,14 @@ fn a_sealed_send_turns_its_waiting_record_blocked_and_nothing_else() {
 
 #[test]
 fn repeated_custody_transfers_keep_the_downstream_account_share() {
-    let (journal, _, policy_envelope, authority) = prepared();
-    let policy_key = STANDARD.encode(authority.verifying_key().as_bytes());
-    let policy = shadow::verify(&policy_envelope,&policy_key,1,Utc::now()).unwrap();
+    let (journal, _, fixture, _) = prepared();
+    let policy = shadow::cached(&fixture).unwrap();
     let mut queue=broker::Queue::default();
     let parsed=broker::parse(&event_request(uuid::Uuid::new_v4(),3)).unwrap();
     queue.admit(&journal,&policy,&parsed).unwrap();
     let event=queue.pending[0].event.clone();
     let installation=uuid::Uuid::new_v4().to_string();
-    let mut state=State {public_key:policy_key,shadow_policy:Some(policy_envelope),shadow_revision:1,
-        detection:detection::Cache {revision:journal.catalog_revision,..Default::default()},..State::default()};
+    let mut state=fixture;
     let share=250.min((crate::config::current().queue.max_events/2).max(1));
     for sequence in 1..=share {
         let mut event=event.clone();event.id=uuid::Uuid::new_v4();
@@ -1120,9 +1421,9 @@ fn repeated_custody_transfers_keep_the_downstream_account_share() {
     assert_eq!(state.shadow_queue.len(),share+1);
     assert_eq!(state.browser_queue_owners.len(),share+1);
 }
-fn replay_live_response(journal: &cache::Journal, envelope: &Envelope, policy: &shadow::ShadowPolicy) -> Value {
+fn replay_live_response(journal: &cache::Journal, fixture: &State, policy: &shadow::ShadowPolicy) -> Value {
     json!({"ok":true,"policy":crate::native::browser_policy(policy),
-        "cache_policy_hash":cache::envelope_hash(envelope).unwrap(),"cache_authorization_generation":7,
+        "cache_policy_hash":cache::source_hash(&cache::source(fixture).unwrap()).unwrap(),"cache_authorization_generation":7,
         "cache_policy_content_hash":journal.policy_content_hash,
         "cache_catalog_content_hash":journal.catalog_content_hash,"cache_catalog_revision":journal.catalog_revision})
 }
@@ -1130,9 +1431,9 @@ fn replay_live_response(journal: &cache::Journal, envelope: &Envelope, policy: &
 #[test]
 fn production_observation_orders_probe_results_and_does_not_extend_an_outage() {
     use crate::cache_replay_authority::{Observation, classify};
-    let (mut journal, keys, envelope, authority) = prepared();
-    let policy = shadow::verify(&envelope, &STANDARD.encode(authority.verifying_key().as_bytes()), 1, Utc::now()).unwrap();
-    let response = replay_live_response(&journal, &envelope, &policy);
+    let (mut journal, keys, fixture, _) = prepared();
+    let policy = shadow::cached(&fixture).unwrap();
+    let response = replay_live_response(&journal, &fixture, &policy);
     let boot = uuid::Uuid::new_v4().to_string(); journal.recovered(&boot, 100).unwrap();
     let mut queue = broker::Queue::default(); let mut observation = Observation::default();
     let authorized = observation.ticket().unwrap();
@@ -1155,9 +1456,9 @@ fn production_observation_orders_probe_results_and_does_not_extend_an_outage() {
 fn production_observation_rejects_delayed_probe_after_newer_success_or_failure() {
     use crate::cache_replay_authority::{Observation, classify};
     for newer_reachable in [true, false] {
-        let (mut journal, keys, envelope, authority) = prepared();
-        let policy = shadow::verify(&envelope, &STANDARD.encode(authority.verifying_key().as_bytes()), 1, Utc::now()).unwrap();
-        let response = replay_live_response(&journal, &envelope, &policy);
+        let (mut journal, keys, fixture, _) = prepared();
+        let policy = shadow::cached(&fixture).unwrap();
+        let response = replay_live_response(&journal, &fixture, &policy);
         let boot = uuid::Uuid::new_v4().to_string(); journal.recovered(&boot, 100).unwrap();
         let mut queue = broker::Queue::default(); let mut observation = Observation::default();
         let old = observation.ticket().unwrap(); let new = observation.ticket().unwrap();
@@ -1172,8 +1473,8 @@ fn production_observation_rejects_delayed_probe_after_newer_success_or_failure()
 
 #[test]
 fn production_local_event_preparation_is_identity_free_and_preserves_dlp_custody() {
-    let (journal, _, envelope, authority) = prepared();
-    let mut policy = shadow::verify(&envelope, &STANDARD.encode(authority.verifying_key().as_bytes()), 1, Utc::now()).unwrap();
+    let (journal, _, fixture, _) = prepared();
+    let mut policy = shadow::cached(&fixture).unwrap();
     let input = json!({"kind":"prompt","provider":"chatgpt.com","source":"browser","tool":"chrome",
         "action":"observed","characters":20,"labels":[],"prompt":"synthetic local text"});
     let normal = crate::cache_replay_authority::local_work(&json!({"op":"cache_local_event","policy":policy,
@@ -1200,7 +1501,7 @@ fn production_local_event_preparation_is_identity_free_and_preserves_dlp_custody
 
 #[test]
 fn legacy_unattributed_row_cannot_gain_in_place_completion_during_handoff(){
-    let(journal,_,envelope,authority)=prepared();let policy=shadow::verify(&envelope,&STANDARD.encode(authority.verifying_key().as_bytes()),1,Utc::now()).unwrap();
+    let(journal,_,fixture, _) = prepared();let policy=shadow::cached(&fixture).unwrap();
     let mut queue=broker::Queue::default();let parsed=broker::parse(&event_request(uuid::Uuid::new_v4(),1)).unwrap();
     let id=queue.admit(&journal,&policy,&parsed).unwrap();let mut value=serde_json::to_value(&queue).unwrap();
     value["pending"][0].as_object_mut().unwrap().remove("principal");
@@ -1211,7 +1512,7 @@ fn legacy_unattributed_row_cannot_gain_in_place_completion_during_handoff(){
 
 #[test]
 fn real_native_completion_receiver_reports_recoverable_quota_refusal(){
-    let(journal,_,envelope,authority)=prepared();let policy=shadow::verify(&envelope,&STANDARD.encode(authority.verifying_key().as_bytes()),1,Utc::now()).unwrap();
+    let(journal,_,fixture, _) = prepared();let policy=shadow::cached(&fixture).unwrap();
     let base=shadow::browser_event(&policy,journal.catalog_revision,json!({"kind":"prompt","provider":"chatgpt.com","source":"browser","tool":"chrome",
         "action":"observed","characters":1,"labels":[],"prompt":"synthetic"})).unwrap();
     let mut state=State::default();let owner="sid:S-1-5-21-1000";
@@ -1236,7 +1537,7 @@ fn real_native_completion_receiver_reports_recoverable_quota_refusal(){
 
 #[test]
 fn transfer_marker_roundtrips_refuses_mutation_and_charges_only_present_format_bytes(){
-    let(journal,_,envelope,authority)=prepared();let policy=shadow::verify(&envelope,&STANDARD.encode(authority.verifying_key().as_bytes()),1,Utc::now()).unwrap();
+    let(journal,_,fixture, _) = prepared();let policy=shadow::cached(&fixture).unwrap();
     let mut queue=broker::Queue::default();let id=queue.admit(&journal,&policy,&broker::parse(&event_request(uuid::Uuid::new_v4(),1)).unwrap()).unwrap();
     let old=serde_json::to_value(&queue).unwrap();assert!(old["pending"][0].get("transfer_started").is_none());
     queue.pending[0].transfer_started=true;let size=shadow::serialized_size(&queue).unwrap();
@@ -1254,7 +1555,7 @@ fn transfer_marker_roundtrips_refuses_mutation_and_charges_only_present_format_b
 
 #[test]
 fn offered_retry_allows_only_privacy_narrowing_and_never_metadata_or_identity_changes(){
-    let(journal,_,envelope,authority)=prepared();let policy=shadow::verify(&envelope,&STANDARD.encode(authority.verifying_key().as_bytes()),1,Utc::now()).unwrap();
+    let(journal,_,fixture, _) = prepared();let policy=shadow::cached(&fixture).unwrap();
     let original=shadow::browser_event(&policy,journal.catalog_revision,json!({"kind":"prompt","provider":"chatgpt.com","source":"browser","tool":"chrome",
         "action":"observed","characters":1,"labels":[],"prompt":"synthetic"})).unwrap();
     let mut narrow=original.clone();narrow.discard_content();narrow.files.clear();
@@ -1274,7 +1575,7 @@ struct PortableReplayAuthority {
 }
 enum PortableReplayOperation {
     Policy,
-    Replace { envelope:Envelope, catalog:Envelope },
+    Replace { source:Value, catalog:Envelope },
 }
 impl PortableReplayAuthority {
     fn save(&mut self) -> crate::Result<()> {
@@ -1313,37 +1614,19 @@ impl crate::cache_replay::Target for PortableReplayAuthority {
             crate::cache_replay_authority::Input::Refused=>Ok(false),
             crate::cache_replay_authority::Input::Unreachable=>{let result=self.journal.remaining(&self.boot,1000,cache::Presence::Unreachable);self.save()?;result.map(|_|true)},
             crate::cache_replay_authority::Input::Authorized{..}=>{
-                if let PortableReplayOperation::Replace{envelope,catalog}=operation{cache::prepare(&mut self.journal,&self.keys,envelope,catalog)?;}
+                if let PortableReplayOperation::Replace{source,catalog}=operation{cache::prepare_source(&mut self.journal,&self.keys,source,catalog)?;}
                 self.journal.recovered(&self.boot,1000)?;self.save()?;Ok(true)
             }
         }
     }
 }
 // Capture one exact admitted signed catalogue; its revision-one content contains a timestamp.
-fn portable_replay_prepared() -> (cache::Journal, cache::Keys, Envelope, SigningKey, Envelope) {
-    let policy_key = authority();
-    let keys = cache::Keys::generate();
-    let pin = cache::Pin {
-        installation: uuid::Uuid::new_v4().to_string(),
-        edition: "community".into(),
-        origin: "https://example.test".into(),
-        organization_anchor: STANDARD.encode(policy_key.verifying_key().as_bytes()),
-        signing_key: keys.public(),
-    };
-    let mut journal = cache::Journal::new(pin).unwrap();
-    let policy = policy(&policy_key);
-    let catalogue=catalog(&policy_key);
-    cache::prepare(&mut journal, &keys, &policy, &catalogue).unwrap();
-    assert_eq!(cache::envelope_hash(&catalogue).unwrap(),journal.catalog_hash);
-    (journal, keys, policy, policy_key, catalogue)
-}
-
-fn portable_replay_fixture()->(PortableReplayAuthority,Value,SigningKey,Envelope){
-    let(mut journal,keys,envelope,authority,catalogue)=portable_replay_prepared();
-    let policy=shadow::verify(&envelope,&STANDARD.encode(authority.verifying_key().as_bytes()),1,Utc::now()).unwrap();
-    let response=replay_live_response(&journal,&envelope,&policy);
+fn portable_replay_fixture()->(PortableReplayAuthority,Value,SigningKey,State){
+    let(mut journal,keys,fixture,authority,catalogue)=portable_replay_prepared();
+    let policy=shadow::cached(&fixture).unwrap();
+    let response=replay_live_response(&journal,&fixture,&policy);
     let boot=uuid::Uuid::new_v4().to_string();journal.recovered(&boot,100).unwrap();
-    (PortableReplayAuthority{journal,keys,catalogue,queue:broker::Queue::default(),observation:Default::default(),boot,staged:false,dirty:false,saves:0},response,authority,envelope)
+    (PortableReplayAuthority{journal,keys,catalogue,queue:broker::Queue::default(),observation:Default::default(),boot,staged:false,dirty:false,saves:0},response,authority,fixture)
 }
 fn portable_deadline()->std::time::Instant{std::time::Instant::now()+std::time::Duration::from_secs(5)}
 
@@ -1382,22 +1665,26 @@ fn production_portable_driver_keeps_delayed_refusal_across_newer_uncertainty(){
 fn production_portable_driver_newer_positive_and_replacement_protect_against_old_refusal(){
     use std::sync::{Arc,Mutex,mpsc};use std::thread;
     for replace in [false,true]{
-        let(target,mut response,key,envelope)=portable_replay_fixture();let catalogue=target.catalogue.clone();let slot=Arc::new(Mutex::new(Some(target)));let a_slot=slot.clone();
+        let(target,mut response,key,mut state)=portable_replay_fixture();
+        // Issue the next signed document before starting either timed exchange.
+        let operation=if replace{
+            let mut policy=shadow::cached(&state).unwrap();
+            policy.revision+=1;policy.issued_at+=Duration::seconds(1);policy.expires_at+=Duration::seconds(1);
+            policy.config["collection"]["store_content"]=json!(false);
+            issue(&mut state,&key,&policy,&target.catalogue);
+            let policy=shadow::cached(&state).unwrap();
+            let source=cache::source(&state).unwrap();
+            response["policy"]=crate::native::browser_policy(&policy);
+            response["cache_policy_hash"]=json!(cache::source_hash(&source).unwrap());
+            response["cache_policy_content_hash"]=json!(cache::policy_content_hash(&policy).unwrap());
+            PortableReplayOperation::Replace{source,catalog:target.catalogue.clone()}
+        }else{PortableReplayOperation::Policy};
+        let slot=Arc::new(Mutex::new(Some(target)));let a_slot=slot.clone();
         let(started,seen)=mpsc::channel();let(release,wait)=mpsc::channel();
         let a=thread::spawn(move||crate::cache_replay::drive(&a_slot,&PortableReplayOperation::Policy,portable_deadline(),||unreachable!(),|_,_|{
             started.send(()).unwrap();wait.recv().unwrap();crate::cache_replay::Reply::Value(json!({"ok":false}))
         }));
         seen.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
-        let operation=if replace{
-            let mut policy:shadow::ShadowPolicy=serde_json::from_slice(&STANDARD.decode(envelope.payload).unwrap()).unwrap();
-            policy.revision+=1;policy.issued_at+=Duration::milliseconds(1);policy.expires_at+=Duration::milliseconds(1);
-            policy.config["collection"]["store_content"]=json!(false);
-            let envelope=signed(&key,&policy);
-            response["policy"]=crate::native::browser_policy(&policy);
-            response["cache_policy_hash"]=json!(cache::envelope_hash(&envelope).unwrap());
-            response["cache_policy_content_hash"]=json!(cache::policy_content_hash(&policy).unwrap());
-            PortableReplayOperation::Replace{envelope,catalog:catalogue}
-        }else{PortableReplayOperation::Policy};
         assert!(crate::cache_replay::drive(&slot,&operation,portable_deadline(),||unreachable!(),|_,_|crate::cache_replay::Reply::Value(response.clone())).unwrap());
         let generation=slot.lock().unwrap().as_ref().unwrap().journal.generation;
         release.send(()).unwrap();assert!(a.join().unwrap().is_err());
@@ -1411,7 +1698,7 @@ fn production_portable_driver_newer_positive_and_replacement_protect_against_old
 fn production_portable_driver_never_applies_old_refusal_to_another_pin_or_generation(){
     use std::sync::{Arc,Mutex,mpsc};use std::thread;
     for replace_pin in [false,true]{
-        let(target,_,_key,envelope)=portable_replay_fixture();let slot=Arc::new(Mutex::new(Some(target)));let a_slot=slot.clone();
+        let(target,_,_key,fixture)=portable_replay_fixture();let slot=Arc::new(Mutex::new(Some(target)));let a_slot=slot.clone();
         let(started,seen)=mpsc::channel();let(release,wait)=mpsc::channel();
         let a=thread::spawn(move||crate::cache_replay::drive(&a_slot,&PortableReplayOperation::Policy,portable_deadline(),||unreachable!(),|_,_|{
             started.send(()).unwrap();wait.recv().unwrap();crate::cache_replay::Reply::Value(json!({"ok":false}))
@@ -1421,7 +1708,7 @@ fn production_portable_driver_never_applies_old_refusal_to_another_pin_or_genera
             let mut guard=slot.lock().unwrap();
             if replace_pin{*guard=Some(portable_replay_fixture().0);}
             else{let current=guard.as_mut().unwrap();current.journal.invalidate().unwrap();
-                cache::prepare(&mut current.journal,&current.keys,&envelope,&current.catalogue).unwrap();
+                cache::prepare_source(&mut current.journal,&current.keys,&cache::source(&fixture).unwrap(),&current.catalogue).unwrap();
                 current.journal.recovered(&current.boot,1000).unwrap();current.save().unwrap();}
         }
         let generation=slot.lock().unwrap().as_ref().unwrap().journal.generation;
@@ -1429,4 +1716,288 @@ fn production_portable_driver_never_applies_old_refusal_to_another_pin_or_genera
         let guard=slot.lock().unwrap();let current=guard.as_ref().unwrap();
         assert!(current.journal.cache.is_some());assert!(current.journal.armed);assert_eq!(current.journal.generation,generation);
     }
+}
+
+#[cfg(all(target_os = "macos", feature = "hybrid-channel", feature = "portable-proxy"))]
+#[test]
+fn managed_browser_health_requires_valid_durable_batches_and_preserves_receipts() -> crate::Result<()> {
+    if crate::hybrid::PIN.is_none() { return Ok(()); }
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let mut state = managed_registration();
+    managed_commit(&home, &mut state)?;
+    let pin = broker::macos::prepare(&home)?;
+    let (peer, _client) = std::os::unix::net::UnixStream::pair()?;
+    let send = |value: &Value| -> crate::Result<Value> {
+        let data = json!({"protocol":2,"op":"browser_request",
+            "body":STANDARD.encode(serde_json::to_vec(value)?)});
+        let answer = broker::macos::answer(&home, &peer, &data)?;
+        let bytes = STANDARD.decode(answer["signed"]["payload"].as_str().unwrap())?;
+        let body: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(body["challenge"], value["challenge"]);
+        Ok(body["reply"].clone())
+    };
+    let bytes = || std::fs::read(home.join("state.bin"));
+    let now = Timestamp::now();
+    let id = uuid::Uuid::new_v4();
+    let counters = json!({"provider":"chatgpt","navigations":1,"prompts_dom":0,
+        "prompts_network":0,"responses_dom":0,"candidates":0});
+    let mut req = json!({"op":"browser_health","protocol":2,"tool":"chrome",
+        "expected_authority":broker::authority_hash(&pin)?,"challenge":STANDARD.encode([1u8;32]),
+        "batch":{"tool":"chrome","id":id,"extension_version":"1.0.0","catalog_revision":1,
+            "catalog_state":"ok","window_start":now-time::Duration::minutes(1),"window_end":now,
+            "providers":[counters],"candidates":[]}});
+    let original = bytes()?;
+    let reader = crate::Store::read_existing(&home)?;
+    assert!(send(&req).is_err());
+    drop(reader);
+    for (field, value) in [
+        ("id", json!(uuid::Uuid::nil())),
+        ("id", json!(uuid::Uuid::max())),
+        ("id", json!(id.simple().to_string())),
+        ("tool", json!("firefox")),
+        ("prompt", json!("not a counter")),
+        ("extension_version", json!("01.0.0")),
+        ("extension_version", json!("1.2.3.4")),
+        ("extension_version", json!("1.0.1234567")),
+        ("catalog_revision", json!(u64::MAX)),
+        ("window_end", json!(now + time::Duration::days(1))),
+        ("providers", json!([counters,counters])),
+        ("providers", json!([{"text":"unexpected"}])),
+        ("candidates", json!([{"domain":"example.1","signals":["sse"],"count":1}])),
+    ] {
+        let mut bad = req.clone();
+        bad["batch"][field] = value;
+        assert!(send(&bad).is_err(), "accepted invalid {field}");
+    }
+    for name in ["_chat", "Upper", ""] {
+        let mut bad = req.clone();
+        bad["batch"]["providers"][0]["provider"] = json!(name);
+        assert!(send(&bad).is_err());
+    }
+    assert_eq!(bytes()?, original);
+    let ok = json!({"ok":true,"durable":true,"accepted_health_ids":[id]});
+    assert_eq!(send(&req)?, ok);
+    let saved = bytes()?;
+    req["challenge"] = json!(STANDARD.encode([2u8;32]));
+    assert_eq!(send(&req)?, ok);
+    let mut collision = req.clone();
+    collision["batch"]["providers"][0]["navigations"] = json!(2);
+    assert!(send(&collision).is_err());
+    assert_eq!(bytes()?, saved);
+    let mut second = req.clone();
+    second["tool"] = json!("firefox");
+    second["batch"]["tool"] = json!("firefox");
+    assert_eq!(send(&second)?, ok);
+    let mut held = crate::Store::read_existing(&home)?.load()?;
+    let rows = &mut held.detection.health;
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0]["id"], rows[1]["id"]);
+    assert!(rows.iter().all(|row| row["id"] != json!(id)));
+    assert!(held.shadow_queue.is_empty() && held.browser_queue_owners.is_empty());
+    let first = rows[0].clone();
+    while rows.len() < 64 {
+        let mut clone = first.clone();
+        clone["id"] = json!(uuid::Uuid::new_v4());
+        rows.push(clone);
+    }
+    crate::Store::open(&home)?.save(&held)?;
+    let full = bytes()?;
+    let mut new_request = req.clone();
+    new_request["batch"]["id"] = json!(uuid::Uuid::new_v4());
+    assert!(send(&new_request).is_err());
+    assert_eq!(send(&req)?, ok);
+    assert_eq!(bytes()?, full);
+    held.detection.health.clear();
+    crate::Store::open(&home)?.save(&held)?;
+    assert_eq!(send(&req)?, ok);
+    assert!(crate::Store::read_existing(&home)?.load()?.detection.health.is_empty());
+    assert!(send(&collision).is_err());
+    Ok(())
+}
+
+#[cfg(all(target_os = "macos", feature = "hybrid-channel", feature = "portable-proxy"))]
+fn managed_warning(journal: bool, key: &SigningKey) -> crate::Result<State> {
+    let mut state = managed_registration();
+    let mut active = shadow::cached(&state)?;
+    active.revision += 1;
+    active.config["collection"]["enabled"] = json!(journal);
+    active.config["collection"]["store_content"] = json!(journal);
+    active.config["collection"]["store_file_names"] = json!(false);
+    active.config["dlp"]["journal"] = json!(journal);
+    active.config["dlp"]["rules"] = json!([{
+        "id":"review","revision":1,"name":"Review draft","mode":"active","priority":1,
+        "condition":{"op":"contains","field":"prompt","value":"warning","ignore_case":false,"whole_word":false},
+        "scope":{"op":"true"},"consequence":{"action":"warn"},"review":false,"message":"Confirm draft."
+    },{
+        "id":"deny","revision":1,"name":"Deny draft","mode":"active","priority":2,
+        "condition":{"op":"contains","field":"prompt","value":"refused draft","ignore_case":false,"whole_word":false},
+        "scope":{"op":"true"},"consequence":{"action":"block"},"review":false,"message":"Draft refused."
+    }]);
+    issue(&mut state, key, &active, &signed(key, &catalog_header()));
+    Ok(state)
+}
+
+#[cfg(all(target_os = "macos", feature = "hybrid-channel", feature = "portable-proxy"))]
+#[test]
+fn managed_browser_warning_is_single_use_without_content_or_journaling() -> crate::Result<()> {
+    if crate::hybrid::PIN.is_none() { return Ok(()); }
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let key = authority();
+    let mut state = managed_warning(false, &key)?;
+    managed_commit(&home, &mut state)?;
+    let pin = broker::macos::prepare(&home)?;
+    let (peer, _client) = std::os::unix::net::UnixStream::pair()?;
+    let send = |mut body: Value| -> crate::Result<Value> {
+        body["protocol"] = json!(2);
+        body["challenge"] = json!(STANDARD.encode([19u8;32]));
+        body["expected_authority"] = json!(broker::authority_hash(&pin)?);
+        let frame = json!({"op":"browser_request","protocol":2,"body":STANDARD.encode(serde_json::to_vec(&body)?)});
+        let signed = broker::macos::answer(&home, &peer, &frame)?;
+        let value: Value = serde_json::from_slice(&STANDARD.decode(signed["signed"]["payload"].as_str().unwrap())?)?;
+        Ok(value["reply"].clone())
+    };
+    let bytes = || std::fs::read(home.join("state.bin"));
+    let start = bytes()?;
+    let ask = json!({"op":"browser_inspect","tool":"chrome","provider":"chatgpt.com","text":"warning","upload":false});
+    let mut observational = ask.clone();
+    observational["observation"] = json!(true);
+    assert!(send(observational)?.get("dlp_receipt").is_none());
+    let reply = send(ask.clone())?;
+    assert_eq!(reply["confirmation"],true);
+    let id = &reply["dlp_receipt"];
+    let confirm = json!({"op":"browser_confirm","tool":"chrome","delivery_id":id});
+    let cancel = json!({"op":"browser_cancelled","tool":"chrome","delivery_id":id});
+    let mut draft = json!({"op":"browser_submit","tool":"chrome","delivery_id":uuid::Uuid::new_v4(),
+        "provider":"chatgpt.com","upload":false,"text":"warning","approval_id":id,
+        "event":{"source":"browser","tool":"chrome","provider":"chatgpt.com"}});
+    assert!(send(draft.clone()).is_err());
+    let mut wrong = confirm.clone();
+    wrong["tool"] = json!("firefox");
+    assert_eq!(send(wrong)?["applied"],false);
+    assert_eq!(send(confirm.clone())?["applied"],true);
+    assert_eq!(send(confirm)?["applied"],false);
+    for (field, value) in [("upload",json!(true)),("text",json!("warning ")),("provider",json!("other.test"))] {
+        let mut changed = draft.clone();
+        changed[field] = value;
+        assert!(send(changed).is_err());
+    }
+    let result = send(draft.clone())?;
+    assert_eq!(result["action"],"observe");
+    assert_eq!(result["recording_required"],false);
+    assert!(send(draft.clone()).is_err());
+    assert_eq!(send(cancel)?["applied"], false);
+    let new_id = send(ask.clone())?["dlp_receipt"].clone();
+    assert_eq!(send(json!({"op":"browser_confirm","tool":"chrome","delivery_id":new_id}))?["applied"],true);
+    assert_eq!(send(json!({"op":"browser_cancelled","tool":"chrome","delivery_id":new_id}))?["applied"],true);
+    draft["approval_id"] = new_id;
+    assert!(send(draft.clone()).is_err());
+    let stale = send(ask)?["dlp_receipt"].clone();
+    assert_eq!(send(json!({"op":"browser_confirm","tool":"chrome","delivery_id":stale}))?["applied"],true);
+    assert_eq!(start, bytes()?);
+    let mut state = crate::Store::read_existing(&home)?.load()?;
+    let mut next = shadow::cached(&state)?;
+    next.revision += 1;
+    issue(&mut state, &key, &next, &signed(&key, &catalog_header()));
+    managed_commit(&home, &mut state)?;
+    assert!(broker::macos::prepare(&home)? == pin);
+    let status = send(json!({"op":"browser_policy","tool":"chrome"}))?;
+    assert_eq!(status["policy"]["revision"], next.revision);
+    draft["approval_id"] = stale;
+    assert!(send(draft).is_err());
+    assert!(crate::Store::read_existing(&home)?.load()?.shadow_queue.is_empty());
+    Ok(())
+}
+
+#[cfg(all(target_os = "macos", feature = "hybrid-channel", feature = "portable-proxy"))]
+#[test]
+fn managed_browser_block_is_attributed_only_after_commit() -> crate::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if crate::hybrid::PIN.is_none() { return Ok(()); }
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let key = authority();
+    let mut state = managed_warning(false, &key)?;
+    managed_commit(&home, &mut state)?;
+    let pin = broker::macos::prepare(&home)?;
+    let (peer, _client) = std::os::unix::net::UnixStream::pair()?;
+    let send = |body: &Value| -> crate::Result<Value> {
+        let frame = json!({"op":"browser_request","protocol":2,"body":STANDARD.encode(serde_json::to_vec(body)?)});
+        let ack = broker::macos::answer(&home, &peer, &frame)?;
+        let payload = STANDARD.decode(ack["signed"]["payload"].as_str().unwrap())?;
+        let decoded: Value = serde_json::from_slice(&payload)?;
+        Ok(decoded["reply"].clone())
+    };
+    let text = "refused draft é🚲";
+    let mut body = json!({"op":"browser_inspect","protocol":2,"tool":"firefox",
+        "expected_authority":broker::authority_hash(&pin)?,"challenge":STANDARD.encode([41u8;32]),
+        "provider":"chatgpt.com","text":text,"upload":false});
+    let bytes = || std::fs::read(home.join("state.bin"));
+    let initial = bytes()?;
+    let off = send(&body)?;
+    assert_eq!(off["action"], "block");
+    assert!(off.get("dlp_recorded").is_none());
+    assert_eq!(initial, bytes()?);
+
+    let load = || crate::Store::read_existing(&home)?.load();
+    let mut state = load()?;
+    let mut policy = shadow::cached(&state)?;
+    policy.revision += 1;
+    policy.config["dlp"]["journal"] = json!(true);
+    issue(&mut state, &key, &policy, &signed(&key, &catalog_header()));
+    managed_commit(&home, &mut state)?;
+    assert!(broker::macos::prepare(&home)? == pin);
+    let initial = bytes()?;
+    let mut observed = body.clone();
+    observed["observation"] = json!(true);
+    let passive = send(&observed)?;
+    assert_eq!(passive["action"], "block");
+    assert!(passive.get("dlp_recorded").is_none());
+    let mut forged = body.clone();
+    forged["dlp"] = json!([{"rule_id":"untrusted"}]);
+    assert!(send(&forged).is_err());
+    let reader = crate::Store::read_existing(&home)?;
+    assert!(send(&body).is_err());
+    drop(reader);
+    assert_ne!(unsafe { libc::geteuid() }, 0);
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o500))?;
+    let failed = send(&body);
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
+    assert!(failed.is_err());
+    assert_eq!(initial, bytes()?);
+
+    let denied = send(&body)?;
+    assert_eq!(denied["action"], "block");
+    assert_eq!(denied["dlp_recorded"], true);
+    assert!(denied.get("dlp_receipt").is_none() && denied.get("durable").is_none());
+    let committed = bytes()?;
+    assert_eq!(send(&body)?["id"], denied["id"]);
+    let query = json!({"op":"browser_receipt","protocol":2,"tool":"firefox",
+        "expected_authority":broker::authority_hash(&pin)?,"challenge":STANDARD.encode([42u8;32]),
+        "delivery_id":denied["id"]});
+    assert_eq!(send(&query)?["durable"], false);
+    assert_eq!(committed, bytes()?);
+    body["challenge"] = json!(STANDARD.encode([43u8;32]));
+    body["upload"] = json!(true);
+    let upload = send(&body)?;
+    assert_eq!(upload["dlp_recorded"], true);
+    assert_ne!(upload["id"], denied["id"]);
+    let saved = load()?;
+    assert_eq!(saved.shadow_queue.len(), 2);
+    assert_eq!(json!(saved.shadow_queue[0].id), denied["id"]);
+    for row in &saved.shadow_queue {
+        assert_eq!(row.tool, "firefox");
+        assert_eq!(row.action, "blocked");
+        assert_eq!(row.characters as usize, text.chars().count());
+        assert!(row.prompt.is_none() && row.files.is_empty());
+        assert_eq!(saved.browser_queue_owners[&row.id], format!("uid:{}", unsafe { libc::geteuid() }));
+        let trace = row.dlp.as_ref().unwrap();
+        assert_eq!(trace.delivery, "not_sent");
+        assert_eq!(trace.action, "block");
+        assert_eq!(trace.decisions[0].rule_id, "deny");
+        assert_eq!(trace.decisions[0].outcome, "blocked");
+        assert_eq!(trace.fingerprint, shadow::cached(&saved)?.config["dlp_fingerprint"]);
+    }
+    Ok(())
 }

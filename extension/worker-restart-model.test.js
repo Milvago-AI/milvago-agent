@@ -99,7 +99,7 @@ test('a closed tab, a stale entry and foreign session contents leave nothing',{t
  w=await started(b);
  assert.equal((await send(b,w,{prompt:'again',conversation_id:'thread-1'})).model,undefined,'closed tab');
  const at=Date.now();
- const base={tab:7,provider:'ai.example.invalid',model:'fixture-model-4',conversation_id:'thread-1'};
+ const base={tab:7,authority,provider:'ai.example.invalid',model:'fixture-model-4',conversation_id:'thread-1'};
  for(const [label,value] of [['stale',[{...base,at:at-31*60*1000}]],['future',[{...base,at:at+10*60*1000}]],['not a list',{7:{...base,at}}],
   ['long model',[{...base,model:'m'.repeat(513),at}]],['extra field',[{...base,at,decision:'allow'}]],['negative tab',[{...base,tab:-1,at}]],
   ['model object',[{...base,model:{toString:()=>'x'},at}]],['unknown session',[{...base,session:'admin',at}]],['other provider',[{...base,provider:'elsewhere.invalid',at}]]]){

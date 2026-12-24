@@ -83,13 +83,21 @@ function platformCandidates(index, hostname){
  return candidates;
 }
 // `waitPolicy` resolves to the current valid policy, refreshing it if needed, or to null.
-export function detectionRuntime(api,bridge,tool,getPolicy,waitPolicy=async()=>getPolicy(),pasteLabels=()=>[]){
+export function detectionRuntime(api,bridge,tool,getPolicy,waitPolicy=async()=>getPolicy(),pasteLabels=()=>[],authorityReader=()=>currentAuthority(api)){
  const A=globalThis.MilvagoAdapters;
  let catalog=factoryCatalog,revision=0,catalogState='missing',expires=0,registeredRevision=-1,excludedDomains=[];
  const DAY=86400000,validAuthority=value=>typeof value==='string'&&/^[0-9a-f]{64}$/.test(value);
- async function requireAuthority(expected){if(expected!==await currentAuthority(api)){await change(()=>{diagnostics.last_error='authority_changed';});throw new Error('browser authority changed');}}
+ async function requireAuthority(expected){if(expected!==await authorityReader()){await change(()=>{diagnostics.last_error='authority_changed';});throw new Error('browser authority changed');}}
  const emptyHealth=()=>({providers:{},candidates:{},start:null,end:null,revision:null,state:null});
  let health=emptyHealth(),outbox=[],diagnostics={dropped_batches:0,dropped_observations:0,last_error:null},catalogIdentity=null,serial=Promise.resolve();
+ let refreshTicket=null,replayTicket=null;
+ function noteAuthority(authority){
+  // A new observation can establish another context while an older native
+  // context reply is still in flight. It cannot be retired by that refresh.
+  if(!validAuthority(authority)){return;}
+  if(refreshTicket?.authority!==undefined&&refreshTicket.authority!==authority){refreshTicket=null;}
+  if(replayTicket?.authority!==undefined&&replayTicket.authority!==authority){replayTicket=null;}
+ }
  const requests=new Map();let ready=(async()=>{const s=await api.storage.local.get('detectorHealth');if(s.detectorHealth){
   health=s.detectorHealth.health;outbox=s.detectorHealth.outbox||[];diagnostics=s.detectorHealth.diagnostics||diagnostics;catalogIdentity=s.detectorHealth.catalogIdentity||null;
   if(health.revision==null||!validAuthority(health.authority)){if(Object.keys(health.providers||{}).length||Object.keys(health.candidates||{}).length){drop('legacy_unattributed',health);}health=emptyHealth();}
@@ -108,7 +116,7 @@ export function detectionRuntime(api,bridge,tool,getPolicy,waitPolicy=async()=>g
   if(health.start&&(health.authority!==authority||health.revision!==observedRevision||health.state!==observedState||at-Date.parse(health.start)>DAY||at<Date.parse(health.end))){seal();}
   const time=new Date(at).toISOString();if(!health.start){health.start=time;health.authority=authority;health.revision=observedRevision;health.state=observedState;}health.end=time;
  }
- async function count(id,key,observedRevision,observedState,authority){if(observedRevision===undefined){observedRevision=revision;}if(observedState===undefined){observedState=catalogState;}const at=Date.now();if(authority===undefined){authority=await currentAuthority(api);}return change(()=>{observe(at,observedRevision,observedState,authority);if(!health.providers[id]&&Object.keys(health.providers).length>=128){throw new Error('detector health providers full');}const row=health.providers[id]||={provider:id,navigations:0,prompts_network:0,prompts_dom:0,responses_dom:0,candidates:0};row[key]=Math.min(1e6,row[key]+1);});}
+ async function count(id,key,observedRevision,observedState,authority){if(observedRevision===undefined){observedRevision=revision;}if(observedState===undefined){observedState=catalogState;}const at=Date.now();if(authority===undefined){authority=await authorityReader();}return change(()=>{noteAuthority(authority);observe(at,observedRevision,observedState,authority);if(!health.providers[id]&&Object.keys(health.providers).length>=128){throw new Error('detector health providers full');}const row=health.providers[id]||={provider:id,navigations:0,prompts_network:0,prompts_dom:0,responses_dom:0,candidates:0};row[key]=Math.min(1e6,row[key]+1);});}
  const receiptID=value=>typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-58][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 
  function metadata(event){
@@ -171,15 +179,28 @@ export function detectionRuntime(api,bridge,tool,getPolicy,waitPolicy=async()=>g
  // therefore never an enabled service, and the filter below would silently drop
  // it on the first replay — precisely the silent failure this project spends its
  // time hunting.
- async function replay(){await pendingReady;const policy=getPolicy();if(!policy){return;}if(!policy.config.collection?.enabled){await fusion.clear();return;}await fusion.retain(entry=>entry.source==='presence'||policy.config.services?.some(service=>service.enabled&&service.domains.includes(entry.event.provider)));await fusion.flush();}
+ async function replay(checkCurrent=()=>{}){
+  const ticket={};replayTicket=ticket;
+  const checkReplay=()=>{checkCurrent();if(replayTicket!==ticket){throw new Error('Detection replay superseded');}};
+  await pendingReady;checkReplay();const policy=getPolicy();if(!policy){return;}
+  if(!policy.config.collection?.enabled){ticket.authority=null;await fusion.retain(()=>{checkReplay();return false;});return;}
+  const authority=await authorityReader(policy);checkReplay();ticket.authority=authority;noteAuthority(authority);checkReplay();
+  // A Safari enrollment change is permanent. A managed browser pin can
+  // be restored, so keep its queue bound to its original authority.
+  if(validAuthority(authority)){
+   await requireAuthority(authority);checkReplay();
+   if(tool==='safari'){await fusion.retain(entry=>{checkReplay();return entry.authority===authority;});}
+  }
+  checkReplay();await fusion.retain(entry=>{checkReplay();return entry.authority!==authority||entry.source==='presence'||policy.config.services?.some(service=>service.enabled&&service.domains.includes(entry.event.provider));});checkReplay();await fusion.flush();
+ }
  function schedule(){setTimeout(()=>{void replay().catch(()=>{});},3100);}
- async function prepareSubmit(event,sender,authority){if(authority===undefined){authority=await currentAuthority(api);}await requireAuthority(authority);await ready;await pendingReady;const id=A.resolve(sender.url)?.id;if(!id){throw new Error('Detection provider unavailable');}await count(id,'prompts_dom',revision,catalogState,authority);event.catalog_revision=revision;event.detector='dom';return fusion.prepare(event,senderIdentity(sender),authority);}
+ async function prepareSubmit(event,sender,authority){if(authority===undefined){authority=await authorityReader();}await requireAuthority(authority);await ready;await pendingReady;const id=A.resolve(sender.url)?.id;if(!id){throw new Error('Detection provider unavailable');}await count(id,'prompts_dom',revision,catalogState,authority);event.catalog_revision=revision;event.detector='dom';return fusion.prepare(event,senderIdentity(sender),authority);}
  async function confirmSubmit(delivery_id){await fusion.acknowledge(delivery_id);}
  function releaseSubmit(delivery_id){fusion.release(delivery_id);schedule();}
  async function candidate(domain,signals,authority){
   const policy=getPolicy();if(!policy?.config.discovery?.enabled||policy.config.discovery.ignored_domains?.includes(domain)||excludedDomains.includes(domain)){return;}
   if(!/^[a-z0-9.-]{1,253}$/.test(domain)||!domain.includes('.')||domain.endsWith('.local')||domain.endsWith('.internal')||/^[0-9.]+$/.test(domain)){return;}
-  const at=Date.now(),observedRevision=revision,observedState=catalogState;if(authority===undefined){authority=await currentAuthority(api);}return change(()=>{observe(at,observedRevision,observedState,authority);if(!health.candidates[domain]&&Object.keys(health.candidates).length>=128){return;}const row=health.candidates[domain]||={domain,signals:[],count:0};row.count=Math.min(1e6,row.count+1);row.signals=[...new Set([...row.signals,...signals])];});
+  const at=Date.now(),observedRevision=revision,observedState=catalogState;if(authority===undefined){authority=await authorityReader();}return change(()=>{noteAuthority(authority);observe(at,observedRevision,observedState,authority);if(!health.candidates[domain]&&Object.keys(health.candidates).length>=128){return;}const row=health.candidates[domain]||={domain,signals:[],count:0};row.count=Math.min(1e6,row.count+1);row.signals=[...new Set([...row.signals,...signals])];});
  }
  async function syncContentScripts(){
   if(api.scripting&&registeredRevision!==revision){
@@ -191,30 +212,45 @@ export function detectionRuntime(api,bridge,tool,getPolicy,waitPolicy=async()=>g
    if(ids.length){await api.scripting.unregisterContentScripts({ids});}
    const builtins=new Set(api.runtime.getManifest().content_scripts.flatMap(s=>s.matches));
    const matches=catalog?.providers.flatMap(p=>[...p.domains,...p.aliases].map(d=>'https://'+d+'/*')).filter(m=>!builtins.has(m))||[];
-   if(matches.length){await api.scripting.registerContentScripts([{id:'milvago-detection-catalog',matches,js:['adapters.js','capture.js'],runAt:'document_start',allFrames:false,persistAcrossSessions:false}]);}
-   registeredRevision=revision;for(const tab of await api.tabs.query({})){if(A.resolve(tab.url)){await api.scripting.executeScript({target:{tabId:tab.id},files:['adapters.js','capture.js']}).catch(()=>{});}}
+   if(matches.length){await api.scripting.registerContentScripts([{id:'milvago-detection-catalog',matches,js:tool==='safari'?['adapters.js','safari-capture.js']:['adapters.js','capture.js'],runAt:'document_start',allFrames:false,persistAcrossSessions:false}]);}
+   registeredRevision=revision;for(const tab of await api.tabs.query({})){if(A.resolve(tab.url)){await api.scripting.executeScript({target:{tabId:tab.id},files:tool==='safari'?['adapters.js','safari-capture.js']:['adapters.js','capture.js']}).catch(()=>{});}}
    try{await api.storage.session?.set({detectionScripts:revision});}catch{/* unavailable: the next start injects again */}
   }
  }
  async function refresh(){
-  const authority=await currentAuthority(api),answer=await bridge({op:'catalog',tool,authority});await ready;await requireAuthority(authority);
+  const ticket={};refreshTicket=ticket;
+  const checkRefresh=()=>{if(refreshTicket!==ticket){throw new Error('Catalog refresh superseded');}};
+  const authority=await authorityReader();checkRefresh();ticket.authority=authority;
+  const answer=await bridge({op:'catalog',tool,authority});await ready;checkRefresh();await requireAuthority(authority);checkRefresh();
   // This package only looks at the providers it bundles: a larger catalogue
   // — published on the instance or imported from the publisher — loses what it
   // adds here, otherwise `registerContentScripts` would inject capture on sites
   // this edition has neither selectors nor qualification for.
   const served=narrowCatalog(answer.catalog),nextCatalog=served||factoryCatalog,nextRevision=answer.revision||0;
   const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(nextCatalog))))).map(v=>v.toString(16).padStart(2,'0')).join('');
-  await change(()=>{if(catalogIdentity?.authority===authority&&catalogIdentity.revision===nextRevision&&catalogIdentity.hash!==hash){throw new Error('catalog changed at identical revision');}catalogIdentity={revision:nextRevision,hash,authority};});
+  checkRefresh();await requireAuthority(authority);checkRefresh();
+  await change(()=>{checkRefresh();if(catalogIdentity?.authority===authority&&catalogIdentity.revision===nextRevision&&catalogIdentity.hash!==hash){throw new Error('catalog changed at identical revision');}
+   if(tool==='safari'&&validAuthority(authority)){
+    if(health.start&&health.authority!==authority){drop('health_authority_changed',health);health=emptyHealth();}
+    outbox=outbox.filter(batch=>{if(batch.authority!==authority){drop('health_authority_changed',batch);return false;}return true;});
+   }
+   catalogIdentity={revision:nextRevision,hash,authority};
+  });checkRefresh();
   catalog=nextCatalog;revision=nextRevision;catalogState=answer.catalog_state||'missing';excludedDomains=answer.excluded_domains||[];expires=Date.parse(answer.expires_at)||0;A.applyCatalog(served);
-  await syncContentScripts();
-  await change(()=>{
+  await syncContentScripts();checkRefresh();await requireAuthority(authority);checkRefresh();
+  await change(()=>{checkRefresh();
    if(!getPolicy()?.config.discovery?.enabled){health.candidates={};outbox=outbox.filter(batch=>{if(batch.candidates?.length){drop('candidate_consent_withdrawn',batch);return false;}return true;});}
    const now=Date.now();if(health.start&&(Date.parse(health.start)<now-30*DAY||Date.parse(health.end)>now+60000)){drop('invalid_observation_window',health);health=emptyHealth();}outbox=outbox.filter(batch=>{if(Date.parse(batch.window_start)<now-30*DAY||Date.parse(batch.window_end)>now+60000){drop('invalid_observation_window',batch);return false;}return true;});
    if(!health.start){observe(now,revision,catalogState,authority);}
    if(outbox.length<64){seal();}
   });
-  await replay();
-  for(const stored of outbox){if(stored.authority!==await currentAuthority(api)){await change(()=>{diagnostics.last_error='health_authority_changed';});continue;}const {authority,...batch}=stored;const result=await bridge({op:'detector_health',tool,batch,authority});if(result.accepted_health_ids?.includes(batch.id)){await change(()=>{outbox=outbox.filter(b=>b.id!==batch.id);});}else {break;}}
+  checkRefresh();await replay(checkRefresh);checkRefresh();
+  for(const stored of outbox){
+   checkRefresh();const current=await authorityReader();checkRefresh();
+   if(stored.authority!==current){await change(()=>{checkRefresh();diagnostics.last_error='health_authority_changed';});continue;}
+   const {authority,...batch}=stored;const result=await bridge({op:'detector_health',tool,batch,authority});checkRefresh();
+   if(result.accepted_health_ids?.includes(batch.id)){await change(()=>{checkRefresh();outbox=outbox.filter(b=>b.id!==batch.id);});}else {break;}
+  }
  }
  // What the last observed request of a tab said about itself. Model, effort and
  // conversation identifier are attributes of the exchange, not content: attaching them
@@ -229,18 +265,20 @@ export function detectionRuntime(api,bridge,tool,getPolicy,waitPolicy=async()=>g
  const seenStore=api.storage?.session,SEEN_FIELDS=['model','effort','conversation_id'];
  const seenValid=e=>!!e&&typeof e==='object'&&Number.isSafeInteger(e.tab)&&e.tab>=0&&typeof e.provider==='string'&&e.provider.length<=253
   &&typeof e.at==='number'&&e.at<=Date.now()+60000&&Date.now()-e.at<=TAB_TTL&&(e.session===undefined||SESSIONS.includes(e.session))
-  &&SEEN_FIELDS.every(k=>e[k]===undefined||(typeof e[k]==='string'&&e[k].length<=512))&&Object.keys(e).every(k=>['tab','provider','at','session',...SEEN_FIELDS].includes(k));
+  &&(e.authority===undefined||e.authority===null||validAuthority(e.authority))
+  &&SEEN_FIELDS.every(k=>e[k]===undefined||(typeof e[k]==='string'&&e[k].length<=512))&&Object.keys(e).every(k=>['tab','authority','provider','at','session',...SEEN_FIELDS].includes(k));
  // Read on first use, not at start: a worker woken for anything else touches no session state.
  let seenLoad;const seenReady=()=>seenLoad||=(async()=>{try{const stored=(await seenStore?.get('detectionSeen'))?.detectionSeen;
   if(Array.isArray(stored)){for(const {tab,...entry} of stored.slice(-TABS).filter(seenValid)){seenByTab.set(tab,{...entry,restored:true});}}}catch{/* unavailable: this worker's memory only */}})();
  let seenSaving=Promise.resolve();
  function saveSeen(){if(seenStore){seenSaving=seenSaving.then(()=>seenStore.set({detectionSeen:[...seenByTab].map(([tab,entry])=>({tab,...Object.fromEntries(Object.entries(entry).filter(([key,value])=>value!==undefined&&key!=='restored'))}))})).catch(()=>{});}}
  try{api.tabs?.onRemoved?.addListener(tabId=>{void seenReady().then(()=>{if(seenByTab.delete(tabId)){saveSeen();}});});}catch{/* no tab events: entries expire */}
- function remember(tabId,provider,hit){
+ function remember(tabId,provider,hit,authority){
   if(typeof tabId!=='number'||tabId<0){return;}
   if(!hit.model&&!hit.effort&&!hit.conversation_id&&!hit.session){return;}
+  noteAuthority(authority);
   const held=seenByTab.get(tabId);
-  const entry=held&&held.provider===provider?held:{provider};
+  const entry=held&&held.provider===provider&&(held.authority??null)===authority?held:{provider,authority};
   if(hit.session){entry.session=hit.session;}
   // Model and effort describe the same request and are replaced together, never
   // merged: a mode change can name a model without naming an effort, and keeping the
@@ -257,19 +295,20 @@ export function detectionRuntime(api,bridge,tool,getPolicy,waitPolicy=async()=>g
   while(seenByTab.size>TABS){seenByTab.delete(seenByTab.keys().next().value);}
   saveSeen();
  }
- function recall(tabId,provider){
+ function recall(tabId,provider,authority){
   const entry=seenByTab.get(tabId);
-  if(!entry||entry.provider!==provider){return null;}
+  if(!entry||entry.provider!==provider||(entry.authority??null)!==authority){return null;}
   if(Date.now()-entry.at>TAB_TTL){seenByTab.delete(tabId);return null;}
   return entry;
  }
 
 
- async function dom(event,sender,input){
+ async function dom(event,sender,input,expectedAuthority){
   await ready;await pendingReady;await seenReady();const id=A.resolve(sender.url)?.id;if(!id){return {ok:false};}
-  const seen=recall(sender.tab?.id,event.provider);
+  const authority=expectedAuthority===undefined?await authorityReader():expectedAuthority;
+  if(expectedAuthority!==undefined){await requireAuthority(authority);}
+  const seen=recall(sender.tab?.id,event.provider,authority);
   enrichResponse(event,seen?.restored&&!(event.conversation_id&&event.conversation_id===seen.conversation_id)?null:seen);
-  const authority=await currentAuthority(api);
   await count(id,metricFor(event.kind),revision,catalogState,authority);
   event.catalog_revision=revision;
   const digest=typeof input?.fingerprint==='string'&&/^[0-9a-f]{64}$/.test(input.fingerprint)?input.fingerprint:null;
@@ -308,15 +347,15 @@ export function detectionRuntime(api,bridge,tool,getPolicy,waitPolicy=async()=>g
   await seenReady();const policy=getPolicy(),provider=hit.provider;
   if(policy?.revision!==entry.policyRevision||!policy.config.collection.enabled||!policy.config.services.some(s=>s.enabled&&s.domains.includes(provider.domains[0]))){return;}
   // No prompt in it: only what it names is kept for the exchange (`observeRequest`).
-  if(hit.silent){remember(entry.details.tabId,provider.domains[0],hit);return;}
+  if(hit.silent){remember(entry.details.tabId,provider.domains[0],hit,authority);return;}
   await count(provider.id,'prompts_network',entry.catalogRevision,entry.catalogState,authority);
   const event=networkEvent(hit,provider,policy,entry);
   // A follow-up message may name no model while its conversation did (claude.ai's next prompt, a session
   // opening sent just before its message; real campaign 0.7.8): it is the request's own exchange, so the
   // model its conversation last named holds, never one from another conversation or a stale one.
-  if(!hit.model){const seen=recall(entry.details.tabId,provider.domains[0]);if(seen?.model&&(hit.conversation_id?seen.conversation_id===hit.conversation_id:!seen.restored&&Date.now()-seen.at<=SAME_EXCHANGE_MS)){event.model=seen.model;if(seen.effort&&!hit.effort){event.effort=seen.effort;}}}
+  if(!hit.model){const seen=recall(entry.details.tabId,provider.domains[0],authority);if(seen?.model&&(hit.conversation_id?seen.conversation_id===hit.conversation_id:!seen.restored&&Date.now()-seen.at<=SAME_EXCHANGE_MS)){event.model=seen.model;if(seen.effort&&!hit.effort){event.effort=seen.effort;}}}
   // The exchange named itself; the response of this tab will carry it too.
-  remember(entry.details.tabId,provider.domains[0],hit);
+  remember(entry.details.tabId,provider.domains[0],hit,authority);
   // Taken even when the send's own record absorbs this one, never left for a later prompt.
   const labels=pasteLabels(entry.details,provider.id);
   if(await resumeNetworkReceipt(event,hit,entry,provider,labels.length>0)){return;}
@@ -347,6 +386,9 @@ export function detectionRuntime(api,bridge,tool,getPolicy,waitPolicy=async()=>g
   // read: a visit made while the worker is still fetching its first policy (browser
   // start, extension update) used to be dropped here without a trace.
   if(details.type==='main_frame'){presence(details);}
+  // Safari has no qualified request-body custody on this transport. Presence
+  // stays active without requesting unsupported requestBody information.
+  if(tool==='safari'){return;}
   const policy=getPolicy();if(!collecting(policy)){return;}
   if(!['POST','PUT'].includes(details.method)){return;}
   if(expires&&expires<=Date.now()){catalog=factoryCatalog;revision=0;catalogState='stale';A.applyCatalog(null);}
@@ -359,8 +401,8 @@ export function detectionRuntime(api,bridge,tool,getPolicy,waitPolicy=async()=>g
    return {candidate:u.hostname,signals:await candidateSignals(details,catalog)};
   })();
   if(requests.size>=128){gotHeaders(null);}
-  else {requests.set(details.requestId,{work,headers:gotHeaders,details:{tabId:details.tabId,documentId:details.documentId,frameId:details.frameId},policyRevision:policy.revision,catalogRevision:revision,catalogState,authority:currentAuthority(api).then(value=>({value}),()=>({failed:true}))});}
- },{urls:['<all_urls>']},['requestBody']);
+  else {requests.set(details.requestId,{work,headers:gotHeaders,details:{tabId:details.tabId,documentId:details.documentId,frameId:details.frameId},policyRevision:policy.revision,catalogRevision:revision,catalogState,authority:authorityReader(policy).then(value=>({value}),()=>({failed:true}))});}
+ },{urls:['<all_urls>']},tool==='safari'?[]:['requestBody']);
  api.webRequest?.onHeadersReceived?.addListener(details=>{
   const entry=requests.get(details.requestId);if(!entry){return;}
   // Request headers always precede the response: a request that showed none never will.
@@ -467,7 +509,7 @@ export function detectionRuntime(api,bridge,tool,getPolicy,waitPolicy=async()=>g
    // itself — that is what `replay` re-reads so it does not discard it.
    // Authority is only read here, for admission: a reload within the half-hour
    // is filtered out earlier without paying for the managed-storage read.
-   const authority=await currentAuthority(api);
+   const authority=await authorityReader(policy);
    const event={provider:match.provider,source:'browser',tool,kind:'navigation',action:blocked?'blocked':'observed',characters:0,characters_known:true,labels:[],detector:'presence',policy_revision:policy.revision,catalog_revision:revision};
    await fusion.add(event,eventIdentity,null,'presence',false,authority);
    await rememberPresence(kept,windowKey,now);

@@ -187,3 +187,67 @@ test('an ordinary install does not reload anything', async () => {
   assert.deepEqual(state.reloaded, []);
   delete globalThis.chrome;
 });
+
+test('native v5 refresh replaces the emergency rules with organization rules and seals on invalid renewal',async()=>{
+ const policy={...signedPolicy(14),version:5,issued_at:new Date(Date.now()-1000).toISOString(),
+  expires_at:new Date(Date.now()+80000).toISOString(),signed_expires_at:new Date(Date.now()+600000).toISOString()};
+ policy.config.dlp_control={enabled:false,journal:true,fingerprint:'a'.repeat(64)};
+ const state=environment({answer:m=>m.op==='policy_v3'?{ok:true,online:true,policy:structuredClone(policy)}:{ok:true}});
+ try{
+  await import('./background.js?case=hybrid-lease');
+  await settle();
+  assert.equal(state.stored.status.connected,true);
+  assert.equal(state.stored.status.revision,14);
+  assert.equal(sealed(state.rules),false);
+  assert.ok(state.rules.some(r=>r.action.type==='block'&&r.condition.requestDomains.includes('chatgpt.com')));
+  policy.signed_expires_at=new Date(0).toISOString();
+  await state.alarm({name:'policy'});
+  await settle();
+  assert.equal(state.stored.status.connected,false);
+  assert.ok(sealed(state.rules));
+  assert.ok(!('policy' in state.stored));
+ }finally{delete globalThis.chrome;}
+});
+
+test('the offline v5 lease cannot extend a proof, a fresh proof restores the same revision',async t=>{
+ const deadline=Date.UTC(2030,0,1);
+ let now=deadline-45000;
+ t.mock.method(Date,'now',()=>now);
+ const iso=ms=>new Date(ms).toISOString();
+ const policy={...signedPolicy(14),version:5,issued_at:iso(deadline-900000),
+  expires_at:iso(now+90000),signed_expires_at:iso(deadline)};
+ policy.config.dlp_control={enabled:false,journal:true,fingerprint:'a'.repeat(64)};
+ let online=false;
+ const state=environment({answer:m=>m.op==='policy_v3'?{ok:true,online,policy:structuredClone(policy)}:{ok:true}});
+ try{
+  await import('./background.js?case=offline-signed-deadline');
+  await settle();
+  assert.equal(state.stored.status.connected,true);
+  assert.equal(state.stored.status.online,false);
+  assert.equal(state.stored.status.expires_at,iso(deadline));
+  assert.equal(sealed(state.rules),false);
+  // A new local lease still carries the old server deadline.
+  now=deadline;
+  policy.expires_at=iso(now+90000);
+  await state.alarm({name:'policy'});
+  await settle();
+  assert.deepEqual(state.stored.status,{connected:false});
+  assert.ok(sealed(state.rules));
+  assert.ok(state.rules.some(r=>r.action.type==='block'&&r.condition.requestDomains?.includes('claude.ai')));
+  now+=1000;
+  online=true;
+  policy.issued_at=iso(now);
+  policy.signed_expires_at=iso(now+900000);
+  policy.expires_at=iso(now+90000);
+  await state.alarm({name:'policy'});
+  await settle();
+  assert.equal(state.stored.status.connected,true);
+  assert.equal(state.stored.status.online,true);
+  assert.equal(state.stored.status.revision,14);
+  assert.equal(state.stored.status.expires_at,policy.expires_at);
+  assert.equal(sealed(state.rules),false);
+  assert.ok(state.rules.some(r=>r.action.type==='block'&&r.condition.requestDomains?.includes('chatgpt.com')));
+  assert.ok(!('policy' in state.stored));
+  assert.ok(!state.reads.includes('policy'));
+ }finally{delete globalThis.chrome;}
+});

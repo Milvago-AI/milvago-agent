@@ -121,7 +121,7 @@ fn native_systemd_bootstrap() {
         edition,
         platform: "linux".into(),
         version: env!("CARGO_PKG_VERSION").into(),
-        expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        expires_at: milvago_browser_agent::Timestamp::now() + time::Duration::hours(1),
     };
     let use_installer =
         std::env::var("MILVAGO_DISCOVERY_BOOTSTRAP_INSTALLER").as_deref() == Ok("1");

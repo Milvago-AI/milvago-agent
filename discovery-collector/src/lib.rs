@@ -10,6 +10,7 @@ pub mod guest;
 pub mod guest_http;
 pub mod host;
 pub mod http;
+mod http_transport;
 pub mod installation;
 pub mod network;
 pub mod pipe;

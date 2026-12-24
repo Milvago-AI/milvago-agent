@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {webcrypto} from 'node:crypto';
 import {JSDOM} from 'jsdom';
+import fileListUtils from 'jsdom/lib/generated/idl/utils.js';
 import {eventForPolicy} from './policy.js';
 globalThis.browser={runtime:{id:'synthetic-extension',onMessage:{addListener(){},removeListener(){}}},storage:{local:{get:async()=>({}),set:async()=>{}}}};
 await import('./adapters.js');await import('./capture.js');
@@ -29,11 +30,12 @@ test('a refused file is recorded as blocked, with its name, and the notice says 
  try{
   await new Promise(r=>setImmediate(r));
   const input=p.doc.querySelector('input[type="file"]'),file=new p.dom.window.File(['x'],'synthetic-report.pdf');
-  Object.defineProperty(input,'files',{value:[file]});
+  fileListUtils.implForWrapper(input.files).push(fileListUtils.implForWrapper(file));
   await p.controller.upload({type:'change',target:input,isTrusted:true,preventDefault(){},stopImmediatePropagation(){}});
   for(let i=0;i<20;i++){await new Promise(r=>setTimeout(r,0));}
   const blocked=p.events.filter(e=>e.action==='blocked');
   assert.equal(blocked.length,1);
+  assert.equal(input.files.length,0);
   assert.deepEqual([blocked[0].kind,blocked[0].decision_reason,blocked[0].files],['prompt','upload_blocked',['synthetic-report.pdf']]);
   assert.ok(p.notices.some(text=>text.includes('Fichier refusé')),p.notices.join(' | '));
  }finally{p.close();}
@@ -67,7 +69,7 @@ test('a DLP upload refusal already journaled by the broker is not duplicated by 
  const p=page(()=>({ok:true,action:'block',text:'',labels:[],dlp_recorded:true,reason:'Synthetic DLP rule'}));
  try{
   await new Promise(r=>setImmediate(r));
-  const input=p.doc.querySelector('input[type="file"]');Object.defineProperty(input,'files',{value:[new p.dom.window.File(['x'],'synthetic.pdf')]});
+  const input=p.doc.querySelector('input[type="file"]');fileListUtils.implForWrapper(input.files).push(fileListUtils.implForWrapper(new p.dom.window.File(['x'],'synthetic.pdf')));
   await p.controller.upload({type:'change',target:input,isTrusted:true,preventDefault(){},stopImmediatePropagation(){}});
   await new Promise(r=>setImmediate(r));assert.equal(p.events.filter(e=>e.action==='blocked').length,0);
   assert.ok(p.notices.some(text=>text.includes('Fichier refusé')));

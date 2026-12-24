@@ -17,6 +17,17 @@ node ../scripts/verify-community-package.mjs
 public key that fixes its extension ID, the Firefox one carries its Gecko identity and update
 channel. Never edit the generated directories; change the sources and rebuild.
 
+## Drafts outside the catalogue
+
+With dedicated DLP enabled, the network guard rejects a readable JSON
+request on an uncatalogued private route when a top-level `input`,
+`prompt` or `messages` field contains a string, object or array.
+The existing multi-field heuristic still applies. A pending form
+approval cannot authorize these requests. When collection is enabled,
+the guard records the refusal separately without the draft text.
+Other traffic can still pass, including status messages and opaque
+requests outside the catalogue. This check provides partial coverage.
+
 ## Coverage in this edition
 
 - **Capture** on ChatGPT and Claude: the package carries the adapters, catalogue entries and

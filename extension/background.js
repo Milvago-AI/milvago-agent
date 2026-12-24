@@ -1,6 +1,6 @@
 import {broker,challenge,currentAuthority} from './broker.js';
 import {detectionRuntime} from './detection-runtime.js';
-import {trustedProvider,networkRules,validPolicy,eventForPolicy,detectTool} from './policy.js';
+import {trustedProvider,networkRules,validPolicy,browserLease,eventForPolicy,detectTool} from './policy.js';
 import {apiHosts,hostOf,networkPlatform,ownedPlatform,requestDecision,requestModel,modelDecision,contentControl,ruleFor,exactTextDigest,textDigest,lineParts,PART_LINES,bytesDigest,promptShaped} from './model-access.js';
 import {wireFacts,headerModel,headerModelScope,headerModelProvider,sessionBeacon,beaconHeaders} from './detection.js';
 import {modelObservation,keptWhenSealed,blockedTab} from './model-rules.js';
@@ -80,15 +80,15 @@ const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-58][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f
 const confirmedReceipts=new Map(),pendingConfirmations=new Map();
 function confirmationContext(entry,sender){return entry&&entry.expires>Date.now()&&entry.tabId===sender.tab.id&&entry.revision===policy.revision&&entry.binding===bindingFor(policy)&&sameDocument(entry,sender.documentId,sender.frameId,sender.url);}
 function rememberPendingConfirmation(reply,sender){
- if(reply?.confirmation!==true)return;
- if(!UUID.test(reply.dlp_receipt||''))throw new Error('confirmation receipt absent');
- const now=Date.now();for(const [id,value] of pendingConfirmations){if(value.expires<=now)pendingConfirmations.delete(id);}
- if(pendingConfirmations.size>=256)pendingConfirmations.delete(pendingConfirmations.keys().next().value);
+ if(reply?.confirmation!==true){return;}
+ if(!UUID.test(reply.dlp_receipt||'')){throw new Error('confirmation receipt absent');}
+ const now=Date.now();for(const [id,value] of pendingConfirmations){if(value.expires<=now){pendingConfirmations.delete(id);}}
+ if(pendingConfirmations.size>=256){pendingConfirmations.delete(pendingConfirmations.keys().next().value);}
  pendingConfirmations.set(reply.dlp_receipt,{tabId:sender.tab.id,...documentOf(sender),revision:policy.revision,binding:bindingFor(policy),expires:now+REVIEW_MS});
 }
 function rememberConfirmation(receipt,sender){
- const now=Date.now();for(const [id,value] of confirmedReceipts){if(value.expires<=now)confirmedReceipts.delete(id);}
- if(confirmedReceipts.size>=256)confirmedReceipts.delete(confirmedReceipts.keys().next().value);
+ const now=Date.now();for(const [id,value] of confirmedReceipts){if(value.expires<=now){confirmedReceipts.delete(id);}}
+ if(confirmedReceipts.size>=256){confirmedReceipts.delete(confirmedReceipts.keys().next().value);}
  confirmedReceipts.set(receipt,{tabId:sender.tab.id,...documentOf(sender),revision:policy.revision,binding:bindingFor(policy),expires:now+REVIEW_MS});
 }
 // A picked file: the SHA-256 of its name, computed in the page, and its size.
@@ -104,7 +104,7 @@ function storedApproval(e,now){
  if(typeof e.documentId==='string'&&e.documentId.length<=128){place={documentId:e.documentId};}
  else if(Number.isSafeInteger(e.frameId)&&e.frameId>=0&&typeof e.origin==='string'&&e.origin.length<=2048){place={frameId:e.frameId,origin:e.origin};}
  if(!place){return null;}
- const confirmations=e.confirmations;if(confirmations!==undefined&&(e.kind!=='paste'||!pending||!Array.isArray(confirmations)||confirmations.length>32||!confirmations.every(id=>typeof id==='string'&&UUID.test(id))))return null;
+ const confirmations=e.confirmations;if(confirmations!==undefined&&(e.kind!=='paste'||!pending||!Array.isArray(confirmations)||confirmations.length>32||!confirmations.every(id=>typeof id==='string'&&UUID.test(id)))){return null;}
  let body=null;
  if(e.kind==='file'){body=validFile(e)?{name:e.name,size:e.size}:null;}
  else if((e.digest===null||DIGEST.test(e.digest))&&Number.isSafeInteger(e.bytes)&&e.bytes>=0){
@@ -126,7 +126,7 @@ function restoreApprovals(stored){
 function samePolicyIdentity(left,right){return !!bindingFor(left)&&bindingFor(left)===bindingFor(right);}
 function policyUnchanged(expected){return authorized()&&samePolicyIdentity(expected,policy);}
 function approve(sender,platform,fields,kind='send',expected=policy){
- if(!policyUnchanged(expected))return false;
+ if(!policyUnchanged(expected)){return false;}
  const tabId=sender?.tab?.id;if(typeof tabId!=='number'||tabId<0||typeof platform!=='string'||!Number.isSafeInteger(expected?.revision)){return false;}
  if(!approvals.has(tabId)&&approvals.size>=APPROVAL_TABS){approvals.delete(approvals.keys().next().value);}
  const now=Date.now(),kept=(approvals.get(tabId)||[]).filter(e=>e.expires>now&&(kind!=='send'||e.kind!=='send'));
@@ -166,7 +166,7 @@ function confirmPaste(message,sender){
  const list=approvals.get(tabId)||[],entry=list.find(e=>e.pending===message.token&&e.expires>now&&e.binding===bindingFor(policy)&&sameDocument(e,sender.documentId,sender.frameId,sender.url));
  if(!entry){return {ok:false};}
  if(entry.confirmations?.some(id=>{const ack=confirmedReceipts.get(id);return !ack||ack.expires<=now||ack.tabId!==tabId||ack.revision!==policy.revision||ack.binding!==bindingFor(policy)||!sameDocument(ack,sender.documentId,sender.frameId,sender.url);})){return {ok:false};}
- for(const id of entry.confirmations||[])confirmedReceipts.delete(id);delete entry.confirmations;
+ for(const id of entry.confirmations||[]){confirmedReceipts.delete(id);}delete entry.confirmations;
  delete entry.pending;entry.expires=now+PASTE_APPROVAL_MS;store(tabId,list);
  return {ok:true};
 }
@@ -318,12 +318,14 @@ function notifyBlock(details,decision){
  if(decision.quiet){return;}
  // A DOM record still waiting for this request is a new send of the person, never the page's retry: folding it
  // left that record "observed" for a send that was refused.
- const own=PROMPT_REASONS.includes(decision.reason)&&details.tabId>=0&&(entry=>!!entry&&(entry.requestId===undefined||entry.requestId===details.requestId))(submitFor(details,decision.platform_id));
+ // A refusal outside the catalogue must not consume an unrelated draft.
+ const canPair=!decision.unattributed&&PROMPT_REASONS.includes(decision.reason)&&details.tabId>=0;
+ const own=canPair&&(entry=>!!entry&&(entry.requestId===undefined||entry.requestId===details.requestId))(submitFor(details,decision.platform_id));
  if(repeated(details,decision,own)&&!own){return;}
  // A held page is replaced by its destination or the notice page: no notice in a page that is gone.
  if(details.tabId>=0&&!decision.page){void api.tabs?.sendMessage(details.tabId,{type:'model-blocked',model:decision.model,reason:decision.reason,revision:decision.revision}).catch(()=>{});}
  // Taken even with collection off: the record only marks a send of the person, whose next refusal must not be folded.
- const sent=PROMPT_REASONS.includes(decision.reason)&&details.tabId>=0?takeSubmit(details,decision.platform_id):null;
+ const sent=canPair?takeSubmit(details,decision.platform_id):null;
  if(!policy||!validPolicy(policy)||!policy.config.collection.enabled){return;}
  // A held service is a visit, blocked or redirected, never a prompt nobody sent.
  const visit=!!decision.page,action=decision.reason==='service_redirected'?'redirected':'blocked';
@@ -431,6 +433,9 @@ function requestInputs(details,platform){
 }
 // Keep the body verdict until the headers guard checks the same request.
 function queueDecision(details,platform,decision){
+ // Firefox also labels an empty CORS preflight as XHR. It has no model
+ // or JSON body to retain. The headers handler still rechecks the policy.
+ if(details.method==='OPTIONS'&&!details.requestBody){return {};}
  if(platform&&(ruleFor(policy,platform.id)||contentControl(policy))&&(details.type==='xmlhttprequest'||['POST','PUT'].includes(details.method))){
   if(decisions.size>=64){return cancel(details,{platform_id:platform.id,provider:platform.domain,reason:'control_unavailable',revision:policy?.revision});}
   const model=requestModel(details,platform.id),route=decision?.platform_id===platform.id?decision.route||null:null;
@@ -601,12 +606,13 @@ async function updatePolicy(run){
  const live=()=>{if(run!==generation){throw new Error('refresh superseded');}};
  // The browser travels with the poll so the agent knows which extensions are still
  // running: a user who disables one must not simply vanish from the console.
- const guardedAnswer=await guarded('browser_policy',{tool},{op:'policy_v3',tool});live();adopt(guardedAnswer);if(!guardedAnswer.legacy&&(mode==='blocked'||guardedAnswer.mode==='blocked')){throw new Error('Broker blocked');}const answer=guardedAnswer.legacy?guardedAnswer.reply:{ok:true,online:guardedAnswer.reply.online,policy:guardedAnswer.reply.policy};if(![2,3,4].includes(answer.policy?.version)||!validPolicy(answer.policy)){throw new Error('Invalid policy');}
+ const guardedAnswer=await guarded('browser_policy',{tool},{op:'policy_v3',tool});live();adopt(guardedAnswer);if(!guardedAnswer.legacy&&(mode==='blocked'||guardedAnswer.mode==='blocked')){throw new Error('Broker blocked');}const answer=guardedAnswer.legacy?guardedAnswer.reply:{ok:true,online:guardedAnswer.reply.online,policy:guardedAnswer.reply.policy};if(![2,3,4,5].includes(answer.policy?.version)||!validPolicy(answer.policy)){throw new Error('Invalid policy');}
  const previousPolicy=policy;
+ const leased=browserLease(answer.policy);
  // Bind custody to the authenticated installation and the entire enforcement
  // configuration. Numeric revisions alone can coincide across installations.
- policyBindings.set(answer.policy,exactTextDigest(JSON.stringify([guardedAnswer.authority,answer.policy.version,answer.policy.revision,answer.policy.config])));
- policy=answer.policy;transientFailures=0;
+ policyBindings.set(leased,exactTextDigest(JSON.stringify([guardedAnswer.authority,answer.policy.version,answer.policy.revision,answer.policy.config])));
+ policy=leased;transientFailures=0;
  // Every approval was inspected under the revision it names: none survives a new one.
  if(previousPolicy&&!samePolicyIdentity(previousPolicy,policy)){approvals.clear();pendingConfirmations.clear();confirmedReceipts.clear();persist();}
  await within(detection.refresh(),CATALOG_MS).catch(()=>{});live();
@@ -644,8 +650,34 @@ async function handleRefreshFailure(error){
 // Bounded: a refresh that stalls counts as failed (sealed), and the next alarm retries.
 async function refresh(){if(refreshing){return refreshing;}const run=++generation;const current=within(updatePolicy(run),REFRESH_MS).catch(error=>{if(run===generation){generation++;}return within(handleRefreshFailure(error),REFRESH_MS).catch(()=>{});}).finally(()=>{if(refreshing===current){refreshing=null;}endBoot();});refreshing=current;return current;}
 async function currentPolicy(){if(!(performance.now()-refreshedAt<REUSE_MS&&authorized())){await refresh();}if(!authorized()){throw new Error('Policy unavailable');}return policy;}
-api.runtime.onInstalled.addListener(details=>{api.alarms.create('policy',{periodInMinutes:0.5});void (async()=>{await refresh();if(details?.reason==='update'){await reloadCovered(()=>true);}})();});
-api.runtime.onStartup.addListener(()=>{api.alarms.create('policy',{periodInMinutes:0.5});void refresh();});
+// Firefox can reopen an updated XPI with the previous version's dynamic
+// rules after an interrupted shutdown. Reload once on the next browser
+// start. An ordinary background wake must never reload the extension.
+let startupChecked=false;
+async function restartUpdatedFirefox(){
+ if(tool!=='firefox'||startupChecked){return;}
+ startupChecked=true;
+ try{
+  const {firefox_restart:pending}=await api.storage.local.get('firefox_restart');
+  if(pending!==true){return;}
+  // Consume the marker before reload, including when a reload fires onInstalled.
+  await api.storage.local.remove('firefox_restart');
+  await api.runtime.reload();
+ }catch{/* Leave the regular policy refresh and its fail-closed handling in place. */}
+}
+api.runtime.onInstalled.addListener(async details=>{
+ api.alarms.create('policy',{periodInMinutes:0.5});
+ if(tool==='firefox'&&details?.reason==='update'&&details.previousVersion&&details.previousVersion!==api.runtime.getManifest().version){
+  try{await api.storage.local.set({firefox_restart:true});}catch{/* Refresh independently of local storage. */}
+ }
+ await refresh();
+ if(details?.reason==='update'){await reloadCovered(()=>true);}
+});
+api.runtime.onStartup.addListener(()=>{
+ api.alarms.create('policy',{periodInMinutes:0.5});
+ void refresh();
+ return restartUpdatedFirefox();
+});
 api.alarms.onAlarm.addListener(alarm=>{if(alarm.name==='policy'){void refresh();}});
 // A single-page app moves to a blocked path with pushState, which no request rule sees.
 // Chrome replaces the page with its error page when the reload is blocked. Firefox
@@ -666,7 +698,7 @@ async function inspectMessage(message,sender,provider,active){
     }
     // DOM inspection cannot authorize a model. Under restrictions, network control
     // remains the authority; the native result keeps other content controls active.
-    const modelCheck=modelObservation===true&&message.check_model===true;const fields={text:message.text,provider,upload:message.upload,tool,...(message.observation===true?{observation:true}:{}),...(modelCheck?{platform_id:globalThis.MilvagoAdapters.resolve(sender.url).id,check_model:true,...(typeof message.model==='string'?{model:message.model}:{})}:{})};const legacy={op:'inspect',text:message.text,provider,tool,upload:message.upload,...(modelCheck?{platform_id:globalThis.MilvagoAdapters.resolve(sender.url).id,check_model:true,...(typeof message.model==='string'?{model:message.model}:{})}:{})};const response=await guarded('browser_inspect',fields,legacy);adopt(response);if(!policyUnchanged(active)){throw new Error('inspection policy changed');}if(message.observation!==true)rememberPendingConfirmation(response.reply,sender);return response.reply;
+    const modelCheck=modelObservation===true&&message.check_model===true;const fields={text:message.text,provider,upload:message.upload,tool,...(message.observation===true?{observation:true}:{}),...(modelCheck?{platform_id:globalThis.MilvagoAdapters.resolve(sender.url).id,check_model:true,...(typeof message.model==='string'?{model:message.model}:{})}:{})};const legacy={op:'inspect',text:message.text,provider,tool,upload:message.upload,...(modelCheck?{platform_id:globalThis.MilvagoAdapters.resolve(sender.url).id,check_model:true,...(typeof message.model==='string'?{model:message.model}:{})}:{})};const response=await guarded('browser_inspect',fields,legacy);adopt(response);if(!policyUnchanged(active)){throw new Error('inspection policy changed');}if(message.observation!==true){rememberPendingConfirmation(response.reply,sender);}return response.reply;
 }
 // A paste is inspected before the page receives it. Longer than one inspection, it is cut into pieces
 // the agent accepts (32 KiB each): at line breaks, and a line longer than one piece after a blank, or
@@ -702,7 +734,7 @@ async function inspectPiece(text,sender,provider,active,state){
  if(!answer?.ok||!['observe','review','block','redirect'].includes(answer.action)||typeof answer.text!=='string'){return {stop:{ok:false,...(typeof answer?.reason==='string'?{reason:answer.reason}:{})}};}
  if(['block','redirect'].includes(answer.action)){return {stop:answer};}
  if(answer.action==='review'){state.action='review';}
- if(answer.confirmation===true){if(!UUID.test(answer.dlp_receipt||''))return {stop:{ok:false}};state.receipts.add(answer.dlp_receipt);if(state.receipts.size>32)return {stop:{ok:false}};if(typeof answer.reason==='string')state.reasons.add(answer.reason);}
+ if(answer.confirmation===true){if(!UUID.test(answer.dlp_receipt||'')){return {stop:{ok:false}};}state.receipts.add(answer.dlp_receipt);if(state.receipts.size>32){return {stop:{ok:false}};}if(typeof answer.reason==='string'){state.reasons.add(answer.reason);}}
  for(const label of Array.isArray(answer.labels)?answer.labels:[]){state.labels.add(label);}
  return {text:answer.text};
 }
@@ -719,11 +751,11 @@ async function pasteMessage(message,sender,provider,active){
   const read=await inspectPiece(text.slice(from)+parts[i].sep+outputs[i].slice(0,to),sender,provider,active,state);if(read.stop){return read.stop;}
   text=text.slice(0,from)+read.text+outputs[i].slice(to);
  }
- if(!policyUnchanged(active))return {ok:false};
+ if(!policyUnchanged(active)){return {ok:false};}
  // Approved only once the person confirms the paste in the page (`paste-confirm`), with this token.
  let token;
  if(contentControl(policy)){token=crypto.randomUUID();approve(sender,networkPlatform(sender.url)?.id,{...textFields(text),pending:token,...(state.receipts.size?{confirmations:[...state.receipts]}:{}),...(state.labels.size?{labels:[...state.labels].filter(label=>typeof label==='string'&&LABEL.test(label)).slice(0,16)}:{})},'paste',active);}
- const reason=[...state.reasons].join('\n\n');if(utf8(reason)>32768)return refused;
+ const reason=[...state.reasons].join('\n\n');if(utf8(reason)>32768){return refused;}
  return {ok:true,action:state.action,text,labels:[...state.labels],...(state.receipts.size?{confirmation:true,dlp_receipts:[...state.receipts],reason}:{}),...(token?{token}:{})};
 }
 async function submitDelivery(fields,managed,authority,recording){
@@ -762,13 +794,13 @@ async function submitMessage(message,sender,provider,active){
     }
     if(message.approval_id!==undefined){
      const ack=confirmedReceipts.get(message.approval_id);
-     if(!UUID.test(message.approval_id)||!ack||ack.expires<=Date.now()||ack.tabId!==sender.tab.id||ack.revision!==active.revision||!sameDocument(ack,sender.documentId,sender.frameId,sender.url))return {ok:false};
+     if(!UUID.test(message.approval_id)||!ack||ack.expires<=Date.now()||ack.tabId!==sender.tab.id||ack.revision!==active.revision||!sameDocument(ack,sender.documentId,sender.frameId,sender.url)){return {ok:false};}
      confirmedReceipts.delete(message.approval_id);
     }
     const authority=await currentAuthority(api);
     const delivery_id=recording?await detection.prepareSubmit(event,sender,authority):crypto.randomUUID();
     try{
-    if(message.approval_id!==undefined&&!UUID.test(message.approval_id))return {ok:false};
+    if(message.approval_id!==undefined&&!UUID.test(message.approval_id)){return {ok:false};}
     const fields={text:message.text,provider,upload:message.upload,tool,event,delivery_id,...(message.approval_id?{approval_id:message.approval_id}:{})};
     const result=await submitDelivery(fields,managed,authority,recording);
    adopt(result);const reply=result.reply;
@@ -781,11 +813,11 @@ async function submitMessage(message,sender,provider,active){
    // The text here is guaranteed equal to what was submitted and inspected (check
    // above). The approval is set right before the content script replays the
    // send, and not before: nothing must pass on the strength of a refused inspection.
-   if(!policyUnchanged(active))return {ok:false,reason:'Policy changed; inspect this submission again.'};
+   if(!policyUnchanged(active)){return {ok:false,reason:'Policy changed; inspect this submission again.'};}
    if(contentControl(policy)){
-    const platform=provider&&networkPlatform(sender.url)?.id;if(!approve(sender,platform,{...textFields(message.text),parts:lineParts(message.text)},'send',active))return {ok:false};
+    const platform=provider&&networkPlatform(sender.url)?.id;if(!approve(sender,platform,{...textFields(message.text),parts:lineParts(message.text)},'send',active)){return {ok:false};}
     // The text files of a validated selection, by name and size: the provider declares them so when it uploads them.
-    if(message.upload){for(const file of message.files||[]){if(!approve(sender,platform,{name:file.name,size:file.size},'file',active))return {ok:false};}}
+    if(message.upload){for(const file of message.files||[]){if(!approve(sender,platform,{name:file.name,size:file.size},'file',active)){return {ok:false};}}}
    }
    return {ok:true,authority:result.authority,mode,remaining_ms:mode==='grace'?Math.floor(remaining()):0,action:reply.action,text:reply.text,durable:reply.durable,recording_required:reply.recording_required,delivery_id:reply.delivery_id};
    }finally{if(recording){detection.releaseSubmit(delivery_id);}}
@@ -807,10 +839,10 @@ api.runtime.onMessage.addListener((message,sender,respond)=>{
   if(message?.type==='policy'){return {ok:true,policy:active,tool};}
   if(message?.type==='inspect'){return inspectMessage(message,sender,provider,active);}
   if(message?.type==='dlp-confirmed'&&globalThis.MilvagoAdapters.RECEIPT_ID.test(message.receipt||'')){
-   const pending=pendingConfirmations.get(message.receipt);if(!confirmationContext(pending,sender))return {ok:false};
+   const pending=pendingConfirmations.get(message.receipt);if(!confirmationContext(pending,sender)){return {ok:false};}
    pendingConfirmations.delete(message.receipt);
    const result=await guarded('browser_confirm',{tool,delivery_id:message.receipt},null);adopt(result);
-   if(!policyUnchanged(active)||result.reply?.ok!==true||result.reply?.applied!==true)return {ok:false};
+   if(!policyUnchanged(active)||result.reply?.ok!==true||result.reply?.applied!==true){return {ok:false};}
    rememberConfirmation(message.receipt,sender);return result.reply;
   }
   if(message?.type==='dlp-cancelled'&&globalThis.MilvagoAdapters.RECEIPT_ID.test(message.receipt||'')){pendingConfirmations.delete(message.receipt);confirmedReceipts.delete(message.receipt);return (await guarded('browser_cancelled',{tool,delivery_id:message.receipt},null)).reply;}

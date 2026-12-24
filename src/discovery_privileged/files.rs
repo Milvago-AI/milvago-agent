@@ -12,7 +12,46 @@ use std::{
 };
 
 pub struct Directory(File, PathBuf);
+pub(super) struct EnrollmentLock{_file:File}
 impl Directory {
+    pub(super) fn enrollment_lock(&self)->Result<EnrollmentLock>{
+        self.protected()?;
+        let name=Self::leaf("enrollment.lock")?;
+        let raw=unsafe{libc::openat(self.0.as_raw_fd(),name.as_ptr(),libc::O_RDWR|libc::O_CREAT|libc::O_NOFOLLOW|libc::O_NONBLOCK|libc::O_CLOEXEC,0o600)};
+        if raw<0{return Err("system enrollment lock unavailable".into());}
+        let file=unsafe{File::from_raw_fd(raw)};let info=file.metadata()?;
+        if !info.is_file()||info.uid()!=0||info.nlink()!=1||info.mode()&0o6077!=0||info.len()!=0{return Err("system enrollment lock is not protected".into());}
+        fs2::FileExt::try_lock_exclusive(&file)?;self.protected()?;Ok(EnrollmentLock{_file:file})
+    }
+    pub(super) fn proxy_export(path:&Path)->Result<Self>{
+        let result=Self::open(path)?;
+        if result.0.metadata()?.mode()&0o777!=0o755{return Err("proxy export directory must be preinstalled".into());}
+        Ok(result)
+    }
+    pub(super) fn has_proxy_binding(&self)->Result<bool>{
+        self.protected()?;
+        let mut info=std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe{libc::fstatat(self.0.as_raw_fd(),c"anchor.json".as_ptr(),info.as_mut_ptr(),libc::AT_SYMLINK_NOFOLLOW)}==0{return Ok(true);}
+        if std::io::Error::last_os_error().raw_os_error()==Some(libc::ENOENT){Ok(false)}else{Err("proxy binding presence unavailable".into())}
+    }
+    pub(super) fn read_proxy_binding(&self)->Result<Option<crate::linux_proxy_binding::Binding>>{
+        if !self.has_proxy_binding()?{return Ok(None);}
+        Ok(Some(serde_json::from_slice(&self.read_mode("anchor.json",crate::linux_proxy_binding::LIMIT,false)?)?))
+    }
+    pub(super) fn complete_proxy_transition(&self,expected:&[u8])->Result<()>{
+        if self.read("proxy-transition.json",16*1024)?!=expected{return Err("proxy transition journal changed".into());}
+        self.protected()?;
+        if unsafe{libc::unlinkat(self.0.as_raw_fd(),c"proxy-transition.json".as_ptr(),0)}!=0{return Err("proxy transition journal cannot be removed".into());}
+        self.0.sync_all()?;Ok(())
+    }
+    pub(super) fn publish_proxy_binding(&self,binding:&crate::linux_proxy_binding::Binding)->Result<()>{
+        binding.validate(&binding.edition)?;
+        let bytes=serde_json::to_vec(binding)?;
+        if bytes.len()>crate::linux_proxy_binding::LIMIT{return Err("proxy binding exceeds limit".into());}
+        self.write_mode("anchor.json",&bytes,0o644)?;
+        if self.read_mode("anchor.json",crate::linux_proxy_binding::LIMIT,false)?!=bytes{return Err("proxy binding publication changed".into());}
+        Ok(())
+    }
     pub fn create(path: &Path, mode: u32) -> Result<Self> {
         if !matches!(mode, 0o700 | 0o755) {
             return Err("invalid system discovery directory mode".into());
@@ -99,6 +138,9 @@ impl Directory {
         Ok(CString::new(name)?)
     }
     pub fn read(&self, name: &str, limit: usize) -> Result<Vec<u8>> {
+        self.read_mode(name,limit,true)
+    }
+    fn read_mode(&self,name:&str,limit:usize,private:bool)->Result<Vec<u8>>{
         self.protected()?;
         if limit == 0 || limit > 128 * 1024 {
             return Err("invalid system discovery read budget".into());
@@ -119,7 +161,8 @@ impl Directory {
         if !before.is_file()
             || before.uid() != 0
             || before.nlink() != 1
-            || before.mode() & 0o077 != 0
+            || before.mode() & 0o6022 != 0
+            || private && before.mode() & 0o077 != 0
             || before.len() > limit as u64
         {
             return Err("system discovery file is not protected".into());
@@ -157,6 +200,9 @@ impl Directory {
         }
     }
     pub fn write(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.write_mode(name,bytes,0o600)
+    }
+    fn write_mode(&self,name:&str,bytes:&[u8],mode:u32)->Result<()>{
         self.protected()?;
         if bytes.len() > 128 * 1024 {
             return Err("system discovery ledger exceeds its budget".into());
@@ -168,7 +214,7 @@ impl Directory {
                 self.0.as_raw_fd(),
                 temporary.as_ptr(),
                 libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600,
+                mode,
             )
         };
         if raw < 0 {
@@ -176,6 +222,9 @@ impl Directory {
         }
         let mut file = unsafe { File::from_raw_fd(raw) };
         let result = (|| -> Result<()> {
+            // Only this newly created descriptor is widened for the public,
+            // non-secret binding. Existing private configuration stays private.
+            if mode==0o644&&unsafe{libc::fchmod(file.as_raw_fd(),mode)}!=0{return Err("proxy binding permissions unavailable".into());}
             file.write_all(bytes)?;
             file.sync_all()?;
             if unsafe {

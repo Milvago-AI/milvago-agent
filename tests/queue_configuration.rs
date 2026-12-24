@@ -1,5 +1,5 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::Utc;
+use milvago_browser_agent::Timestamp;
 use ed25519_dalek::{Signer, SigningKey};
 use milvago_browser_agent::{config, shadow, Envelope, State, Store};
 use serde_json::{json, Value};
@@ -11,9 +11,9 @@ fn configured(home: &Path, events: usize, mib: usize) {
 }
 fn authorized() -> State {
     let key = SigningKey::from_bytes(&[61; 32]);
-    let now = Utc::now();
+    let now = Timestamp::now();
     let value = json!({"version":3,"revision":1,"issued_at":now,
-        "expires_at":now+chrono::Duration::minutes(10),"capabilities":[],
+        "expires_at":now+time::Duration::minutes(10),"capabilities":[],
         "config":{"collection":{"enabled":true,"store_content":true},
         "services":[{"domains":["chatgpt.com"],"enabled":true,"mode":"observe"}],
         "privacy":{"enabled":false},"protection":{}}});

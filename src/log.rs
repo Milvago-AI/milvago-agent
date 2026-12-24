@@ -101,7 +101,7 @@ fn forward(state: &Path, directory: &Path) {
         }
     }
     if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&former) {
-        let _ = writeln!(file, "{} INFO  {}", chrono::Utc::now().to_rfc3339(), NOTICE);
+        let _ = writeln!(file, "{} INFO  {}", milvago_browser_agent::Timestamp::now().to_rfc3339(), NOTICE);
     }
 }
 
@@ -186,7 +186,7 @@ fn line(level: Level, message: &str) -> String {
     let _ = writeln!(
         line,
         "{} {:<5} {}",
-        chrono::Utc::now().to_rfc3339(),
+        milvago_browser_agent::Timestamp::now().to_rfc3339(),
         level.label(),
         sanitized
     );
@@ -195,6 +195,10 @@ fn line(level: Level, message: &str) -> String {
 
 /// Write one line. Anything at or below the configured level is kept.
 pub fn write(level: Level, message: &str) {
+    write_using(level,message,crate::config::for_state)
+}
+
+fn write_using(level:Level,message:&str,settings:fn(&Path)->crate::config::Config){
     // Two phases, and the split is deliberate. config::for_state takes a SECOND mutex
     // and, once per TTL, reads and parses the configuration file from disk; running
     // that under the process-wide logging mutex made every single line pay for it and
@@ -205,7 +209,7 @@ pub fn write(level: Level, message: &str) {
         let Some(sink) = guard.as_ref() else { return };
         sink.state.clone()
     };
-    let config = crate::config::for_state(&state);
+    let config = settings(&state);
     if config.level == Level::Off {
         return;
     }
@@ -267,6 +271,14 @@ pub fn debug(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Exercise the sink with disposable settings; production write always uses
+    // the Installed source, including when this library is compiled for tests.
+    fn write(level:Level,message:&str){super::write_using(level,message,crate::config::fixture_for_state)}
+    fn error(message:&str){write(Level::Error,message)}
+    fn warn(message:&str){write(Level::Warn,message)}
+    fn info(message:&str){write(Level::Info,message)}
+    fn debug(message:&str){write(Level::Debug,message)}
 
     /// A state directory under a temporary root, so the sibling `config` and `logs`
     /// directories are unique per test rather than shared through the system

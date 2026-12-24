@@ -1,7 +1,7 @@
 //! Signed declarative detection data; never a source of policy authority.
 use crate::{Envelope, Result, State, Store};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::{DateTime, Utc};
+use milvago_browser_agent::Timestamp;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -12,13 +12,16 @@ use std::{
     path::Path,
 };
 // Catalog capability level; the signed server floor must match this generation.
-pub const ENGINE_VERSION: &str = "0.7.0";
+pub const ENGINE_VERSION: &str = "0.9.0";
+#[path="detection_proxy.rs"]
+mod proxy_contract;
+pub use proxy_contract::{ProxyApplications,ProxyApplication,ApplicationKind,ApplicationSigning,ApplicationOrigin,ApplicationBuild,ExecutableBuild,QualifiedSystem,SystemArchitecture,ApplicationRoute};
 #[derive(Default, Serialize, Deserialize)]
 pub struct Cache {
     pub revision: u64,
     pub content_hash: String,
     pub envelope: Option<Envelope>,
-    pub attempted_at: Option<DateTime<Utc>>,
+    pub attempted_at: Option<Timestamp>,
     #[serde(default)]
     pub health: Vec<Value>,
     #[serde(default)]
@@ -36,8 +39,8 @@ pub struct Header {
     pub kind: String,
     pub schema: u32,
     pub revision: u64,
-    pub issued_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub issued_at: Timestamp,
+    pub expires_at: Timestamp,
     pub min_engine: Engines,
     pub content_hash: String,
     pub content: String,
@@ -213,6 +216,9 @@ pub struct Content {
     /// catalogue that never named one would hand an older peer a document it refuses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub known_platforms: Vec<KnownPlatform>,
+    /// Versioned qualifications for the private proxy, never browser capture rules.
+    #[serde(default,skip_serializing_if="Option::is_none",deserialize_with="proxy_contract::present")]
+    pub proxy_applications:Option<ProxyApplications>,
 }
 pub struct Catalog {
     pub header: Header,
@@ -355,6 +361,9 @@ fn validate_known_platforms(c: &Content) -> Result<()> {
 }
 
 pub fn validate(c: &Content) -> Result<()> {
+    if c.proxy_applications.as_ref().is_some_and(|apps|!apps.validate(&c.providers.iter().map(|p|p.id.as_str()).collect())){
+        return Err("invalid application proxy qualifications".into());
+    }
     if c.providers.is_empty()
         || c.providers.len() > 128
         || c.native_tools.len() > 32
@@ -445,7 +454,7 @@ pub fn validate(c: &Content) -> Result<()> {
                 return Err("invalid network rule".into());
             }
         }
-        DateTime::parse_from_rfc3339(&p.qualified_at)?;
+        Timestamp::parse_rfc3339(&p.qualified_at)?;
     }
     if asset_hosts.iter().any(|h| domains.contains(h)) {
         return Err("asset host is a covered domain".into());
@@ -468,7 +477,7 @@ pub fn verify(
     key: &str,
     minimum: u64,
     held_hash: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Catalog> {
     if envelope.payload.len() > 1024 * 1024 {
         return Err("catalog envelope exceeds limit".into());
@@ -488,9 +497,9 @@ pub fn verify(
         || h.revision == 0
         || h.revision < minimum
         || h.expires_at <= now
-        || h.issued_at > now + chrono::Duration::seconds(60)
+        || h.issued_at > now + time::Duration::seconds(60)
         || h.expires_at <= h.issued_at
-        || h.expires_at - h.issued_at > chrono::Duration::days(7)
+        || h.expires_at - h.issued_at > time::Duration::days(7)
     {
         return Err("catalog authority invalid or expired".into());
     }
@@ -510,17 +519,26 @@ pub fn verify(
         return Err("catalog content changed".into());
     }
     let content: Content = serde_json::from_slice(&raw)?;
+    if let Some(apps)=&content.proxy_applications{
+        if version(&h.min_engine.bridge).is_none_or(|v|v<version(apps.minimum_bridge()).unwrap()){
+            return Err("application proxy qualifications require their declared bridge engine generation".into());
+        }
+    }
     validate(&content)?;
     Ok(Catalog { header: h, content })
 }
 pub fn cached(state: &State) -> Result<Catalog> {
     crate::shadow::cached(state)?;
+    #[cfg(feature="hybrid-channel")]
+    if let Some(binding)=&state.hybrid {
+        binding.verify_catalog(state.detection.revision,state.detection.envelope.as_ref().ok_or("catalog missing")?,binding.catalog_proof.as_ref().ok_or("catalog proof missing")?)?;
+    }
     verify(
         state.detection.envelope.as_ref().ok_or("catalog missing")?,
         &state.public_key,
         state.detection.revision,
         &state.detection.content_hash,
-        Utc::now(),
+        Timestamp::now(),
     )
 }
 fn same(a: &State, b: &State) -> bool {
@@ -536,18 +554,18 @@ pub fn refresh_home(home: &Path) -> Result<()> {
         crate::shadow::cached(&s)?;
         if s.detection
             .attempted_at
-            .is_some_and(|t| t <= Utc::now() && Utc::now() - t < chrono::Duration::seconds(60))
+            .is_some_and(|t| t <= Timestamp::now() && Timestamp::now() - t < time::Duration::seconds(60))
         {
             return Ok(());
         }
-        s.detection.attempted_at = Some(Utc::now());
+        s.detection.attempted_at = Some(Timestamp::now());
         store.save(&s)?;
         s
     };
-    let response = crate::client()?
-        .get(crate::api_url(&snapshot, "/v3/detection-catalog")?)
-        .bearer_auth(&snapshot.credential)
-        .send()?;
+    let request = crate::device_request(&snapshot, reqwest::Method::GET, "/v3/detection-catalog")?;
+    #[cfg(feature="hybrid-channel")]
+    let request=if snapshot.hybrid.is_some(){request.timeout(std::time::Duration::from_secs(20))}else{request};
+    let response=request.send()?;
     if matches!(response.status().as_u16(), 401 | 403) {
         let store = Store::open(home)?;
         let mut s = store.load()?;
@@ -566,6 +584,15 @@ pub fn refresh_home(home: &Path) -> Result<()> {
     if bytes.len() > 1400 * 1024 {
         return Err("catalog response exceeds limit".into());
     }
+    #[cfg(feature="hybrid-channel")]
+    let (envelope,proof)=if snapshot.hybrid.is_some(){
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Delivery{catalog:Envelope,proof:[String;3]}
+        let delivery:Delivery=serde_json::from_slice(&bytes)?;
+        (delivery.catalog,Some(delivery.proof))
+    }else{(serde_json::from_slice::<Envelope>(&bytes)?,None)};
+    #[cfg(not(feature="hybrid-channel"))]
     let envelope: Envelope = serde_json::from_slice(&bytes)?;
     let store = Store::open(home)?;
     let mut s = store.load()?;
@@ -577,8 +604,13 @@ pub fn refresh_home(home: &Path) -> Result<()> {
         &s.public_key,
         s.detection.revision,
         &s.detection.content_hash,
-        Utc::now(),
+        Timestamp::now(),
     )?;
+    #[cfg(feature="hybrid-channel")]
+    if let Some(binding)=&mut s.hybrid{
+        binding.verify_catalog(c.header.revision,&envelope,proof.as_ref().ok_or("catalog proof absent")?)?;
+        binding.catalog_proof=proof;
+    }
     s.detection.revision = c.header.revision;
     s.detection.content_hash = c.header.content_hash;
     s.detection.envelope = Some(envelope);
@@ -629,17 +661,17 @@ pub(crate) fn validate_health(policy:&crate::shadow::ShadowPolicy,origin:&str,ba
     {
         return Err("invalid health metadata".into());
     }
-    let start = DateTime::parse_from_rfc3339(
+    let start = Timestamp::parse_rfc3339(
         batch["window_start"]
             .as_str()
             .ok_or("health start missing")?,
     )?;
     let end =
-        DateTime::parse_from_rfc3339(batch["window_end"].as_str().ok_or("health end missing")?)?;
+        Timestamp::parse_rfc3339(batch["window_end"].as_str().ok_or("health end missing")?)?;
     if start > end
-        || end - start > chrono::Duration::days(1)
-        || end > Utc::now() + chrono::Duration::minutes(1)
-        || start < Utc::now() - chrono::Duration::days(30)
+        || end - start > time::Duration::days(1)
+        || end > Timestamp::now() + time::Duration::minutes(1)
+        || start < Timestamp::now() - time::Duration::days(30)
     {
         return Err("invalid health window".into());
     }
@@ -716,6 +748,19 @@ pub(crate) fn restrict_health(batch:&mut Value,policy:Option<&crate::shadow::Sha
 pub(crate) fn restrict_health_queue(state:&mut State)->bool{
     let policy=crate::shadow::cached(state).ok();
     let mut changed=false;
+    #[cfg(target_os = "macos")]
+    {
+        // A Mac can be offline longer than the server's 30-day observation
+        // window. One expired row would otherwise reject the whole heartbeat.
+        let cutoff = Timestamp::now() - time::Duration::days(30);
+        let before = state.detection.health.len();
+        state.detection.health.retain(|batch| {
+            batch["window_start"].as_str()
+                .and_then(|v| Timestamp::parse_rfc3339(v).ok())
+                .is_some_and(|start| start >= cutoff)
+        });
+        changed |= state.detection.health.len() != before;
+    }
     for batch in &mut state.detection.health{changed|=restrict_health(batch,policy.as_ref());}
     changed
 }
@@ -749,9 +794,7 @@ pub fn flush_health_home(home: &Path) -> Result<()> {
         return Ok(());
     }
     let batches: Vec<_> = state.detection.health.iter().take(8).collect();
-    let response = crate::client()?
-        .post(crate::api_url(&state, "/v2/heartbeat")?)
-        .bearer_auth(&state.credential)
+    let response = crate::device_request(&state, reqwest::Method::POST, "/v2/heartbeat")?
         .json(&json!({"detector_health":batches}))
         .send()?
         .error_for_status()?;
@@ -775,14 +818,14 @@ pub fn flush_health_home(home: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
-    fn signed(content: Content, revision: u64, now: DateTime<Utc>) -> (Envelope, String, Header) {
+    fn signed(content: Content, revision: u64, now: Timestamp) -> (Envelope, String, Header) {
         let raw = serde_json::to_vec(&content).unwrap();
         let h = Header {
             kind: "detection_catalog".into(),
             schema: 1,
             revision,
             issued_at: now,
-            expires_at: now + chrono::Duration::hours(1),
+            expires_at: now + time::Duration::hours(1),
             min_engine: Engines {
                 extension: ENGINE_VERSION.into(),
                 bridge: ENGINE_VERSION.into(),
@@ -804,12 +847,70 @@ mod tests {
             h,
         )
     }
+    fn proxy_catalogue_resign(header:&Header)->(Envelope,String){
+        let key=SigningKey::from_bytes(&[71;32]);let bytes=serde_json::to_vec(header).unwrap();
+        (Envelope{payload:STANDARD.encode(&bytes),signature:STANDARD.encode(key.sign(&bytes).to_bytes())},STANDARD.encode(key.verifying_key().as_bytes()))
+    }
+    #[test]
+    fn proxy_catalogue_binary_schema_requires_its_own_signed_floor_and_full_content_signature(){
+        let now=Timestamp::now();let mut content=factory();
+        content.proxy_applications=Some(serde_json::from_value(json!({"schema":2,"applications":[{
+            "id":"fixture-app","kind":"native","tool":"fixture-app","platform":"macos",
+            "signing":{"origin":"developer_id","team_id":"AAAAAAAAAA","identifier":"fixture-cli"},
+            "builds":[{"executable":{"version":"1.2.3"},"cdhashes":["11".repeat(20)],"systems":[{"version":"26.1","build":"25B77","architecture":"arm64"}]}],
+            "routes":[{"provider":"chatgpt","codec":"fixture-json-v1","codec_revision":1,"hosts":["api.example.test"]}]
+        }]})).unwrap());
+        let(_,_,mut header)=signed(content,3,now);header.min_engine.extension="0.7.0".into();
+        for(floor,accepted)in[("0.7.0",false),("0.8.0",false),("0.9.0",true),("1.0.0",false)]{
+            header.min_engine.bridge=floor.into();let(envelope,key)=proxy_catalogue_resign(&header);
+            assert_eq!(verify(&envelope,&key,3,"",now).is_ok(),accepted);
+        }
+        header.min_engine.bridge="0.9.0".into();let(envelope,key)=proxy_catalogue_resign(&header);
+        let mut changed:Value=serde_json::from_slice(&STANDARD.decode(&header.content).unwrap()).unwrap();
+        changed["proxy_applications"]["applications"][0]["builds"][0]["executable"]["version"]=json!("1.2.4");
+        let raw=serde_json::to_vec(&changed).unwrap();header.content=STANDARD.encode(&raw);header.content_hash=crate::sha256_hex(&raw);
+        let forged=Envelope{payload:STANDARD.encode(serde_json::to_vec(&header).unwrap()),signature:envelope.signature};
+        assert!(verify(&forged,&key,3,"",now).is_err());let(valid,key)=proxy_catalogue_resign(&header);assert!(verify(&valid,&key,3,"",now).is_ok());
+    }
+    #[test]
+    fn proxy_catalogue_signed_presence_requires_new_bridge_floor_but_legacy_bytes_stay_omitted(){
+        let now=Timestamp::now();let mut content=factory();
+        assert!(!serde_json::to_value(&content).unwrap().as_object().unwrap().contains_key("proxy_applications"));
+        let(_,_,mut legacy)=signed(content.clone(),3,now);
+        legacy.min_engine=Engines{extension:"0.7.0".into(),bridge:"0.7.0".into()};
+        let(envelope,key)=proxy_catalogue_resign(&legacy);assert!(verify(&envelope,&key,3,"",now).is_ok());
+        content.proxy_applications=Some(ProxyApplications{schema:1,applications:Vec::new()});
+        let(_,_,mut header)=signed(content,3,now);header.min_engine.extension="0.7.0".into();
+        for(floor,accepted)in[("0.7.0",false),("0.8.0",true)]{
+            header.min_engine.bridge=floor.into();let(envelope,key)=proxy_catalogue_resign(&header);
+            assert_eq!(verify(&envelope,&key,3,"",now).is_ok(),accepted);
+        }
+    }
+    #[test]
+    fn proxy_catalogue_signed_explicit_null_never_becomes_legacy_absence(){
+        let now=Timestamp::now();let(_,_,mut header)=signed(factory(),3,now);
+        let mut content:Value=serde_json::from_slice(&STANDARD.decode(&header.content).unwrap()).unwrap();
+        content["proxy_applications"]=Value::Null;let raw=serde_json::to_vec(&content).unwrap();
+        header.content=STANDARD.encode(&raw);header.content_hash=crate::sha256_hex(&raw);
+        for floor in["0.7.0","0.8.0"]{header.min_engine.bridge=floor.into();let(envelope,key)=proxy_catalogue_resign(&header);assert!(verify(&envelope,&key,3,"",now).is_err());}
+    }
+    #[test]
+    fn proxy_catalogue_new_qualification_bytes_cannot_escape_signature_or_revision_binding(){
+        let now=Timestamp::now();let mut content=factory();content.proxy_applications=Some(ProxyApplications{schema:1,applications:Vec::new()});
+        let(_,_,mut header)=signed(content,3,now);header.min_engine.bridge="0.8.0".into();
+        let(envelope,key)=proxy_catalogue_resign(&header);assert!(verify(&envelope,&key,3,"",now).is_ok());
+        let mut value:Value=serde_json::from_slice(&STANDARD.decode(&header.content).unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove("proxy_applications");let raw=serde_json::to_vec(&value).unwrap();header.content=STANDARD.encode(&raw);header.content_hash=crate::sha256_hex(&raw);
+        let(resigned,key_again)=proxy_catalogue_resign(&header);assert!(verify(&resigned,&key_again,3,"",now).is_ok());
+        let changed=Envelope{payload:STANDARD.encode(serde_json::to_vec(&header).unwrap()),signature:envelope.signature.clone()};
+        assert!(verify(&changed,&key,3,"",now).is_err());assert!(verify(&envelope,&key,4,"",now).is_err());assert!(verify(&envelope,&key,3,&"00".repeat(32),now).is_err());
+    }
     fn factory() -> Content {
         serde_json::from_str(include_str!("../extension/detection-factory.json")).unwrap()
     }
     #[test]
     fn real_signed_factory_and_authority_failures() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let (env, key, h) = signed(factory(), 3, now);
         let c = verify(&env, &key, 3, &h.content_hash, now).unwrap();
         assert_eq!(c.content.providers.len(), 2);
@@ -821,7 +922,7 @@ mod tests {
                 &key,
                 3,
                 &h.content_hash,
-                now + chrono::Duration::hours(2)
+                now + time::Duration::hours(2)
             )
             .is_err()
         );
@@ -832,9 +933,9 @@ mod tests {
     }
     #[test]
     fn signed_engine_floors_are_enforced_before_content() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let (_, _, original) = signed(factory(), 3, now);
-        assert_eq!(ENGINE_VERSION, "0.7.0");
+        assert_eq!(ENGINE_VERSION, "0.9.0");
         for (extension, bridge, accepted) in [
             ("0.5.0", "0.5.0", true),
             ("0.7.0", "0.7.0", true),
@@ -874,8 +975,8 @@ mod tests {
     }
     #[test]
     fn same_revision_may_renew_expiry_but_never_change_content() {
-        let now = Utc::now();
-        let (_, _, old) = signed(factory(), 2, now - chrono::Duration::minutes(5));
+        let now = Timestamp::now();
+        let (_, _, old) = signed(factory(), 2, now - time::Duration::minutes(5));
         let (env, key, _) = signed(factory(), 2, now);
         assert!(verify(&env, &key, 2, &old.content_hash, now).is_ok());
         let mut modified = factory();
@@ -1082,10 +1183,10 @@ mod tests {
     }
     #[test]
     fn expired_cache_preserves_revision_floor() {
-        let now = Utc::now() - chrono::Duration::hours(2);
+        let now = Timestamp::now() - time::Duration::hours(2);
         let (env, key, h) = signed(factory(), 42, now);
         let signing = SigningKey::from_bytes(&[67; 32]);
-        let p = json!({"version":3,"revision":1,"issued_at":Utc::now(),"expires_at":Utc::now()+chrono::Duration::minutes(5),"config":{"collection":{"enabled":true},"services":[]}});
+        let p = json!({"version":3,"revision":1,"issued_at":Timestamp::now(),"expires_at":Timestamp::now()+time::Duration::minutes(5),"config":{"collection":{"enabled":true},"services":[]}});
         let raw = serde_json::to_vec(&p).unwrap();
         let state = State {
             shadow_policy: Some(Envelope {
@@ -1119,8 +1220,8 @@ mod tests {
     #[test]
     fn health_is_bounded_consent_gated_and_durable_before_ack() {
         let signing = SigningKey::from_bytes(&[67; 32]);
-        let now = Utc::now();
-        let policy = json!({"version":3,"revision":1,"issued_at":now,"expires_at":now+chrono::Duration::minutes(5),"config":{"collection":{"enabled":true},"services":[],"discovery":{"enabled":false,"ignored_domains":[]}}});
+        let now = Timestamp::now();
+        let policy = json!({"version":3,"revision":1,"issued_at":now,"expires_at":now+time::Duration::minutes(5),"config":{"collection":{"enabled":true},"services":[],"discovery":{"enabled":false,"ignored_domains":[]}}});
         let raw = serde_json::to_vec(&policy).unwrap();
         let mut state = State {
             server_url: "https://server.test".into(),
@@ -1132,6 +1233,15 @@ mod tests {
             shadow_revision: 1,
             ..State::default()
         };
+        #[cfg(feature = "hybrid-channel")]
+        if crate::hybrid::PIN.is_some() {
+            let policy = crate::shadow::verify(
+                state.shadow_policy.as_ref().unwrap(), &state.public_key, 1, now,
+            ).unwrap();
+            state.device_id = uuid::Uuid::new_v4().to_string();
+            crate::browser_broker_tests::v5::apply(&mut state, &policy, &signing, None);
+            assert_eq!(crate::shadow::cached(&state).unwrap().version, 5);
+        }
         let batch = json!({"id":uuid::Uuid::new_v4(),"tool":"chrome","extension_version":"0.5.0","catalog_revision":0,"catalog_state":"missing","window_start":now,"window_end":now,"providers":[{"provider":"fixture","navigations":2,"prompts_network":1,"prompts_dom":0,"responses_dom":0,"candidates":0}],"candidates":[]});
         // The answer is the contract native.rs saves on: true queued something, false
         // did not. The extension re-sends a batch until its id comes back acknowledged,
@@ -1145,6 +1255,17 @@ mod tests {
             "a duplicate batch must report that it changed nothing"
         );
         assert_eq!(state.detection.health.len(), 1);
+        #[cfg(target_os = "macos")]
+        {
+            let mut expired = batch.clone();
+            expired["id"] = json!(uuid::Uuid::new_v4());
+            expired["window_start"] = json!(now - time::Duration::days(31));
+            expired["window_end"] = expired["window_start"].clone();
+            state.detection.health.insert(0, expired);
+            assert!(restrict_health_queue(&mut state));
+            assert_eq!(state.detection.health, vec![batch.clone()]);
+            assert!(!restrict_health_queue(&mut state));
+        }
         let mut forbidden = batch.clone();
         forbidden["id"] = json!(uuid::Uuid::new_v4());
         forbidden["candidates"] = json!([{"domain":"candidate.test","signals":["sse"],"count":1}]);
@@ -1200,10 +1321,18 @@ fn delivery_key(state: &State, request: &Value, event: &Value) -> Result<Option<
     let owner = crate::browser_queue_quota::caller_owner(request)?;
     let key = json!(["kernel-principal-v1", state.device_id, state.server_url,
         state.public_key, request["tool"], owner, request["delivery_id"]]);
+    // A new enrollment must not complete or acknowledge an earlier Safari send.
+    let key = if request["tool"] == "safari" {
+        let context = request["browser_authority"].as_str().filter(|value|
+            value.len() == 64 && value.bytes().all(|byte|byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+            .ok_or("Safari browser context required")?;
+        json!(["safari-context-v1", key, context])
+    } else { key };
     Ok(Some((crate::sha256_hex(serde_json::to_vec(&key)?), hash)))
 }
 fn matching_delivery<'a>(state: &'a State, request: &Value, event: &Value, key: &str) -> Result<Option<&'a Value>> {
     if let Some(row) = state.detection.event_receipts.iter().find(|row| row[0] == key) { return Ok(Some(row)) }
+    if request["tool"] == "safari" { return Ok(None); }
     let Some((legacy, _)) = legacy_delivery_key(state, request, event)? else { return Ok(None) };
     let owner = crate::browser_queue_quota::caller_owner(request)?;
     Ok(state.detection.event_receipts.iter().find(|row|

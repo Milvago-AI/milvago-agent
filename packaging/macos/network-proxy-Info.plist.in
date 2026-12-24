@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>ai.milvago.@EDITION@.network-proxy</string>
+    <key>CFBundleName</key>
+    <string>Milvago</string>
+    <key>CFBundleDisplayName</key>
+    <string>Milvago</string>
+    <key>CFBundleExecutable</key>
+    <string>milvago-network-proxy</string>
+    <key>CFBundlePackageType</key>
+    <string>SYSX</string>
+    <key>CFBundleShortVersionString</key>
+    <string>@AGENT_VERSION@</string>
+    <key>CFBundleVersion</key>
+    <string>@AGENT_VERSION@</string>
+    <key>CFBundleSupportedPlatforms</key>
+    <array><string>MacOSX</string></array>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleLocalizations</key>
+    <array><string>en</string><string>fr</string><string>es</string><string>pt-BR</string></array>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>NSSystemExtensionUsageDescription</key>
+    <string>Allow Milvago to apply your organization's rules to supported AI applications.</string>
+    <key>NetworkExtension</key>
+    <dict>
+        <key>NEProviderClasses</key>
+        <dict>
+            <key>com.apple.networkextension.app-proxy</key>
+            <string>MLVTransparentProxyProvider</string>
+        </dict>
+    </dict>
+    <key>MilvagoEdition</key><string>@EDITION@</string>
+    <key>MilvagoSourceFreezeSHA256</key><string>@SOURCE_SHA256@</string>
+</dict>
+</plist>

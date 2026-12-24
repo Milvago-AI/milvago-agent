@@ -10,11 +10,17 @@
 // and Claude only, so its package carries neither the selectors, nor the factory
 // catalogue entries, nor the content-script matches of any other site. Everything
 // else stays byte-identical, so the two builds cannot drift apart silently.
-import { mkdir, copyFile, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, lstat, readdir, readFile, writeFile } from 'node:fs/promises';
+import { createHash, createPublicKey } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { editionProviders, factoryModule, restrictFactory, restrictAdapters, restrictMatches, communitySignature } from './editions.js';
 
+const mode = process.argv[2];
+if (process.argv.length > 3 || ![undefined, '--check', '--check-firefox'].includes(mode)) {
+  throw new Error('Usage: node build-editions.js [--check | --check-firefox]');
+}
+const checking = mode !== undefined;
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..');
 const firefoxVersion = (await readFile(join(here, 'firefox-version.txt'), 'utf8')).trim();
@@ -23,7 +29,8 @@ const ports = JSON.parse(await readFile(join(root, 'extension-ports.json'), 'utf
 const shared = ['milvago-symbol-256.png', 'managed-schema.json', 'adapters.js', 'detection.js', 'detection-factory.js', 'detection-runtime.js', 'model-access.js', 'background.js', 'broker.js', 'capture.js', 'policy.js', 'popup.html', 'popup.css', 'popup.js', 'blocked.html', 'blocked.js', 'brand.css', 'appearance.js', 'milvago-logo-horizontal-inverse.svg', 'milvago-logo-horizontal-mono-black.svg', 'Inter-latin.woff2', 'Inter-OFL.txt'];
 
 const factory = JSON.parse(await readFile(join(here, 'detection-factory.json'), 'utf8'));
-await writeFile(join(here, 'detection-factory.js'), factoryModule(factory, null));
+const generatedFactory = factoryModule(factory, null);
+if (!checking) {await writeFile(join(here, 'detection-factory.js'), generatedFactory);}
 
 const editions = {
   community: { rules: 'model-rules.js', key: 'extension-key.txt', id: 'extension-id.txt', gecko: 'browser-community@milvago.app' },
@@ -33,10 +40,47 @@ async function read(name) {
   return (await readFile(join(root, name), 'utf8')).trim();
 }
 
-async function copyShared(destination, overrides) {
-  for (const file of shared) {
-    if (file in overrides) {await writeFile(join(destination, file), overrides[file]);}
-    else {await copyFile(join(here, file), join(destination, file));}
+function checkIdentity(key, id) {
+  const der = Buffer.from(key, 'base64');
+  const publicKey = createPublicKey({key: der, format: 'der', type: 'spki'});
+  const expected = createHash('sha256').update(der).digest('hex').slice(0, 32)
+    .replace(/./g, digit => String.fromCharCode(97 + parseInt(digit, 16)));
+  if (publicKey.asymmetricKeyType !== 'rsa' || publicKey.asymmetricKeyDetails.modulusLength < 2048 ||
+      publicKey.export({format: 'der', type: 'spki'}).toString('base64') !== key || expected !== id) {
+    throw new Error('Chromium public key and extension identity do not match');
+  }
+}
+
+async function packageFiles(destination, files, firefox) {
+  if (!checking) {
+    await mkdir(destination, {recursive: true});
+    for (const [name, content] of files) {await writeFile(join(destination, name), content);}
+    return;
+  }
+  // Rebuild the expected bytes in memory. Rewriting the tree here would hide
+  // stale files and could invalidate an already reviewed signing input.
+  if (!(await lstat(destination)).isDirectory()) {throw new Error('Invalid extension directory');}
+  const entries = await readdir(destination);
+  for (const name of entries) {
+    const path = join(destination, name);
+    const stat = await lstat(path);
+    if (!stat.isFile() || stat.nlink !== 1) {throw new Error('Extension entries must be regular files without aliases');}
+    // web-ext owns this local upload marker and excludes it from the XPI.
+    if (firefox && name === '.amo-upload-uuid') {continue;}
+    if (!files.has(name)) {throw new Error('Unexpected file in extension directory');}
+  }
+  const names = new Set(entries);
+  for (const [name, content] of files) {
+    const path = join(destination, name);
+    // Both trees can agree locally after a Windows checkout converted the
+    // sources. Require portable text bytes before sending anything to sign.
+    if (/\.(?:js|json|html|css|svg|txt)$/.test(name) && content.includes('\r')) {
+      throw new Error('Signing requires LF line endings in ' + name);
+    }
+    if (!names.has(name) || (await lstat(path)).size !== Buffer.byteLength(content) ||
+        !(await readFile(path)).equals(Buffer.from(content))) {
+      throw new Error('Rebuild extension before signing, missing or stale file ' + name);
+    }
   }
 }
 
@@ -47,7 +91,8 @@ for (const [edition, spec] of Object.entries(editions)) {
   manifest.update_url = `http://127.0.0.1:${ports[channel]}/ext/update.xml`;
   const identity = await read(spec.id);
 
-  const overrides = {};
+  if (checking && mode !== '--check-firefox') {checkIdentity(manifest.key, identity);}
+  const overrides = {'detection-factory.js': generatedFactory};
   if (edition === 'community') {overrides['capture.js'] = communitySignature(await readFile(join(here, 'capture.js'), 'utf8'));}
   const allowed = editionProviders[edition];
   if (allowed) {
@@ -57,14 +102,18 @@ for (const [edition, spec] of Object.entries(editions)) {
     manifest.content_scripts[0].matches = restrictMatches(manifest.content_scripts[0].matches, restricted.hosts);
   }
 
-  const chromium = join(root, `extension-${edition}`);
-  await mkdir(chromium, { recursive: true });
-  await writeFile(join(chromium, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
-  await copyShared(chromium, overrides);
-  // The edition's rule module always lands under the shared name the imports use.
-  await copyFile(join(here, spec.rules), join(chromium, 'model-rules.js'));
-  await writeFile(join(chromium, 'extension-id.txt'), identity + '\n');
-  await writeFile(join(chromium, 'extension-firefox-id.txt'), spec.gecko + '\n');
+  const runtime = new Map();
+  for (const name of shared) {
+    runtime.set(name, overrides[name] ?? await readFile(join(here, name)));
+  }
+  runtime.set('model-rules.js', await readFile(join(here, spec.rules)));
+  if (mode !== '--check-firefox') {
+    const chromium = new Map(runtime);
+    chromium.set('manifest.json', JSON.stringify(manifest, null, 2) + '\n');
+    chromium.set('extension-id.txt', identity + '\n');
+    chromium.set('extension-firefox-id.txt', spec.gecko + '\n');
+    await packageFiles(join(root, `extension-${edition}`), chromium, false);
+  }
 
   const gecko = structuredClone(manifest);
   gecko.version = firefoxVersion;
@@ -84,11 +133,13 @@ for (const [edition, spec] of Object.entries(editions)) {
       data_collection_permissions: { required: ['browsingActivity', 'websiteActivity', 'websiteContent', 'personalCommunications'] },
     },
   };
-  const firefox = join(root, `extension-firefox-${edition}`);
-  await mkdir(firefox, { recursive: true });
-  await writeFile(join(firefox, 'manifest.json'), JSON.stringify(gecko, null, 2) + '\n');
-  await copyShared(firefox, overrides);
-  await copyFile(join(here, spec.rules), join(firefox, 'model-rules.js'));
+  const firefox = new Map(runtime);
+  firefox.set('manifest.json', JSON.stringify(gecko, null, 2) + '\n');
+  await packageFiles(join(root, `extension-firefox-${edition}`), firefox, true);
 
+  if (checking) {
+    console.log(`${edition} ${mode === '--check-firefox' ? 'Firefox' : 'Chromium and Firefox'} source comparison passed`);
+    continue;
+  }
   console.log(`${edition}: chromium ${identity}, gecko ${spec.gecko}, rules ${spec.rules}, providers ${allowed ? allowed.join('+') : 'all'}`);
 }

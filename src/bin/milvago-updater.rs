@@ -6,7 +6,9 @@
 //!   authenticated service channel may schedule update work. The separate browser
 //!   channel inspects requests and keeps event custody under SYSTEM.
 use milvago_browser_agent::update;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 
 /// Re-derives the installed version and applies whatever the server authorizes.
 /// The version is never taken from an argument: `update::verify` only rejects a
@@ -85,6 +87,11 @@ mod service {
 }
 
 fn main() {
+    #[cfg(all(target_os = "linux", feature = "hybrid-channel"))]
+    milvago_browser_agent::linux_package::check_if_requested(
+        "milvago-updater",
+        env!("CARGO_PKG_VERSION"),
+    );
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.as_slice()==["--capabilities"] {
         println!("{}",milvago_browser_agent::browser_broker::capabilities());return;
@@ -106,7 +113,7 @@ fn main() {
             service::start(&update::applier_service(&args[3])).is_ok()
         }
         // Linux root applier, run by its systemd unit on the agent's request.
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "macos")))]
         "apply-root" if args.len() == 5 => update::apply_root(
             Path::new(&args[1]),
             Path::new(&args[2]),

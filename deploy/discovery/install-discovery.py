@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Install the fixed system collector; never adopt a bridge-writable identity."""
-import argparse,hashlib,json,os,pwd,secrets,stat,subprocess,sys
+import argparse,fcntl,hashlib,json,os,pwd,secrets,stat,subprocess,sys
 from pathlib import Path
 
 UNITS=('milvago-discovery.service','milvago-discovery-enroll.service','milvago-discovery-enroll.timer')
@@ -65,6 +65,14 @@ def publish(path,data,mode=0o600):
   except FileNotFoundError:pass
   os.close(parent)
 
+def validate_executable(binary,portable,machine):
+ # The RPM payload contract is x86-64. Portable installations must also
+ # match the running kernel and may use a native AArch64 collector.
+ machines={'x86_64':b'\x3e\x00'}
+ if portable:machines['aarch64']=b'\xb7\x00'
+ if len(binary)<64 or binary[:6]!=b'\x7fELF\x02\x01' or binary[18:20]!=machines.get(machine):
+  raise ValueError('invalid discovery executable')
+
 def install(payload,provision,edition,uid,gid,portable=False,root=Path('/'),control=None):
  if os.geteuid()!=0 or edition not in ('community','commercial') or type(uid)is not int or type(gid)is not int or not 0<uid<2**32-1 or not 0<gid<2**32-1:raise ValueError('dedicated service account required')
  profile=read(provision,16384)
@@ -76,46 +84,77 @@ def install(payload,provision,edition,uid,gid,portable=False,root=Path('/'),cont
   except FileNotFoundError:pass
  if value!={} and (value.get('edition')!=edition or value.get('platform')!='linux' or not isinstance(value.get('bootstrap_token'),str)):raise ValueError('organization provisioning required')
  binary=read(payload/'milvago-discovery-system',128*1024*1024)
- if binary[:6]!=b'\x7fELF\x02\x01' or binary[18:20]!=b'\x3e\x00':raise ValueError('invalid discovery executable')
+ validate_executable(binary,portable,os.uname().machine if portable else 'x86_64')
  texts={unit:read(payload/unit,16384) for unit in UNITS}
  notices={name:read(payload/'licenses/discovery'/name,65536) for name in ('LICENSE','NOTICE-ENGINE','NOTICE-SOURCES')}
  if any(b'\r' in text for text in texts.values()):raise ValueError('invalid Linux unit line endings')
  for path,mode in [(config,0o700),(state,0o700),(target,0o755)]:os.close(directory(path,mode))
  installation=config/'installation.json'
- previous=None
+ previous=None;old=None
  try:previous=json.loads(read(installation,4096,True))
  except FileNotFoundError:pass
  if previous is not None:
   old=json.loads(read(config/'provision.json',16384,True))
   if previous.get('edition')!=edition or old.get('server_url')!=value.get('server_url') or old.get('policy_public_key')!=value.get('policy_public_key'):raise ValueError('existing collector belongs to another organization; explicit reprovisioning required')
   if type(previous.get('enroll')) is not bool:raise ValueError('invalid existing discovery installation')
+ os.close(directory(root/'var/lib/milvago-proxy',0o755))
+ public=root/'var/lib/milvago-proxy'/edition
+ os.close(directory(public,0o755))
  home=root/('var/lib/milvago-browser' if edition=='community' else 'var/lib/milvago-commercial')
  # A legacy endpoint keeps its identity. An administrator can bind its UUID with
  # install-anchor; a writable legacy cache is never promoted into root's anchor.
- enroll=previous['enroll'] if previous is not None else not os.path.lexists(home/'state.bin')
- document=dict(version=1,edition=edition,agent_uid=uid,agent_gid=gid,enroll=enroll,portable=portable)
  if control:control('stop','milvago-discovery.service','milvago-discovery-enroll.timer','milvago-discovery-enroll.service')
- publish(target/'milvago-discovery-system',binary,0o755)
- os.close(directory(target/'licenses/discovery',0o755))
- for name,text in notices.items():publish(target/'licenses/discovery'/name,text,0o644)
- if value!={}:
-  publish(config/'provision.json',profile)
-  publish(installation,(json.dumps(document)+'\n').encode())
- units=root/'etc/systemd/system';os.close(directory(units,0o755))
- for name,text in texts.items():publish(units/name,text,0o644)
- service='milvago-commercial' if edition=='commercial' else ('milvago-browser' if portable else 'milvago-community')
- if value!={}:
-  drop=units/(service+'.service.d');os.close(directory(drop,0o755))
-  publish(drop/'discovery.conf',b'[Unit]\nWants=milvago-discovery-enroll.service\nAfter=milvago-discovery-enroll.service\n[Service]\nEnvironment=MILVAGO_DISCOVERY_MANAGED=1\n',0o644)
- assets=[target/'milvago-discovery-system',*[target/'licenses/discovery'/name for name in notices],*[units/name for name in UNITS]]
- if value!={}:assets.append(drop/'discovery.conf')
- owner=dict(version=1,edition=edition,files={str(path.relative_to(root)):hashlib.sha256(read(path,128*1024*1024)).hexdigest() for path in assets})
- publish(config/'owned-files.json',(json.dumps(owner)+'\n').encode())
+ lock=enrollment_lock(root)
+ try:
+  require_settled(root)
+  try:current=json.loads(read(installation,4096,True))
+  except FileNotFoundError:current=None
+  if current!=previous:raise ValueError('installation changed during setup; retry')
+  if previous is not None and json.loads(read(config/'provision.json',16384,True))!=old:raise ValueError('provision changed during setup; retry')
+  enroll=previous['enroll'] if previous is not None else not os.path.lexists(home/'state.bin')
+  document=dict(version=1,edition=edition,agent_uid=uid,agent_gid=gid,enroll=enroll,portable=portable)
+  publish(target/'milvago-discovery-system',binary,0o755)
+  os.close(directory(target/'licenses/discovery',0o755))
+  for name,text in notices.items():publish(target/'licenses/discovery'/name,text,0o644)
+  if value!={}:
+   publish(config/'provision.json',profile)
+   publish(installation,(json.dumps(document)+'\n').encode())
+  units=root/'etc/systemd/system';os.close(directory(units,0o755))
+  for name,text in texts.items():publish(units/name,text,0o644)
+  enrollment_drop=units/'milvago-discovery-enroll.service.d'
+  os.close(directory(enrollment_drop,0o755))
+  proxy_drop=enrollment_drop/'proxy.conf'
+  publish(proxy_drop,('[Service]\nReadWritePaths=/var/lib/milvago-proxy/'+edition+'\n').encode(),0o644)
+  service='milvago-commercial' if edition=='commercial' else ('milvago-browser' if portable else 'milvago-community')
+  if value!={}:
+   drop=units/(service+'.service.d');os.close(directory(drop,0o755))
+   publish(drop/'discovery.conf',b'[Unit]\nWants=milvago-discovery-enroll.service\nAfter=milvago-discovery-enroll.service\n[Service]\nEnvironment=MILVAGO_DISCOVERY_MANAGED=1\n',0o644)
+  assets=[target/'milvago-discovery-system',*[target/'licenses/discovery'/name for name in notices],*[units/name for name in UNITS],proxy_drop]
+  if value!={}:assets.append(drop/'discovery.conf')
+  owner=dict(version=1,edition=edition,files={str(path.relative_to(root)):hashlib.sha256(read(path,128*1024*1024)).hexdigest() for path in assets})
+  publish(config/'owned-files.json',(json.dumps(owner)+'\n').encode())
+ finally:os.close(lock)
  if control:
   control('daemon-reload')
   control('enable','--now','milvago-discovery-enroll.timer')
   control('start','--no-block','milvago-discovery-enroll.service')
  return document
+
+def require_settled(root):
+ try:read(root/'var/lib/milvago-discovery/proxy-transition.json',16384,True)
+ except FileNotFoundError:return
+ raise ValueError('complete the pending manual binding with milvago-discovery-system bootstrap before setup or removal')
+
+def enrollment_lock(root):
+ parent=directory(root/'var/lib/milvago-discovery')
+ try:fd=os.open('enrollment.lock',os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,0o600,dir_fd=parent)
+ finally:os.close(parent)
+ try:
+  info=os.fstat(fd)
+  if not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_nlink!=1 or info.st_mode&0o6077 or info.st_size:raise ValueError('unsafe enrollment lock')
+  fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+  return fd
+ except BaseException:os.close(fd);raise
 
 def remove(edition,root=Path('/'),control=None):
  if os.geteuid()!=0 or edition not in ('community','commercial'):raise ValueError('root and a known edition required')
@@ -123,9 +162,15 @@ def remove(edition,root=Path('/'),control=None):
  try:owner=json.loads(read(config/'owned-files.json',16384,True))
  except FileNotFoundError:return []
  if owner.get('version')!=1 or owner.get('edition')!=edition or not isinstance(owner.get('files'),dict):raise ValueError('invalid discovery ownership record')
- allowed={'opt/milvago-discovery/milvago-discovery-system',*('opt/milvago-discovery/licenses/discovery/'+name for name in ('LICENSE','NOTICE-ENGINE','NOTICE-SOURCES')),*('etc/systemd/system/'+name for name in UNITS),*('etc/systemd/system/'+name+'.service.d/discovery.conf' for name in ('milvago-community','milvago-browser','milvago-commercial'))}
+ allowed={'opt/milvago-discovery/milvago-discovery-system',*('opt/milvago-discovery/licenses/discovery/'+name for name in ('LICENSE','NOTICE-ENGINE','NOTICE-SOURCES')),*('etc/systemd/system/'+name for name in UNITS),*('etc/systemd/system/'+name+'.service.d/discovery.conf' for name in ('milvago-community','milvago-browser','milvago-commercial')),'etc/systemd/system/milvago-discovery-enroll.service.d/proxy.conf'}
  if not set(owner['files']).issubset(allowed):raise ValueError('unexpected discovery ownership path')
  if control:control('disable','--now','milvago-discovery-enroll.timer','milvago-discovery.service');control('stop','milvago-discovery-enroll.service')
+ lock=enrollment_lock(root)
+ try:return remove_locked(edition,root,owner,control)
+ finally:os.close(lock)
+
+def remove_locked(edition,root,owner,control):
+ require_settled(root)
  retained=[]
  for name,digest in owner['files'].items():
   path=root/name
@@ -137,6 +182,19 @@ def remove(edition,root=Path('/'),control=None):
    finally:os.close(parent)
   except FileNotFoundError:pass
   except (OSError,ValueError):retained.append(name)
+ public=root/'var/lib/milvago-proxy'/edition/'anchor.json'
+ try:body=read(public,4096)
+ except FileNotFoundError:body=None
+ except (OSError,ValueError):body=None;retained.append(str(public.relative_to(root)))
+ if body is not None:
+  try:
+   private=read(root/'var/lib/milvago-discovery/proxy-binding.json',4096,True)
+   binding=json.loads(private)
+   if body!=private or binding.get('version')!=1 or binding.get('edition')!=edition:raise ValueError('proxy binding changed')
+   parent=directory(public.parent)
+   try:os.unlink(public.name,dir_fd=parent);os.fsync(parent)
+   finally:os.close(parent)
+  except (OSError,ValueError):retained.append(str(public.relative_to(root)))
  if control:control('daemon-reload')
  return retained
 

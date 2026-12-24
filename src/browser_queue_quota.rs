@@ -133,7 +133,7 @@ mod tests {
     use serde_json::json;
 
     fn row(user: &str) -> crate::shadow::ShadowEvent {
-        serde_json::from_value(json!({"id":Uuid::new_v4(),"occurred_at":chrono::Utc::now(),
+        serde_json::from_value(json!({"id":Uuid::new_v4(),"occurred_at":milvago_browser_agent::Timestamp::now(),
             "kind":"prompt","provider":"claude.ai","source":"browser","tool":"chrome",
             "user":user,"action":"observed","characters":1,"labels":[],"files":[],"policy_revision":1})).unwrap()
     }
@@ -230,7 +230,7 @@ mod tests {
         let id=admit(&mut state,"sid:S-1-5-21-1000","synthetic").unwrap();
         // An inert preexisting legacy row supplies deterministic global occupancy;
         // this fixture exercises local admission only, never network validation.
-        state.queue.push(crate::Event {id:Uuid::new_v4(),occurred_at:chrono::Utc::now(),provider:String::new(),
+        state.queue.push(crate::Event {id:Uuid::new_v4(),occurred_at:milvago_browser_agent::Timestamp::now(),provider:String::new(),
             action:"observed".into(),source:"browser".into(),characters:0,labels:vec![]});
         let used=crate::shadow::queue_bytes(&state).unwrap();
         let padding=crate::config::current().queue.max_bytes.checked_sub(used+32).unwrap();

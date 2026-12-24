@@ -36,4 +36,8 @@ select{background:var(--mv-surface);color:var(--mv-text);border:1px solid var(--
 .service-name{display:block;border:1px solid var(--mv-border);border-radius:var(--mv-radius-m);background:var(--mv-bg);padding:14px;font:13px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--mv-text);overflow-wrap:anywhere}
 .service-name:empty{display:none}
 @media(max-width:367px){.popup-page{width:100vw;padding:18px}.blocked-page{padding:16px}.blocked-card{padding:22px}}
+/* Give the desktop Safari popover an intrinsic width on its first layout. */
+@media (hover: hover) and (pointer: fine) {
+  .safari-popup, .safari-popup .popup-page { width: 368px; }
+}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}

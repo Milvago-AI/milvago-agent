@@ -1,7 +1,7 @@
 //! Independent release trust: the policy signing key cannot authorize executable code.
 use crate::{Envelope, Result, State, Store};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::{DateTime, Utc};
+use milvago_browser_agent::Timestamp;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
@@ -23,7 +23,7 @@ pub struct Release {
     pub protocol: u32,
     pub sha256: String,
     pub size: u64,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
     pub artifact: String,
     #[serde(default)]
     pub rollback_from: Vec<String>,
@@ -42,7 +42,7 @@ pub struct UnsettledUpdate {
     reason: String,
     product_code: String,
     previous_version: String,
-    began: DateTime<Utc>,
+    began: Timestamp,
     previous_receipt: Option<String>,
 }
 fn same_identity(a: &State, b: &State) -> bool {
@@ -74,10 +74,25 @@ fn read_store(dir: &Path) -> Result<State> {
 fn identity(home: &Path) -> Result<State> {
     read_store(home)
 }
+// A certificate rotation changes the request generation, while the
+// installation and its pending update reports remain the same.
+fn journal_credential(identity:&State)->&str{
+    #[cfg(feature="hybrid-channel")]
+    if let Some(binding)=&identity.hybrid { return binding.journal_id(); }
+    &identity.credential
+}
+fn journal_matches(identity:&State, journal:&State)->bool{
+    if identity.device_id!=journal.device_id || identity.server_url!=journal.server_url || identity.public_key!=journal.public_key {return false}
+    #[cfg(feature="hybrid-channel")]
+    if let Some(binding)=&identity.hybrid {
+        return journal.credential==binding.journal_id() || crate::hybrid::journal_id(&journal.credential)==binding.journal_id();
+    }
+    identity.credential==journal.credential
+}
 fn journal_read(home: &Path, identity: &State) -> Result<State> {
     let installation = uuid::Uuid::parse_str(&identity.device_id)?;
     let state = read_store(&journal_root(home).join(installation.to_string()))?;
-    if !state.credential.is_empty() && !same_identity(identity, &state) { return Err("update journal belongs to another installation".into()); }
+    if !state.credential.is_empty() && !journal_matches(identity, &state) { return Err("update journal belongs to another installation".into()); }
     Ok(state)
 }
 fn journal(home: &Path, identity: &State) -> Result<(Store, State)> {
@@ -88,11 +103,12 @@ fn journal(home: &Path, identity: &State) -> Result<(Store, State)> {
     let mut state = store.load()?;
     if state.credential.is_empty() {
         state.device_id = identity.device_id.clone();
-        state.credential = identity.credential.clone();
+        state.credential = journal_credential(identity).to_owned();
         state.server_url = identity.server_url.clone();
         state.public_key = identity.public_key.clone();
     }
-    if !same_identity(identity, &state) { return Err("update journal belongs to another installation".into()); }
+    if !journal_matches(identity, &state) { return Err("update journal belongs to another installation".into()); }
+    state.credential = journal_credential(identity).to_owned();
     Ok((store, state))
 }
 fn unresolved(home: &Path) -> Result<bool> {
@@ -119,8 +135,7 @@ pub fn flush_reports(home: &Path) -> Result<()> {
         let identity = self::identity(home)?;
         let state = { journal(home, &identity)?.1 };
         let Some(report) = state.update_reports.first() else { return Ok(()); };
-        crate::client()?.post(crate::api_url(&identity, "/v2/update/status")?)
-            .bearer_auth(&identity.credential)
+        crate::device_request(&identity, reqwest::Method::POST, "/v2/update/status")?
             .json(&serde_json::json!({"version":report.version,"status":report.status}))
             .send()?.error_for_status()?;
         let latest_identity = self::identity(home)?;
@@ -278,7 +293,7 @@ fn service_healthy(target: &Path, edition: &str, expected: &str) -> bool {
     let mut command = Command::new(target);
     command.arg("health").stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped());
     hidden(&mut command);
-    let Ok(mut child) = command.spawn() else { return false; };
+    let Ok(mut child) = crate::child_process::spawn(command) else { return false; };
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         match child.try_wait() {
@@ -333,13 +348,11 @@ fn decode_release(raw: &[u8], edition: &str, platform: &str) -> Result<Release> 
     if !matches!(edition, "community" | "commercial")
         || r.edition != edition
         || r.platform != platform
-        || !matches!(platform, "windows" | "linux")
+        || !matches!((platform, r.format.as_str()), ("macos", "pkg") | ("windows", "msi" | "binary") | ("linux", "binary"))
         || r.protocol != 2
-        || r.expires_at <= Utc::now()
+        || r.expires_at <= Timestamp::now()
         || r.size == 0
         || r.size > 128 * 1024 * 1024
-        || !matches!(r.format.as_str(), "binary" | "msi")
-        || (r.format == "msi" && r.platform != "windows")
         || r.sha256.len() != 64
         || !r
             .sha256
@@ -415,14 +428,16 @@ fn check_hash(r: &Release, bytes: &[u8]) -> Result<()> {
 #[serde(deny_unknown_fields)]
 struct Anchor {
     next_public_key: String,
-    expires_at: DateTime<Utc>,
+    expires_at: Timestamp,
 }
 fn anchor_key(raw: &str) -> Result<()> {
     let bytes: [u8; 32] = STANDARD
         .decode(raw)?
         .try_into()
         .map_err(|_| "invalid successor anchor")?;
-    VerifyingKey::from_bytes(&bytes)?;
+    if STANDARD.encode(bytes)!=raw || VerifyingKey::from_bytes(&bytes)?.is_weak() {
+        return Err("invalid successor anchor".into());
+    }
     Ok(())
 }
 /// What a release fetch trusts. The privileged applier builds it from the anchor only
@@ -431,6 +446,8 @@ fn anchor_key(raw: &str) -> Result<()> {
 /// LocalSystem installs. The credential is the one value still taken from the state;
 /// it lets a caller download a manifest, never sign one.
 pub(crate) struct Trust {
+    #[cfg(feature="hybrid-channel")]
+    channel:Option<crate::agent_channel::AgentClient>,
     key: String,
     next: Option<String>,
     origin: String,
@@ -439,11 +456,44 @@ pub(crate) struct Trust {
 impl Trust {
     fn from_state(state: &State) -> Result<Self> {
         Ok(Self {
+            #[cfg(feature="hybrid-channel")]
+            channel:state.hybrid.as_ref().map(|b|b.client(state)).transpose()?,
             key: state.update_public_key.clone().ok_or("update trust anchor not provisioned")?,
             next: state.update_public_key_next.clone(),
             origin: state.server_url.clone(),
             credential: state.credential.clone(),
         })
+    }
+    #[cfg(feature="hybrid-channel")]
+    fn bind(&mut self,state:&State,organization_key:&str)->Result<()> {
+        if let Some(binding)=&state.hybrid{
+            if organization_key!=state.public_key || crate::trusted_url(&state.server_url)?!=crate::trusted_url(&self.origin)? {
+                return Err("untrusted updater profile".into());
+            }
+            self.channel=Some(binding.privileged_client(state)?);
+        }
+        Ok(())
+    }
+    fn get(&self,client:impl FnOnce()->Result<reqwest::blocking::Client>,path:&str)->Result<reqwest::blocking::RequestBuilder>{
+        #[cfg(feature="hybrid-channel")]
+        if let Some(channel)=&self.channel{return channel.request(reqwest::Method::GET,path)}
+        if self.credential.starts_with("mtls-v1:") || option_env!("MILVAGO_HYBRID_BOOTSTRAP").is_some(){return Err("missing trusted updater channel".into())}
+        Ok(client()?.get(self.url(path)?).bearer_auth(&self.credential))
+    }
+    fn document(&self,response:reqwest::blocking::Response,scope:&str,anchor:bool)->Result<Envelope>{
+        let mut bytes=Vec::new();
+        let legacy=if anchor{8192}else{32768};
+        let hybrid=self.credential.starts_with("mtls-v1:");
+        let bound=if hybrid{128*1024}else{legacy};
+        response.error_for_status()?.take(bound+1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64>bound{return Err("publisher response exceeds limit".into())}
+        if hybrid{
+            #[cfg(feature="hybrid-channel")]
+            {return crate::publisher::read(scope,anchor,&bytes)}
+            #[cfg(not(feature="hybrid-channel"))]
+            {let _=scope;return Err("missing trusted updater channel".into())}
+        }
+        Ok(serde_json::from_slice(&bytes)?)
     }
     fn url(&self, path: &str) -> Result<reqwest::Url> {
         Ok(crate::trusted_url(&self.origin)?.join(path)?)
@@ -500,7 +550,7 @@ fn anchor_path(edition: &str) -> Result<PathBuf> {
 /// state: any file root created there would be root's, and a directory the agent
 /// controls is no place for root to write. Trust comes from the `/etc` anchor.
 /// `service` is the agent unit to restart, from the root-written unit command line.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn apply_root(home: &Path, target: &Path, edition: &str, service: &str) -> Result<Applied> {
     // The agent's request file stays (root cannot write the agent's state), and the
     // agent controls how often it changes: the applier bounds itself, from root's /etc.
@@ -532,12 +582,13 @@ pub fn apply_root(home: &Path, target: &Path, edition: &str, service: &str) -> R
         let next = trust.next.clone().ok_or("rotated release without successor")?;
         write_anchor(edition, &ReleaseAnchor { update_public_key: next, server_url: trust.origin.clone() })?;
     }
-    if !install(target, &release, &bytes)? {
-        return Ok(Applied::RolledBack);
-    }
-    let status = Command::new("/usr/bin/systemctl").args(["try-restart", &format!("{service}.service")])
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
-    Ok(if status.success() { Applied::Installed } else { Applied::Failed })
+    let installed = install_with_activation(target, &release, &bytes, || {
+        let mut command = Command::new("/usr/bin/systemctl");
+        command.args(["try-restart", &format!("{service}.service")])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        Ok(crate::child_process::spawn(command)?.wait()?.success())
+    })?;
+    Ok(if installed { Applied::Installed } else { Applied::RolledBack })
 }
 /// Asks the root applier for an update, at most once an hour: every request makes it
 /// download the artifact again, and one that keeps failing must not do so every minute.
@@ -592,12 +643,31 @@ fn pinned_trust(edition: &str, state: &State) -> Result<Trust> {
     let anchor = read_anchor(edition)?
         .ok_or("release anchor not provisioned; reinstall the organization package")?;
     let mut trust = anchored(anchor, state);
+    #[cfg(feature="hybrid-channel")]
+    if state.hybrid.is_some(){
+        #[cfg(windows)]
+        let pin=crate::cache_service::public_pin(edition)?.organization_anchor;
+        #[cfg(unix)]
+        let pin={
+            use std::os::unix::fs::MetadataExt;
+            let file=anchor_path(edition)?.with_file_name("organization.pub");
+            regular_path(&file)?;
+            let fd=crate::open_regular(&file)?;
+            let metadata=fd.metadata()?;
+            if metadata.uid()!=0||metadata.mode()&0o022!=0{return Err("invalid privileged policy anchor".into())}
+            let mut raw=String::new();
+            fd.take(46).read_to_string(&mut raw)?;
+            if metadata.len()>45||raw.trim_end().len()!=44{return Err("invalid privileged policy key".into())}
+            raw.trim_end().to_owned()
+        };
+        trust.bind(state,&pin)?;
+    }
     // Never the successor recorded in the state: re-verify it against the pinned key.
     trust.next = successor(&trust).unwrap_or(None);
     Ok(trust)
 }
 fn anchored(anchor: ReleaseAnchor, state: &State) -> Trust {
-    Trust { key: anchor.update_public_key, next: None, origin: anchor.server_url, credential: state.credential.clone() }
+    Trust { #[cfg(feature="hybrid-channel")] channel:None, key: anchor.update_public_key, next: None, origin: anchor.server_url, credential: state.credential.clone() }
 }
 /// Learns the successor anchor, if the server publishes one. Best effort: a missing
 /// or unverifiable document leaves the pinned anchor untouched.
@@ -612,34 +682,40 @@ pub fn refresh_anchor(state: &mut State) -> Result<bool> {
 /// The successor key published in a document the trusted key signed, if any.
 fn successor(trust: &Trust) -> Result<Option<String>> {
     let key = trust.key.clone();
-    let response = crate::client()?
-        .get(trust.url("/v2/update/anchor")?)
-        .bearer_auth(&trust.credential)
+    let response = trust.get(crate::client, "/v2/update/anchor")?
         .send()?;
     if response.status().as_u16() == 204 {
         return Ok(None);
     }
-    let mut bytes = Vec::new();
-    response.error_for_status()?.take(8193).read_to_end(&mut bytes)?;
-    if bytes.len() > 8192 {
-        return Err("anchor response too large".into());
-    }
-    let envelope: Envelope = serde_json::from_slice(&bytes)?;
-    let public: [u8; 32] = STANDARD
-        .decode(&key)?
-        .try_into()
-        .map_err(|_| "invalid update key")?;
-    let raw = STANDARD.decode(&envelope.payload)?;
-    VerifyingKey::from_bytes(&public)?.verify_strict(
-        &raw,
-        &Signature::from_slice(&STANDARD.decode(&envelope.signature)?)?,
-    )?;
+    let envelope=trust.document(response,"endpoint",true)?;
+    verified_successor(&envelope,&key,Timestamp::now()).map(Some)
+}
+fn verified_successor(envelope:&Envelope,key:&str,now:Timestamp)->Result<String>{
+    anchor_key(key)?;
+    let raw = verify_signature(envelope,key)?;
     let anchor: Anchor = serde_json::from_slice(&raw)?;
-    if anchor.expires_at <= Utc::now() || anchor.next_public_key == key {
+    if anchor.expires_at <= now || anchor.next_public_key == key {
         return Err("successor anchor expired or unchanged".into());
     }
     anchor_key(&anchor.next_public_key)?;
-    Ok(Some(anchor.next_public_key))
+    Ok(anchor.next_public_key)
+}
+#[cfg(all(test,feature="hybrid-channel"))]
+pub(super) fn check_publisher_transition(previous:&str, active:&str, edition:&str,
+    anchor:&Envelope, release:&Envelope, retired:&Envelope) {
+    let now=Timestamp::now();
+    let next=verified_successor(anchor,previous,now).unwrap();
+    assert_eq!(next,active);
+    assert!(verified_successor(anchor,active,now).is_err());
+    assert!(verified_successor(anchor,previous,now+time::Duration::days(1)).is_err());
+    let select=|env,key,successor|select_release(env,key,successor,edition,"linux","1.2.2");
+    let (candidate,rotated)=select(release,previous,Some(&next)).unwrap();
+    assert!(rotated);
+    check_hash(&candidate.unwrap(),b"synthetic-release").unwrap();
+    assert!(select(release,previous,None).is_err());
+    assert!(select(retired,active,None).is_err());
+    assert!(!select(release,active,None).unwrap().1);
+    assert!(anchor_key(&STANDARD.encode([0;32])).is_err());
 }
 /// Returns the release, its bytes, and whether it verified against the successor
 /// anchor rather than the pinned one (which completes a key rotation).
@@ -675,7 +751,10 @@ fn self_update_disabled(_: &str) -> bool { false }
 pub fn fetch(state: &State, edition: &str, current: &str, download: bool) -> Result<Option<(Release, Vec<u8>, bool)>> {
     fetch_trusted(&Trust::from_state(state)?, edition, current, download)
 }
-fn fetch_trusted(trust: &Trust, edition: &str, current: &str, download: bool) -> Result<Option<(Release, Vec<u8>, bool)>> {
+fn fetch_offer(
+    trust: &Trust, edition: &str, platform: &str, current: &str,
+    client: impl FnOnce() -> Result<reqwest::blocking::Client>,
+) -> Result<Option<(Envelope, Release, bool)>> {
     // The one path both the agent and the privileged applier take to a release.
     static REPORTED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
     let disabled = self_update_disabled(edition);
@@ -685,38 +764,57 @@ fn fetch_trusted(trust: &Trust, edition: &str, current: &str, download: bool) ->
     if disabled {
         return Ok(None);
     }
-    let response = crate::client()?
-        .get(trust.url("/v2/update")?)
-        .bearer_auth(&trust.credential)
+    let response = trust.get(client, "/v2/update")?
         .send()?;
     if response.status().as_u16() == 204 {
         return Ok(None);
     }
-    let mut bytes = Vec::new();
-    response
-        .error_for_status()?
-        .take(32769)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > 32768 {
-        return Err("manifest response too large".into());
-    }
-    let envelope: Envelope = serde_json::from_slice(&bytes)?;
+    let envelope=trust.document(response,platform,false)?;
     let (release, rotated) = select_release(
         &envelope,
         &trust.key,
         trust.next.as_deref(),
         edition,
-        std::env::consts::OS,
+        platform,
         current,
     )?;
-    let Some(release) = release else { return Ok(None); };
+    Ok(release.map(|release| (envelope, release, rotated)))
+}
+
+fn fetch_trusted(trust: &Trust, edition: &str, current: &str, download: bool) -> Result<Option<(Release, Vec<u8>, bool)>> {
+    fetch_for_platform(trust,edition,std::env::consts::OS,current,download)
+}
+
+// The debug probe checks a synthetic Linux artifact from a Mac. It only
+// downloads into memory, never stages bytes or opens an installer.
+#[cfg(all(debug_assertions,feature="hybrid-channel",feature="portable-proxy",target_os="macos"))]
+#[doc(hidden)]
+pub fn qualify_publisher(state:&mut State, previous:String, active:String, linux:bool)->Result<()> {
+    if !crate::hybrid::retained::probe_only() || state.server_url!="https://legacy.invalid" || state.hybrid.is_none(){
+        return Err("isolated publisher probe required".into());
+    }
+    state.update_public_key=Some(previous);
+    state.update_public_key_next=None;
+    if !refresh_anchor(state)? || state.update_public_key_next.as_ref()!=Some(&active) {
+        return Err("publisher transition missing".into());
+    }
+    if linux {
+        let trust=Trust::from_state(state)?;
+        let (release,bytes,rotated)=fetch_for_platform(&trust,crate::extension_update::EDITION,"linux","1.2.2",true)?
+            .ok_or("missing signed update")?;
+        if !rotated || release.version!="1.2.3" || bytes!=b"synthetic-release" {
+            return Err("unexpected signed update".into());
+        }
+    }
+    Ok(())
+}
+fn fetch_for_platform(trust:&Trust,edition:&str,platform:&str,current:&str,download:bool)->Result<Option<(Release,Vec<u8>,bool)>> {
+    let Some((_, release, rotated)) = fetch_offer(trust, edition, platform, current, crate::client)? else { return Ok(None) };
     let mut bytes = Vec::new();
     if !download {
         return Ok(Some((release, bytes, rotated)));
     }
-    crate::client()?
-        .get(trust.url(&release.artifact)?)
-        .bearer_auth(&trust.credential)
+    trust.get(crate::client, &release.artifact)?
         // The client's 8 s bound covers the whole body: a 10 MB installer then needs
         // ~11 Mbit/s sustained, which a scanning proxy or a branch VPN never gives.
         .timeout(Duration::from_secs(600))
@@ -739,29 +837,41 @@ fn hidden(command: &mut Command) {
 /// Runs the installed binary's own `--version` and returns what it reported.
 fn report_version(target: &Path) -> Option<String> {
     let mut command = Command::new(target);
+    command.arg("--version");
+    #[cfg(target_os = "linux")]
+    command.env_clear();
+    read_binary_report(command).filter(|text| {
+        text.starts_with("Milvago ")
+            || text.starts_with("Agent Community ")
+            || text.starts_with("Agent Commercial ")
+    })
+}
+
+pub(crate) fn read_binary_report(mut command: Command) -> Option<String> {
     command
-        .arg("--version")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped());
     hidden(&mut command);
-    let mut child = command.spawn().ok()?;
+    let mut child = crate::child_process::spawn(command).ok()?;
     let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 let mut text = String::new();
-                if let Some(output) = child.stdout.take() {
-                    let _ = output.take(1024).read_to_string(&mut text);
-                }
-                if !status.success()
-                    || !(text.starts_with("Milvago ")
-                        || text.starts_with("Agent Community ")
-                        || text.starts_with("Agent Commercial "))
+                let output = child.stdout.take()?;
+                #[cfg(unix)]
                 {
-                    return None;
+                    use std::os::fd::AsRawFd;
+                    // Do not wait for an inherited pipe after the probe has exited.
+                    let fd = output.as_raw_fd();
+                    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+                    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+                        return None;
+                    }
                 }
-                return Some(text);
+                output.take(1025).read_to_string(&mut text).ok()?;
+                return (status.success() && text.len() <= 1024).then_some(text);
             }
             Ok(None) if start.elapsed() < Duration::from_secs(10) => {
                 std::thread::sleep(Duration::from_millis(100))
@@ -775,7 +885,7 @@ fn report_version(target: &Path) -> Option<String> {
     }
 }
 fn binary_matches(target: &Path, expected: &str) -> bool {
-    report_version(target).is_some_and(|text| text.split_whitespace().any(|part| part == expected))
+    installed_version(target).is_ok_and(|version| version == expected)
 }
 /// The version the installed binary reports about itself.
 ///
@@ -873,7 +983,7 @@ fn allowed_scope(target: &Path, privileged: bool) -> Result<()> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Lease {
-    expires_at: DateTime<Utc>,
+    expires_at: Timestamp,
 }
 /// Whether an update holds a live lease: the agent's own (per-user helper, the
 /// agent's preflight) or the privileged applier's, kept beside the journal.
@@ -887,7 +997,7 @@ pub fn pending(home: &Path) -> Result<bool> {
         }
         regular_path(&path)?;
         let lease: Lease = serde_json::from_slice(&fs::read(path)?)?;
-        if lease.expires_at > Utc::now() && lease.expires_at <= Utc::now() + chrono::Duration::minutes(16) {
+        if lease.expires_at > Timestamp::now() && lease.expires_at <= Timestamp::now() + time::Duration::minutes(16) {
             return Ok(true);
         }
     }
@@ -908,7 +1018,7 @@ impl UpdateLease {
         crate::atomic_private(
             &path,
             &serde_json::to_vec(&Lease {
-                expires_at: Utc::now() + chrono::Duration::minutes(15),
+                expires_at: Timestamp::now() + time::Duration::minutes(15),
             })?,
         )?;
         Ok(Self { path, remove: true })
@@ -1102,9 +1212,9 @@ fn private_receipt(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 #[cfg(windows)]
-fn rollback_verified(product: &str, edition: &str, began: DateTime<Utc>, previous: Option<&str>) -> Result<bool> {
+fn rollback_verified(product: &str, edition: &str, began: Timestamp, previous: Option<&str>) -> Result<bool> {
     #[derive(Deserialize)]
-    struct Receipt { product: String, edition: String, transaction: String, resources_restored: bool, at: DateTime<Utc> }
+    struct Receipt { product: String, edition: String, transaction: String, resources_restored: bool, at: Timestamp }
     let id = uuid::Uuid::parse_str(product.trim_matches(['{', '}']))?;
     let root = std::env::var_os("ProgramData").ok_or("machine data root unavailable")?;
     let path = PathBuf::from(root).join("MilvagoInstallerTransactions")
@@ -1113,10 +1223,10 @@ fn rollback_verified(product: &str, edition: &str, began: DateTime<Utc>, previou
     uuid::Uuid::parse_str(&receipt.transaction)?;
     Ok(uuid::Uuid::parse_str(receipt.product.trim_matches(['{', '}']))? == id && receipt.edition == edition
         && previous != Some(receipt.transaction.as_str())
-        && receipt.resources_restored && receipt.at >= began && receipt.at <= Utc::now() + chrono::Duration::seconds(5))
+        && receipt.resources_restored && receipt.at >= began && receipt.at <= Timestamp::now() + time::Duration::seconds(5))
 }
 #[cfg(not(windows))]
-fn rollback_verified(_: &str, _: &str, _: DateTime<Utc>, _: Option<&str>) -> Result<bool> { Ok(false) }
+fn rollback_verified(_: &str, _: &str, _: Timestamp, _: Option<&str>) -> Result<bool> { Ok(false) }
 fn install_msi(
     home: &Path,
     target: &Path,
@@ -1160,7 +1270,7 @@ fn install_msi(
             edition: release.edition.clone(), version: release.version.clone(),
             boot_marker: boot_marker()?, reason: "installing".into(),
             product_code: crate::bootstrap::msi_product_code(&package)?,
-            previous_version: current.into(), began: Utc::now(), previous_receipt: None,
+            previous_version: current.into(), began: Timestamp::now(), previous_receipt: None,
         };
         let receipt_root = std::env::var_os("ProgramData").ok_or("machine data root unavailable")?;
         let receipt_path = PathBuf::from(receipt_root).join("MilvagoInstallerTransactions")
@@ -1172,7 +1282,7 @@ fn install_msi(
             pending.previous_receipt = Some(transaction.to_string());
         }
         save_unsettled(home, &identity, Some(pending.clone()))?;
-        let began_wall = Utc::now();
+        let began_wall = Timestamp::now();
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => { save_unsettled(home, &identity, None)?; return Err(error.into()); }
@@ -1212,7 +1322,18 @@ fn install_msi(
         Ok(result)
     }
 }
+#[cfg(target_os = "linux")]
+#[path = "update_linux_transaction.rs"]
+mod linux_transaction;
 pub fn install(target: &Path, release: &Release, bytes: &[u8]) -> Result<bool> {
+    install_with_activation(target, release, bytes, || Ok(true))
+}
+fn install_with_activation(
+    target: &Path,
+    release: &Release,
+    bytes: &[u8],
+    activate: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
     check_hash(release, bytes)?;
     if release.format != "binary" || installation(target)?.is_some() {
         return Err("managed installation requires its package updater".into());
@@ -1237,32 +1358,52 @@ pub fn install(target: &Path, release: &Release, bytes: &[u8]) -> Result<bool> {
         options.mode(0o755);
     }
     let mut file = options.open(&staged)?;
+    #[cfg(target_os = "linux")]
+    let _cleanup = linux_transaction::Temporary(Some(&staged));
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    fs::copy(&target, &backup)?;
-    OpenOptions::new().write(true).open(&backup)?.sync_all()?;
+    #[cfg(all(target_os = "linux", feature = "hybrid-channel"))]
+    if !crate::linux_package::accepts_replacement(&staged, &release.edition, &release.version) {
+        return Err("incompatible Linux update candidate".into());
+    }
+    let validate = || {
+        if !binary_matches(&target, &release.version) {
+            return Ok(false);
+        }
+        activate()
+    };
+    #[cfg(target_os = "linux")]
+    { linux_transaction::publish(&target, &staged, &backup, validate, fs::File::sync_all) }
+    #[cfg(not(target_os = "linux"))]
+    { publish_binary(&target, &staged, &backup, validate) }
+}
+#[cfg(not(target_os = "linux"))]
+fn publish_binary(target: &Path, staged: &Path, backup: &Path, validate: impl FnOnce() -> Result<bool>) -> Result<bool> {
+    fs::copy(target, backup)?;
+    OpenOptions::new().write(true).open(backup)?.sync_all()?;
     let start = Instant::now();
     loop {
-        match replace(&staged, &target) {
+        match replace(staged, target) {
             Ok(()) => break,
             Err(_) if start.elapsed() < Duration::from_secs(20) => {
                 std::thread::sleep(Duration::from_millis(250))
             }
             Err(e) => {
-                let _ = fs::remove_file(&staged);
-                let _ = fs::remove_file(&backup);
+                let _ = fs::remove_file(staged);
+                let _ = fs::remove_file(backup);
                 return Err(e);
             }
         }
     }
-    if !binary_matches(&target, &release.version) {
-        replace(&backup, &target)?;
+    if !validate()? {
+        replace(backup, target)?;
         return Ok(false);
     }
     // Keep the previous verified executable locally for an operator; never trust an unsigned rollback URL.
     Ok(true)
 }
+#[cfg(not(target_os = "linux"))]
 fn replace(source: &Path, target: &Path) -> Result<()> {
     #[cfg(windows)]
     {
@@ -1354,6 +1495,42 @@ pub fn apply(
     let _ = flush_reports(home);
     Ok(result)
 }
+fn enrolled_update_state(home: &Path) -> Result<Option<State>> {
+    let mut state = { Store::open(home)?.load()? };
+    if state.update_public_key.is_none() {
+        return Ok(None);
+    }
+    // Learn a published successor anchor before looking for a release, so a key
+    // rotation reaches the device ahead of the first release signed with it.
+    if refresh_anchor(&mut state).unwrap_or(false) {
+        let store = Store::open(home)?;
+        let mut current = store.load()?;
+        if !same_identity(&state, &current)
+            || current.update_public_key != state.update_public_key {
+            return Err("installation changed during update preflight".into());
+        }
+        current.update_public_key_next = state.update_public_key_next.clone();
+        store.save(&current)?;
+    }
+    Ok(Some(state))
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+#[path = "update_macos.rs"]
+mod macos;
+#[cfg(all(target_os="macos",feature="portable-proxy"))]
+pub(crate) use macos::verify_apple_assessment;
+#[cfg(any(all(target_os="macos",feature="portable-proxy"),all(test,unix)))]
+pub(crate) use macos::confirm_native_campaign;
+#[cfg(any(all(target_os="macos",feature="portable-proxy"),all(test,unix)))]
+pub(crate) use macos::copy_verified as copy_verified_package;
+
+#[cfg(target_os = "macos")]
+pub fn launch(home: &Path, edition: &str, current: &str) -> Result<bool> {
+    macos::schedule(home, edition, current)
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn launch(home: &Path, edition: &str, current: &str) -> Result<bool> {
     // Reports are delivered by whoever applies updates: the agent only reads the journal,
     // and wakes the applier while one is waiting.
@@ -1389,22 +1566,7 @@ pub fn launch(home: &Path, edition: &str, current: &str) -> Result<bool> {
     }
     // Preflight avoids stopping the collector when no campaign applies. The helper verifies again.
     let release = {
-        let mut state = { Store::open(home)?.load()? };
-        if state.update_public_key.is_none() {
-            return Ok(false);
-        }
-        // Learn a published successor anchor before looking for a release, so a key
-        // rotation reaches the device ahead of the first release signed with it.
-        if refresh_anchor(&mut state).unwrap_or(false) {
-            let store = Store::open(home)?;
-            let mut current = store.load()?;
-            if !same_identity(&state, &current)
-                || current.update_public_key != state.update_public_key {
-                return Err("installation changed during update preflight".into());
-            }
-            current.update_public_key_next = state.update_public_key_next.clone();
-            store.save(&current)?;
-        }
+        let Some(state) = enrolled_update_state(home)? else { return Ok(false) };
         let Some((release, _, _)) = fetch(&state, edition, current, false)? else {
             return Ok(false);
         };
@@ -1469,7 +1631,7 @@ pub fn launch(home: &Path, edition: &str, current: &str) -> Result<bool> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     hidden(&mut command);
-    command.spawn()?;
+    crate::child_process::spawn(command)?;
     lease.remove = false; // The helper owns cleanup after taking over the lease.
     Ok(true)
 }
@@ -1533,14 +1695,14 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
     fn signed() -> (Release, Envelope, String) {
         let r = Release {
-            format: "binary".into(),
+            format: if cfg!(target_os = "macos") { "pkg" } else { "binary" }.into(),
             version: "0.2.1".into(),
             edition: "community".into(),
             platform: std::env::consts::OS.into(),
             protocol: 2,
             sha256: crate::sha256_hex(b"candidate"),
             size: 9,
-            expires_at: Utc::now() + chrono::Duration::hours(1),
+            expires_at: Timestamp::now() + time::Duration::hours(1),
             artifact: format!("/v2/update/artifact/{}", crate::sha256_hex(b"candidate")),
             rollback_from: vec![],
         };
@@ -1718,7 +1880,7 @@ mod tests {
         fs::write(
             home.join("update-lease.json"),
             serde_json::to_vec(&Lease {
-                expires_at: Utc::now() - chrono::Duration::seconds(1),
+                expires_at: Timestamp::now() - time::Duration::seconds(1),
             })
             .unwrap(),
         )
@@ -1825,6 +1987,24 @@ mod tests {
         assert_eq!(fs::read(dir.path().join("update-journal").join(&identity.device_id).join("state.bin")).unwrap(), raw);
     }
     #[test]
+    fn macos_update_accepts_only_signed_newer_pkg_for_this_edition() {
+        let (mut package, _, _) = signed();
+        package.platform = "macos".into();
+        package.format = "pkg".into();
+        let (signed, key) = sign_value(&serde_json::to_value(&package).unwrap());
+        let verified = verify(&signed, &key, "community", "macos", "0.2.0").unwrap();
+        check_hash(&verified, b"candidate").unwrap();
+        assert!(check_hash(&verified, b"changed").is_err());
+        for (edition, platform, current) in [("community", "linux", "0.2.0"), ("commercial", "macos", "0.2.0"), ("community", "macos", "0.3.0")] {
+            assert!(verify(&signed, &key, edition, platform, current).is_err());
+        }
+        for format in ["msi", "binary", "zip"] {
+            package.format = format.into();
+            let (signed, key) = sign_value(&serde_json::to_value(&package).unwrap());
+            assert!(verify(&signed, &key, "community", "macos", "0.2.0").is_err());
+        }
+    }
+    #[test]
     fn signed_rollback_metadata_never_authorizes_a_downgrade() {
         let (mut release, _, _) = signed();
         release.rollback_from = vec!["0.3.0".into()];
@@ -1879,7 +2059,7 @@ mod tests {
         .to_string();
         assert_eq!(error, "release constraints rejected");
         let mut expired = release;
-        expired.expires_at = Utc::now() - chrono::Duration::seconds(1);
+        expired.expires_at = Timestamp::now() - time::Duration::seconds(1);
         let error = select_release(
             &sign_release(&expired, &signing),
             &key,
@@ -1931,7 +2111,8 @@ mod tests {
     }
     #[test]
     fn tampered_artifact_never_replaces_installation() {
-        let (r, _, _) = signed();
+        let (mut r, _, _) = signed();
+        r.format = "binary".into();
         let d = tempfile::tempdir().unwrap();
         let target = d.path().join("agent.exe");
         fs::write(&target, b"previous").unwrap();
@@ -1939,12 +2120,50 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"previous");
     }
     #[test]
-    fn failed_health_check_restores_previous_executable() {
-        let (r, _, _) = signed();
+    fn package_never_uses_unmanaged_binary_replacement() {
+        let (mut r, _, _) = signed();
+        r.format = "pkg".into();
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("agent");
+        fs::write(&target, b"previous").unwrap();
+        assert_eq!(install(&target, &r, b"candidate").unwrap_err().to_string(),
+            "managed installation requires its package updater");
+        assert_eq!(fs::read(&target).unwrap(), b"previous");
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn executable_report_is_bounded_and_complete() {
+        let run = |script: &str| {
+            let mut probe = Command::new("/bin/sh");
+            probe.env_clear().args(["-c", script]);
+            read_binary_report(probe)
+        };
+        assert_eq!(run("printf '%01024d' 1").unwrap().len(), 1024);
+        for rejected in [
+            "printf '%01025d' 1",
+            r"printf 'Milvago 1.0.0\377'",
+            "printf 'Milvago 1.0.0'; exit 1",
+            "/bin/sleep 2 & printf 'Milvago 1.0.0'",
+        ] {
+            assert!(run(rejected).is_none());
+        }
+    }
+
+    #[test]
+    fn rejected_or_unhealthy_binary_keeps_the_previous_executable() {
+        let (mut r, _, _) = signed();
+        r.format = "binary".into();
         let d = tempfile::tempdir().unwrap();
         let target = d.path().join("agent.exe");
         fs::write(&target, b"previous").unwrap();
-        assert!(!install(&target, &r, b"candidate").unwrap());
+        let result = install(&target, &r, b"candidate");
+        if cfg!(all(target_os = "linux", feature = "hybrid-channel"))
+            && option_env!("MILVAGO_HYBRID_BOOTSTRAP").is_some()
+        {
+            assert_eq!(result.unwrap_err().to_string(), "incompatible Linux update candidate");
+        } else {
+            assert!(!result.unwrap());
+        }
         assert_eq!(fs::read(&target).unwrap(), b"previous");
     }
 

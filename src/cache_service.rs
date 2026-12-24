@@ -363,17 +363,17 @@ impl Authority {
         {
             return Err("cache source identity refused".into());
         }
-        let policy: Envelope = serde_json::from_value(request["policy"].clone())?;
+        let policy=&request["policy"];
         let catalog: Envelope = serde_json::from_value(request["catalog"].clone())?;
-        if response["cache_policy_hash"] != cache::envelope_hash(&policy)?
+        if response["cache_policy_hash"] != cache::source_hash(policy)?
             || response["cache_authorization_generation"] != request["authorization_generation"]
         {
             return Err("cache source changed during admission".into());
         }
-        if let Err(error) = cache::prepare(
+        if let Err(error) = cache::prepare_source(
             &mut self.stored.journal,
             &self.stored.keys,
-            &policy,
+            policy,
             &catalog,
         ) {
             self.stored.journal.invalidate()?;
@@ -873,7 +873,7 @@ impl Authority {
                 } else {
                     let document = document.as_ref().map_err(|_| "cache invalid")?;
                     json!({"ok":true,"catalog":document["catalog"],"revision":self.stored.journal.catalog_revision,
-                        "expires_at":chrono::Utc::now()+chrono::Duration::minutes(5),"catalog_state":"ok","excluded_domains":document["excluded_domains"]})
+                        "expires_at":milvago_browser_agent::Timestamp::now()+time::Duration::minutes(5),"catalog_state":"ok","excluded_domains":document["excluded_domains"]})
                 };
                 if let Some(catalog) = reply["catalog"].as_object_mut() {
                     catalog.remove("native_tools");
@@ -930,6 +930,7 @@ impl Authority {
 pub fn prepare_home(home: &Path, edition: &str) -> Result<()> {
     let state = { crate::Store::open(home)?.load()? };
     static PREPARED: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+    let source=cache::source(&state)?;
     let policy_value = state
         .shadow_policy
         .as_ref()
@@ -944,6 +945,7 @@ pub fn prepare_home(home: &Path, edition: &str) -> Result<()> {
     let fingerprint = cache::hash(&serde_json::to_vec(
         &json!({"edition":edition,"origin":state.server_url,
         "anchor":state.public_key,"revision":state.shadow_revision,"generation":state.authorization_generation,
+        "hybrid":source.get("hybrid").map(|_|cache::source_hash(&source)).transpose()?,
         "config":policy_value["config"],"capabilities":policy_value["capabilities"],
         "catalog_revision":state.detection.revision,"catalog_hash":state.detection.content_hash}),
     )?);
@@ -957,7 +959,7 @@ pub fn prepare_home(home: &Path, edition: &str) -> Result<()> {
     }
     let request = json!({"protocol":cache::PROTOCOL,"op":"cache_prepare","origin":state.server_url.trim_end_matches('/'),
         "organization_anchor":state.public_key,"authorization_generation":state.authorization_generation,
-        "policy":state.shadow_policy,"catalog":state.detection.envelope});
+        "policy":source,"catalog":state.detection.envelope});
     crate::update::wake_applier(edition)?;
     let response = crate::ipc::exchange_timeout(
         &crate::update::applier_channel(edition),

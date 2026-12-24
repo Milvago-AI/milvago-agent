@@ -21,6 +21,14 @@ pub fn info() -> Result<serde_json::Value> {
     if CRX.is_empty() || XPI.is_empty() {
         return Err("this build has no embedded extensions".into());
     }
+    if !crate::native::matches_embedded_browser_ids(CHROMIUM_ID, FIREFOX_ID) {
+        return Err("embedded extension identity differs from native messaging".into());
+    }
+    #[cfg(feature="hybrid-channel")]
+    {
+        crate::publisher::extension("chromium",CHROMIUM_ID,VERSION,CRX,CRX_PROOF)?;
+        crate::publisher::extension("firefox",FIREFOX_ID,FIREFOX_VERSION,XPI,XPI_PROOF)?;
+    }
     Ok(serde_json::json!({
         "edition": EDITION, "version": VERSION, "origin": ORIGIN,
         "firefox_origin": FIREFOX_ORIGIN, "firefox_id": FIREFOX_ID, "firefox_version": FIREFOX_VERSION,
@@ -29,6 +37,70 @@ pub fn info() -> Result<serde_json::Value> {
         "crx_size": CRX.len(), "crx_sha256": crate::sha256_hex(CRX),
         "xpi_size": XPI.len(), "xpi_sha256": crate::sha256_hex(XPI),
     }))
+}
+
+#[cfg(all(test, feature = "hybrid-channel"))]
+fn release_mode() -> &'static str {
+    assert_eq!(crate::hybrid::EDITION, EDITION);
+    let publisher = option_env!("MILVAGO_PUBLISHER_V2").expect("missing publisher trust");
+    assert!(crate::publisher::parse_pin(publisher).is_ok(), "invalid publisher trust");
+    if let Some(raw) = crate::hybrid::PIN {
+        assert!(crate::hybrid::FirstContact::parse(raw).is_ok(), "invalid first-contact profile");
+        "strict"
+    } else {
+        "migration"
+    }
+}
+
+// The factory verifies the measured inputs independently. A passing test
+// for another snapshot or another issuer must not authorize this build.
+#[cfg(all(test, feature = "hybrid-channel"))]
+fn trust_receipt(kind: &str, mode: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let label = format!("{kind}/{EDITION}/{mode}");
+    let Some(source) = option_env!("MILVAGO_MACOS_SOURCE_FREEZE_SHA256") else {
+        // Non-factory extension tests have no frozen Mac source.
+        return label;
+    };
+    assert!(source.len() == 64 && source.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    let mut measurements = b"milvago/macos/release-trust/v1\0".to_vec();
+    for field in [
+        label.as_bytes(),
+        env!("CARGO_PKG_VERSION").as_bytes(),
+        source.as_bytes(),
+        option_env!("MILVAGO_PUBLISHER_V2").unwrap().as_bytes(),
+        crate::hybrid::PIN.unwrap_or("").as_bytes(),
+        CRX,
+        CRX_PROOF,
+        XPI,
+        XPI_PROOF,
+    ] {
+        measurements.extend_from_slice(&Sha256::digest(field));
+    }
+    format!("{label}/{}", crate::sha256_hex(measurements))
+}
+
+// Safari-only builds have no Chromium or Firefox packages. Their receipt
+// must never satisfy a worker expecting the two embedded signatures.
+#[cfg(all(test, feature = "hybrid-channel", any(target_os = "linux", target_os = "macos")))]
+#[test]
+#[ignore = "requires the public release anchors from a frozen Mac source"]
+fn verify_safari_only_trust() {
+    assert!(option_env!("MILVAGO_MACOS_SOURCE_FREEZE_SHA256").is_some());
+    assert!(CRX.is_empty() && XPI.is_empty());
+    let mode = release_mode();
+    println!("{}", trust_receipt("milvago-safari-only-trust", mode));
+}
+
+// Cargo also succeeds when a filter matches no tests. Report the actual
+// compiled edition and mode only after both embedded proofs have been opened.
+#[cfg(all(test, feature = "hybrid-channel"))]
+#[test]
+#[ignore = "requires signed embedded packages and the public release anchors"]
+fn verify_release_trust() {
+    let mode = release_mode();
+    assert!(info().is_ok(), "invalid embedded extension release");
+    println!("{}", trust_receipt("milvago-release-trust", mode));
 }
 
 pub struct Server {
@@ -123,22 +195,29 @@ pub fn watch_policies(last: &mut Option<Vec<&'static str>>) {
 /// agent down with it (its IPC, and so every browser's extension, fails closed); the
 /// browser verifies what it downloads, so the loss is local extension updates, logged.
 pub fn start_for_service(home: &Path, stop: Arc<AtomicBool>) -> Option<Server> {
-    crate::extension_tls::directory(home)
-        .and_then(|directory| start(&directory, stop))
-        .unwrap_or_else(|error| {
-            crate::log::error(&format!("local extension server unavailable: {error}"));
-            None
-        })
+    start_with(stop, || {
+        #[cfg(all(target_os = "macos", feature = "portable-proxy"))]
+        { crate::extension_tls::installed::service(home) }
+        #[cfg(not(all(target_os = "macos", feature = "portable-proxy")))]
+        { crate::extension_tls::server_config(&crate::extension_tls::directory(home)?) }
+    }).unwrap_or_else(|error| {
+        crate::log::error(&format!("local extension server unavailable: {error}"));
+        None
+    })
 }
 
 /// Both ports are bound before IPC readiness. No fallback to a central URL or to
 /// an arbitrary free local port if another process has occupied our address.
 pub fn start(tls_home: &Path, stop: Arc<AtomicBool>) -> Result<Option<Server>> {
+    start_with(stop, || crate::extension_tls::server_config(tls_home))
+}
+
+fn start_with(stop: Arc<AtomicBool>, tls: impl FnOnce() -> Result<Arc<rustls::ServerConfig>>) -> Result<Option<Server>> {
     if CRX.is_empty() && XPI.is_empty() {
         return Ok(None);
     }
     info()?;
-    let config = crate::extension_tls::server_config(tls_home)?;
+    let config = tls()?;
     // network.bind_address: this machine only unless an administrator opened it.
     let address = crate::config::current().listen.address;
     let plain = TcpListener::bind((address, PORT))?;
@@ -321,7 +400,12 @@ fn process_session(pid: u32) -> Option<u32> {
 fn process_session(_pid: u32) -> Option<u32> {
     None
 }
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os="linux")))]
+fn loopback_owner(_: std::net::SocketAddr, _: std::net::SocketAddr) -> Option<String> {
+    // No Linux procfs here. All unresolved clients share the bounded budget.
+    None
+}
+#[cfg(target_os="linux")]
 fn loopback_owner(peer: std::net::SocketAddr, local: std::net::SocketAddr) -> Option<String> {
     let table = if peer.is_ipv4() { "/proc/net/tcp" } else { "/proc/net/tcp6" };
     let source = std::fs::read_to_string(table).ok()?;
@@ -506,8 +590,10 @@ mod tests {
             assert_ne!(unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }, 0);
             assert_eq!(key, format!("session:{session}"));
         }
-        #[cfg(unix)]
+        #[cfg(target_os="linux")]
         assert_eq!(key, format!("uid:{}", unsafe { libc::getuid() }));
+        #[cfg(all(unix, not(target_os="linux")))]
+        assert_eq!(key, "unknown");
         let sessions: Sessions = Arc::default();
         let held: Vec<_> = (0..SESSION_LIMIT).map(|_| Share::take(&sessions, key.clone()).unwrap()).collect();
         assert!(Share::take(&sessions, key.clone()).is_none());
@@ -515,10 +601,42 @@ mod tests {
         drop(held);
         assert!(Share::take(&sessions, key).is_some());
     }
+    #[test]
+    fn empty_build_skips_the_tls_provider() {
+        if CRX.is_empty() && XPI.is_empty() {
+            let stop = Arc::new(AtomicBool::new(false));
+            assert!(start_with(stop, || panic!("unexpected TLS setup")).unwrap().is_none());
+        }
+    }
+
     fn exchange(request: &[u8], trust: bool, hostname: &'static str) -> Result<Vec<u8>> {
+        #[cfg(all(unix, feature = "hybrid-channel"))]
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        #[cfg(not(all(unix, feature = "hybrid-channel")))]
+        let provider = rustls::crypto::ring::default_provider();
+        exchange_with(request, trust, hostname, provider, rustls::DEFAULT_VERSIONS)
+    }
+
+    fn exchange_with(
+        request: &[u8],
+        trust: bool,
+        hostname: &'static str,
+        provider: rustls::crypto::CryptoProvider,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> Result<Vec<u8>> {
         let home = tempfile::tempdir()?;
-        crate::extension_tls::prepare(home.path())?;
-        let config = crate::extension_tls::server_config(home.path())?;
+        #[cfg(all(target_os = "macos", feature = "portable-proxy"))]
+        let config = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700))?;
+            let dir = crate::protected_unix::Directory::fixture(home.path())?;
+            crate::extension_tls::installed::provision(&dir)?
+        };
+        #[cfg(not(all(target_os = "macos", feature = "portable-proxy")))]
+        let config = {
+            crate::extension_tls::prepare(home.path())?;
+            crate::extension_tls::server_config(home.path())?
+        };
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         let address = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -550,8 +668,8 @@ mod tests {
             )?))?;
         }
         let config =
-            ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
-                .with_safe_default_protocol_versions()?
+            ClientConfig::builder_with_provider(provider.into())
+                .with_protocol_versions(versions)?
                 .with_root_certificates(roots)
                 .with_no_client_auth();
         let socket = DeadlineSocket {
@@ -566,12 +684,42 @@ mod tests {
             channel.write_all(request)?;
             let mut raw = Vec::new();
             channel.read_to_end(&mut raw)?;
+            #[cfg(all(unix, feature = "hybrid-channel"))]
+            {
+                assert_eq!(channel.conn.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
+                assert_eq!(
+                    channel.conn.negotiated_key_exchange_group().map(|g| g.name()),
+                    Some(rustls::NamedGroup::X25519MLKEM768)
+                );
+            }
             Ok(raw)
         })();
         drop(channel);
         let _ = worker.join().map_err(|_| "TLS worker panicked")?;
         result
     }
+    #[cfg(all(unix, feature = "hybrid-channel"))]
+    #[test]
+    fn firefox_tls_rejects_classical_key_exchange_and_tls12() {
+        let request =
+            format!("GET /ext/updates.json HTTP/1.1\r\nHost: 127.0.0.1:{FIREFOX_PORT}\r\n\r\n");
+        for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
+            let mut classical = rustls::crypto::aws_lc_rs::default_provider();
+            classical.kx_groups.retain(|group| group.name() == rustls::NamedGroup::X25519);
+            assert_eq!(classical.kx_groups.len(), 1);
+            let error = exchange_with(request.as_bytes(), true, "127.0.0.1", classical, &[version])
+                .expect_err("Firefox update server accepted a classical-only client");
+            let io = error.downcast_ref::<io::Error>().expect("TLS transport failure");
+            assert_eq!(io.kind(), io::ErrorKind::InvalidData);
+            assert!(matches!(
+                io.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()),
+                Some(rustls::Error::AlertReceived(
+                    rustls::AlertDescription::HandshakeFailure | rustls::AlertDescription::ProtocolVersion
+                ))
+            ));
+        }
+    }
+
     #[test]
     fn firefox_tls_requires_trust_and_matching_hostname() {
         let request_text =

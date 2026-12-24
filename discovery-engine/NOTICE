@@ -27,5 +27,5 @@ checks are strengthened where documented. LobeHub uses its manifest alternative
 only; LM Studio uses its greeting only. Model enumeration, inference, credentials,
 workflow data and Augustus configuration are not imported.
 
-Direct dependencies: regex 1.13.1, serde 1.0.229, serde_json 1.0.151
+Direct dependencies: regex 1.13.1, serde 1.0.230, serde_json 1.0.157
 (each MIT OR Apache-2.0). Transitive versions are pinned in Cargo.lock.

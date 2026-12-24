@@ -138,6 +138,27 @@ test('labels lent by a paste do not reach another tab, and expire',async()=>{
 
 // --- Adversarial review of tour 8 -------------------------------------------------------------------------
 const recorded=()=>{let completions=0;return {handlers:{browser_submit:req=>({ok:true,action:'observe',text:req.text,recording_required:true,durable:true,delivery_id:req.delivery_id,id:crypto.randomUUID()}),browser_complete:()=>{completions++;return {ok:true,applied:true};}},get completions(){return completions;}};};
+test('a dedicated DLP refusal outside the catalogue leaves the pending draft for its own request',async()=>{
+ const counter=recorded(),policy=policyFor(1,{dlp_control:{enabled:true,journal:true,fingerprint:'a'.repeat(64)}});
+ policy.version=4;
+ const state=await background(policy,counter.handlers);
+ try{
+  const answer=await state.ask({type:'submit',text:'Bonjour',upload:false,event:{kind:'prompt',action:'observed',characters:7,labels:[],url:PAGE}},sender);
+  assert.equal(answer.ok,true);
+  for(const body of [{model:'demo',input:'synthetic'},{input:'synthetic'}]){
+   for(let retry=0;retry<2;retry++){
+    assert.equal(state.fire('onBeforeRequest',request('https://chatgpt.com/fixture-receive',json(body))).cancel,true);
+   }
+   await settled();
+   assert.equal(counter.completions,0);
+  }
+  assert.deepEqual(state.prompts().map(e=>[e.action,e.characters,e.prompt]),[['blocked',0,undefined],['blocked',0,undefined]]);
+  assert.equal(state.fire('onBeforeRequest',request(CONVERSATION,conversation('Bonjour autre texte'))).cancel,true);
+  await settled();
+  assert.equal(counter.completions,1);
+ }finally{state.close();}
+});
+
 test('a second send of the person refused with the same body completes its own DOM record; a page retry is folded',async()=>{
  const counter=recorded(),state=await background(policyFor(1),counter.handlers);
  try{

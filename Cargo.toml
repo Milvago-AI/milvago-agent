@@ -1,11 +1,16 @@
 [package]
 name = "milvago-browser-agent"
+default-run = "milvago-browser-agent"
 version = "0.7.44"
 edition = "2024"
 publish = false
 license = "Apache-2.0"
 
 [features]
+hybrid-channel = ["dep:security-framework", "rustls/aws_lc_rs", "rcgen/aws_lc_rs", "rcgen/zeroize", "dep:slh-dsa", "dep:x509-parser"]
+safari-browser = ["dep:milvago-macos-browser-ipc", "dep:milvago-macos-artifact-identity"]
+portable-proxy = ["dep:milvago-proxy-core", "dep:milvago-proxy-inspection", "dep:milvago-proxy-transport", "dep:x509-parser", "dep:milvago-macos-flow-ipc", "dep:milvago-macos-artifact-identity"]
+network-extension = ["portable-proxy", "milvago-macos-flow-ipc/network-provider"]
 systemd-qualification = []
 windows-qualification = ["windows-sys/Win32_NetworkManagement_Dns", "windows-sys/Win32_Storage_FileSystem"]
 # Enterprise builds only: per-model control. Its implementation is not part of this
@@ -15,39 +20,51 @@ model-control = []
 enterprise-extension = []
 
 [dependencies]
+slh-dsa = { version = "=0.2.0", optional = true }
+milvago-macos-browser-ipc = { path = "macos-browser-ipc", optional = true }
+milvago-proxy-core = { path = "proxy-core", optional = true }
+milvago-proxy-inspection = { path = "proxy-inspection", optional = true }
+milvago-proxy-transport = { path = "proxy-transport", optional = true }
+x509-parser = { version = "=0.18.1", default-features = false, optional = true }
 milvago-discovery-engine = { path = "discovery-engine" }
 milvago-discovery-collector = { path = "discovery-collector" }
 aes-gcm = "=0.11.1"
 milvago-browser-engine = { path = "browser-engine", default-features = false }
 base64 = "=0.23.1"
-chrono = { version = "=0.4.45", features = ["serde"] }
 ed25519-dalek = "=3.0.0"
 fs2 = "=0.4.3"
-rand = "=0.10.2"
+rand = "=0.10.5"
 reqwest = { version = "=0.12.28", default-features = false, features = ["blocking", "json", "rustls-tls", "rustls-tls-native-roots"] }
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
-toml = "=1.1.8"
-uuid = { version = "=1.28.0", features = ["v4", "serde"] }
-zeroize = "=1.9.1"
-regex = "=1.13.1"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+toml = "=1.2.3"
+uuid = { version = "=1.29.3", features = ["v4", "serde"] }
+zeroize = "=1.9.2"
+regex = "=1.13.2"
 unicode-normalization = "=0.1.26"
 sha2 = "=0.11.0"
-unicode-security = "=0.1.2"
-rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
-rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
-time = "=0.3.55"
+unicode-security = "=0.1.3"
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "ring"] }
+time = { version = "=0.3.55", features = ["parsing"] }
 
 # The Unix socket peer credential, because UnixStream::peer_cred is unstable.
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
+milvago-macos-artifact-identity = { version = "=0.1.0", path = "macos-artifact-identity", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+milvago-macos-flow-ipc = { path = "macos-flow-ipc", optional = true }
+core-foundation = "=0.10.1"
+security-framework = { version = "=3.7.0", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_EventLog", "Win32_System_RemoteDesktop", "Win32_System_Diagnostics_Etw", "Win32_System_Time", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_Security"] }
+windows-sys = { version = "=0.101.0", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_EventLog", "Win32_System_RemoteDesktop", "Win32_System_Diagnostics_Etw", "Win32_System_Time", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_Security"] }
 windows-service = "=0.8.1"
 
 [build-dependencies]
-serde_json = "=1.0.154"
+cc = "=1.4.5"
+serde_json = "=1.0.157"
 
 [dev-dependencies]
 tempfile = "=3.27.0"
@@ -60,3 +77,20 @@ lto = "thin"
 name = "qualify_wsl_system"
 path = "examples/qualify_wsl_system.rs"
 required-features = ["windows-qualification"]
+
+[[bin]]
+name = "milvago-code-verifier"
+path = "src/bin/milvago-code-verifier.rs"
+required-features = ["portable-proxy"]
+
+[[bin]]
+name = "milvago-network-proxy"
+path = "src/bin/milvago-network-proxy.rs"
+required-features = ["network-extension"]
+
+# macOS inspects the startup thread count before the first child launch.
+[[test]]
+name = "child_startup"
+path = "tests/child_startup.rs"
+harness = false
+required-features = ["portable-proxy"]

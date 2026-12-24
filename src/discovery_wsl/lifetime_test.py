@@ -1,10 +1,10 @@
 # Kernel-backed fixture: a silent reader must die with its relay, not on stdout.
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
-import time
 
 def timed_out(_signum, _frame):
     raise TimeoutError('lifetime fixture exceeded its wall budget')
@@ -16,14 +16,16 @@ guard = sys.stdin.read(16385)
 assert 0 < len(guard) <= 16384
 
 
-def running(pid):
-    try:
-        with open('/proc/' + str(pid) + '/stat', encoding='ascii') as stream:
-            value = stream.read(8193)
-        assert len(value) <= 8192
-        return value[value.rfind(')') + 2:].split()[0] not in ('Z', 'X')
-    except FileNotFoundError:
+def exited(watcher, pidfd, milliseconds):
+    events = watcher.poll(milliseconds)
+    if not events:
         return False
+    # POLLIN marks exit, including an unreaped zombie. A reaped process
+    # can also report POLLHUP. Do not treat descriptor errors as success.
+    (fd, mask), = events
+    assert fd == pidfd and mask & select.POLLIN
+    assert not mask & ~(select.POLLIN | select.POLLHUP)
+    return True
 
 
 for enabled in (False, True):
@@ -42,14 +44,13 @@ os._exit(0)
         assert value.isdecimal() and 1 < int(value) < 2**31
         pid = int(value)
         pidfd = os.pidfd_open(pid)
-        assert running(pid)
+        watcher = select.poll()
+        watcher.register(pidfd, select.POLLIN)
+        assert not exited(watcher, pidfd, 0)
         relay.stdin.write('x')
         relay.stdin.flush()
         assert relay.wait(timeout=2) == 0
-        deadline = time.monotonic() + 0.75
-        while running(pid) and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert running(pid) != enabled, 'reader lifetime did not match its relay guard'
+        assert exited(watcher, pidfd, 750) == enabled, 'reader lifetime did not match its relay guard'
     finally:
         if pidfd is not None:
             try:

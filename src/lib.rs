@@ -3,7 +3,9 @@ use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::{DateTime, Utc};
+extern crate self as milvago_browser_agent;
+mod timestamp;
+pub use timestamp::Timestamp;
 use ed25519_dalek::{Signature, VerifyingKey};
 use fs2::FileExt;
 use rand::{TryRng, rngs::SysRng};
@@ -35,10 +37,27 @@ pub fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
     output
 }
 
+pub mod agent_channel;
+#[cfg(all(target_os = "linux", feature = "hybrid-channel"))]
+pub mod linux_package;
+#[cfg(feature = "hybrid-channel")]
+pub mod policy_keys;
+#[cfg(feature = "hybrid-channel")]
+pub mod hybrid;
+#[cfg(feature="hybrid-channel")]
+mod publisher;
+pub mod signed_documents;
+pub mod child_process;
 pub mod bootstrap;
 pub mod config;
+#[doc(hidden)]
+pub mod proxy_state;
  pub mod detection;
 pub mod discovery;
+#[cfg(any(target_os="macos",all(test,target_os="linux")))]
+mod discovery_macos;
+#[cfg(any(target_os="macos",all(test,target_os="linux")))]
+mod discovery_macos_host;
 pub mod discovery_vmware;
 pub mod discovery_wsl;
 mod discovery_reservation;
@@ -47,22 +66,48 @@ pub mod discovery_system_protocol;
 pub mod discovery_windows_system;
 #[cfg(target_os = "linux")]
 pub mod discovery_privileged;
+#[cfg(any(target_os="linux",target_os="macos",test))]
+mod installation_binding;
+#[cfg(any(target_os="macos",test))]
+mod macos_proxy_binding;
+#[cfg(any(target_os="linux",test))]
+pub(crate) mod linux_proxy_binding;
 mod discovery_system;
 mod discovery_guests;
 mod discovery_network;
 mod discovery_runtime_channels;
 pub mod eventlog;
 pub mod ipc;
+#[cfg(feature="safari-browser")]
+pub mod browser_macos;
+#[cfg(unix)]
+mod protected_unix;
+#[cfg(any(unix,windows))]
+pub mod installed_input;
+#[cfg(any(windows,test))]
+mod windows_source;
 pub mod health;
 pub mod extension_update;
 pub mod extension_tls;
 pub mod log;
 pub mod native;
 pub mod model_access;
+#[cfg(feature = "portable-proxy")]
+pub mod proxy;
+#[cfg(any(all(target_os = "macos", feature = "portable-proxy"), all(test, unix)))]
+mod maintenance_diagnostic;
 pub mod session_user;
+#[cfg(unix)]
+pub mod service_signals;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(any(target_os="macos",all(test,unix)))]
+mod macos_file_identity;
 pub mod shadow;
 #[cfg(test)]
 mod shadow_tests;
+#[cfg(test)]
+mod shadow_response_tests;
 pub mod update;
 pub mod update_host;
 #[cfg(any(windows, test))]
@@ -102,8 +147,8 @@ pub struct Collection {
 pub struct Policy {
     pub version: u32,
     pub revision: u64,
-    pub issued_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub issued_at: Timestamp,
+    pub expires_at: Timestamp,
     pub rules: Vec<Rule>,
     pub collection: Collection,
 }
@@ -117,7 +162,7 @@ pub struct Envelope {
 #[serde(deny_unknown_fields)]
 pub struct Event {
     pub id: Uuid,
-    pub occurred_at: DateTime<Utc>,
+    pub occurred_at: Timestamp,
     pub provider: String,
     pub action: String,
     pub source: String,
@@ -135,8 +180,14 @@ pub struct Provision {
 }
 #[derive(Serialize, Deserialize, Default)]
 pub struct State {
+    #[cfg(feature="hybrid-channel")]
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub hybrid: Option<hybrid::Binding>,
     #[serde(default)]
     pub discovery: discovery::Cache,
+    #[cfg(all(target_os="macos",feature="hybrid-channel"))]
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub managed_browser: Option<browser_broker::macos::Identity>,
     #[serde(default)]
     pub browser_broker_receipt: Option<browser_broker::AgentReceipt>,
     #[serde(default)]
@@ -164,27 +215,30 @@ pub struct State {
     /// cannot reinstall authorization after revocation.
     #[serde(default)]
     pub authorization_generation: u64,
+    /// Preserved by every new state writer, including builds without the proxy.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub proxy_authority_floor: Option<proxy_state::AuthorityFloor>,
     /// Outcome and time of the last policy synchronization attempt. They exist so
     /// the IPC policy answer can report reachability without performing a network
     /// round trip of its own while holding the exclusive store lock.
     #[serde(default)]
     pub shadow_online: bool,
     #[serde(default)]
-    pub shadow_synced_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub shadow_synced_at: Option<Timestamp>,
     /// Time of the last delivery attempt, reserved before releasing the lock.
     /// Both protocol versions share this cooldown against repeated IPC triggers.
     #[serde(default)]
-    pub shadow_flushed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub shadow_flushed_at: Option<Timestamp>,
     #[serde(default)]
-    pub association_attempted_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub association_attempted_at: Option<Timestamp>,
     /// Keys are restricted to the compiled browser-platform vocabulary.
     #[serde(default)]
-    pub enforcement_attempts: std::collections::BTreeMap<String, chrono::DateTime<chrono::Utc>>,
+    pub enforcement_attempts: std::collections::BTreeMap<String, Timestamp>,
     /// Last time each browser's extension talked to this agent. Reported to the
     /// server so an extension a user disabled stops looking like an absence of AI
     /// use. Bounded by the browser vocabulary, so it cannot grow.
     #[serde(default)]
-    pub browsers: std::collections::BTreeMap<String, chrono::DateTime<chrono::Utc>>,
+    pub browsers: std::collections::BTreeMap<String, Timestamp>,
     #[serde(default)]
     pub shadow_queue: Vec<shadow::ShadowEvent>,
     /// Internal kernel-principal quota ownership, never a telemetry identity.
@@ -257,7 +311,7 @@ pub fn verify_policy(
     env: &Envelope,
     key: &str,
     min_revision: u64,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Policy> {
     if env.payload.len() > 128 * 1024 {
         return Err("policy too large".into());
@@ -273,9 +327,9 @@ pub fn verify_policy(
     if p.version != 1
         || p.revision < min_revision
         || p.expires_at <= now
-        || p.issued_at > now + chrono::Duration::seconds(60)
+        || p.issued_at > now + time::Duration::seconds(60)
         || p.expires_at <= p.issued_at
-        || p.expires_at - p.issued_at > chrono::Duration::hours(24)
+        || p.expires_at - p.issued_at > time::Duration::hours(24)
         || p.collection.prompt_content
         || p.rules.len() > 500
     {
@@ -342,6 +396,11 @@ fn replace_with(tmp: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
 }
 #[cfg(windows)]
 fn os_wrap(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
+    os_wrap_bound(bytes, encrypt, &[])
+}
+
+#[cfg(windows)]
+fn os_wrap_bound(bytes: &[u8], encrypt: bool, context: &[u8]) -> Result<Vec<u8>> {
     use windows_sys::Win32::{
         Foundation::LocalFree,
         Security::Cryptography::{
@@ -361,6 +420,17 @@ fn os_wrap(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
         cbData: bytes.len().try_into()?,
         pbData: bytes.as_ptr() as *mut u8,
     };
+    // Keep an absent entropy parameter for the historical state key. Bind
+    // device keys to the same installation and certificate as on Unix.
+    let entropy = CRYPT_INTEGER_BLOB {
+        cbData: context.len().try_into()?,
+        pbData: context.as_ptr() as *mut u8,
+    };
+    let binding = if context.is_empty() {
+        std::ptr::null()
+    } else {
+        &entropy as *const _
+    };
     let mut output = CRYPT_INTEGER_BLOB {
         cbData: 0,
         pbData: std::ptr::null_mut(),
@@ -370,7 +440,7 @@ fn os_wrap(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
             CryptProtectData(
                 &input,
                 std::ptr::null(),
-                std::ptr::null(),
+                binding,
                 std::ptr::null(),
                 std::ptr::null(),
                 flags,
@@ -380,7 +450,7 @@ fn os_wrap(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
             CryptUnprotectData(
                 &input,
                 std::ptr::null_mut(),
-                std::ptr::null(),
+                binding,
                 std::ptr::null(),
                 std::ptr::null(),
                 flags,
@@ -394,6 +464,10 @@ fn os_wrap(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     let result =
         unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
     unsafe {
+        zeroize::Zeroize::zeroize(std::slice::from_raw_parts_mut(
+            output.pbData,
+            output.cbData as usize,
+        ));
         LocalFree(output.pbData as *mut _);
     }
     Ok(result)
@@ -450,13 +524,16 @@ impl Store {
     /// Archive deleted identity data under the existing machine-protected key.
     /// Never replay these events as a newly enrolled device.
     pub(crate) fn archive_identity(&self) -> Result<()> {
-        let raw = fs::read(self.dir.join("state.bin"))?;
-        if raw.len() > STATE_LIMIT { return Err("state exceeds limit".into()); }
+        let raw = read_regular(&self.dir.join("state.bin"), STATE_LIMIT)?;
         atomic_private(&self.dir.join(format!("retired-identity-{}.bin", uuid::Uuid::new_v4())), &raw)
     }
 
     /// Observational access: no creation, permission changes or waiting for a writer.
     pub fn read_existing(dir: &Path) -> Result<Self> {
+        Self::lock_existing(dir, false)
+    }
+
+    pub(crate) fn lock_existing(dir: &Path, exclusive: bool) -> Result<Self> {
         for name in ["state.lock", "state.key", "state.bin"] {
             for part in dir.join(name).ancestors() {
                 let metadata = fs::symlink_metadata(part)?;
@@ -469,7 +546,11 @@ impl Store {
             }
         }
         let lock = open_regular(&dir.join("state.lock"))?;
-        fs2::FileExt::try_lock_shared(&lock)?;
+        if exclusive {
+            fs2::FileExt::try_lock_exclusive(&lock)?;
+        } else {
+            fs2::FileExt::try_lock_shared(&lock)?;
+        }
         let mut decoded = os_wrap(&read_regular(&dir.join("state.key"), 4096)?, false)?;
         let key = decoded.as_slice().try_into().map_err(|_| "invalid state key")?;
         decoded.zeroize();
@@ -551,6 +632,15 @@ impl Store {
         })
     }
     pub fn load(&self) -> Result<State> {
+        #[cfg(feature="hybrid-channel")]
+        return self.load_checked(None);
+        #[cfg(not(feature="hybrid-channel"))]
+        self.load_checked()
+    }
+    fn load_checked(
+        &self,
+        #[cfg(feature="hybrid-channel")] change: Option<&hybrid::ServerRootChange>,
+    ) -> Result<State> {
         let p = self.dir.join("state.bin");
         if !p.exists() {
             return Ok(State::default());
@@ -572,11 +662,17 @@ impl Store {
         let parsed: std::result::Result<State, _> = serde_json::from_slice(&plain);
         plain.zeroize();
         let mut state = parsed?;
+        #[cfg(not(feature="hybrid-channel"))]
+        if state.credential.starts_with("mtls-v1:") {
+            return Err("this installation requires hybrid-channel".into());
+        }
+        #[cfg(feature="hybrid-channel")]
+        hybrid::validate_binding_for(&state, change)?;
         browser_queue_quota::prune(&mut state);
         Ok(state)
     }
     pub fn save(&self, state: &State) -> Result<()> {
-        let mut plain = serde_json::to_vec(state)?;
+        let mut plain = zeroize::Zeroizing::new(serde_json::to_vec(state)?);
         if plain.len() > STATE_LIMIT - 64 {
             return Err("state is full".into());
         }
@@ -605,10 +701,15 @@ impl Store {
 /// configured — which can only ever add a certificate authority, never disable
 /// verification. See [`config::apply_tls`].
 pub fn client() -> Result<reqwest::blocking::Client> {
-    Ok(config::apply_tls(
+    client_with_config(config::current())
+}
+
+pub(crate) fn client_with_config(settings: config::Config) -> Result<reqwest::blocking::Client> {
+    Ok(config::apply_configured_tls(
         reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(8))
             .redirect(reqwest::redirect::Policy::none()),
+        settings,
     )?
     .build()?)
 }
@@ -621,6 +722,23 @@ pub(crate) fn bounded_json<T: serde::de::DeserializeOwned>(response: reqwest::bl
         return Err("server reply exceeds limit".into());
     }
     Ok(serde_json::from_slice(&bytes)?)
+}
+pub(crate) fn enrollment_request(origin: &reqwest::Url, path: &str) -> Result<reqwest::blocking::RequestBuilder> {
+    #[cfg(feature="hybrid-channel")]
+    if let Some(raw) = hybrid::PIN {
+        return hybrid::FirstContact::parse(raw)?.request(origin, path, config::current().proxy.transpose()?);
+    }
+    Ok(client()?.post(origin.join(path)?))
+}
+pub fn device_request(state: &State, method: reqwest::Method, path: &str) -> Result<reqwest::blocking::RequestBuilder> {
+    #[cfg(feature="hybrid-channel")]
+    if let Some(binding) = state.hybrid.as_ref() {
+        return binding.client(state)?.request(method,path);
+    }
+    if state.credential.starts_with("mtls-v1:") || option_env!("MILVAGO_HYBRID_BOOTSTRAP").is_some() {
+        return Err("missing hybrid identity".into());
+    }
+    Ok(client()?.request(method, api_url(state,path)?).bearer_auth(&state.credential))
 }
 pub fn api_url(state: &State, path: &str) -> Result<reqwest::Url> {
     Ok(trusted_url(&state.server_url)?.join(path)?)
@@ -643,7 +761,7 @@ pub fn enroll(store: &Store, provision: &Provision, hostname: &str) -> Result<()
         device_id: String,
         credential: String,
     }
-    let reply=client()?.post(url.join("/v1/enroll")?).json(&serde_json::json!({"token":provision.token,"hostname":hostname,"platform":std::env::consts::OS,"version":env!("CARGO_PKG_VERSION"),"machine_domains":bootstrap::machine_domains()})).send()?.error_for_status()?;
+    let reply=enrollment_request(&url,"/v1/enroll")?.json(&serde_json::json!({"token":provision.token,"hostname":hostname,"platform":std::env::consts::OS,"version":env!("CARGO_PKG_VERSION"),"machine_domains":bootstrap::machine_domains()})).send()?.error_for_status()?;
     let reply: Reply = bounded_json(reply, 64 * 1024)?;
     if reply.credential.is_empty() {
         return Err("empty device credential".into());
@@ -654,13 +772,51 @@ pub fn enroll(store: &Store, provision: &Provision, hostname: &str) -> Result<()
     state.credential = reply.credential;
     store.save(&state)
 }
+/// Read the original signed policy plus its device-bound short-lived proof.
+/// The original size limit and all policy-specific checks remain in force.
+pub fn read_short_policy(
+    state: &State,
+    scope: &str,
+    response: reqwest::blocking::Response,
+    limit: u64,
+) -> Result<(Envelope, Option<[String; 3]>)> {
+    if limit > 256 * 1024
+        || !matches!(
+            scope,
+            "legacy-browser" | "discovery" | "execution" | "browser-extensions" | "reinstallation"
+        )
+    {
+        return Err("unsupported short policy".into());
+    }
+    #[cfg(feature = "hybrid-channel")]
+    if state.hybrid.is_some() {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Delivery {
+            envelope: Envelope,
+            proof: [String; 3],
+        }
+        let delivery: Delivery = bounded_json(response, limit + 8192)?;
+        if serde_json::to_vec(&delivery.envelope)?.len() as u64 > limit {
+            return Err("oversized signed policy".into());
+        }
+        hybrid::verify_short_policy(state, scope, &delivery.envelope, &delivery.proof)?;
+        return Ok((delivery.envelope, Some(delivery.proof)));
+    }
+    if scope == "reinstallation"
+        || state.credential.starts_with("mtls-v1:")
+        || option_env!("MILVAGO_HYBRID_BOOTSTRAP").is_some()
+    {
+        return Err("authenticated policy proof required".into());
+    }
+    Ok((bounded_json(response, limit)?, None))
+}
+
 pub fn refresh(state: &mut State) -> Result<Policy> {
     if state.credential.is_empty() {
         return Err("not enrolled".into());
     }
-    let response = client()?
-        .get(api_url(state, "/v1/policy")?)
-        .bearer_auth(&state.credential)
+    let response = device_request(state,reqwest::Method::GET,"/v1/policy")?
         .send()?;
     if matches!(
         response.status(),
@@ -669,27 +825,24 @@ pub fn refresh(state: &mut State) -> Result<Policy> {
         shadow::revoke_authorization(state);
         return Err("endpoint authorization revoked or refused".into());
     }
-    let response = response.error_for_status()?;
-    if response.content_length().unwrap_or(0) > 160 * 1024 {
-        return Err("policy response too large".into());
-    }
-    let mut raw = Vec::new();
-    response.take(160 * 1024 + 1).read_to_end(&mut raw)?;
-    if raw.len() > 160 * 1024 {
-        return Err("policy response too large".into());
-    }
-    let envelope: Envelope = serde_json::from_slice(&raw)?;
-    let policy = verify_policy(&envelope, &state.public_key, state.max_revision, Utc::now())?;
+    let (envelope,_proof) = read_short_policy(state,"legacy-browser",response.error_for_status()?,160*1024)?;
+    let policy = verify_policy(&envelope, &state.public_key, state.max_revision, Timestamp::now())?;
+    #[cfg(feature="hybrid-channel")]
+    if let Some(binding)=state.hybrid.as_mut(){binding.legacy_proof=_proof;}
     state.max_revision = policy.revision;
     state.policy = Some(envelope);
     Ok(policy)
 }
 pub fn cached_policy(state: &State) -> Result<Policy> {
+    #[cfg(feature="hybrid-channel")]
+    if let Some(b)=state.hybrid.as_ref(){
+        hybrid::verify_short_policy(state,"legacy-browser",state.policy.as_ref().ok_or("missing policy")?,b.legacy_proof.as_ref().ok_or("missing policy proof")?)?;
+    }else if hybrid::PIN.is_some(){return Err("certificate policy required".into());}
     verify_policy(
         state.policy.as_ref().ok_or("policy unavailable")?,
         &state.public_key,
         state.max_revision,
-        Utc::now(),
+        Timestamp::now(),
     )
 }
 pub fn enqueue(state: &mut State, provider: &str, characters: u32) -> Result<Uuid> {
@@ -708,7 +861,7 @@ pub fn enqueue(state: &mut State, provider: &str, characters: u32) -> Result<Uui
     let id = Uuid::new_v4();
     let event = Event {
         id,
-        occurred_at: Utc::now(),
+        occurred_at: Timestamp::now(),
         provider: provider.to_string(),
         action: action.to_string(),
         source: "browser".to_string(),
@@ -728,9 +881,7 @@ pub fn flush(state: &mut State) -> Result<usize> {
         accepted_ids: Vec<Uuid>,
     }
     let batch: Vec<Event> = state.queue.iter().take(100).cloned().collect();
-    let response = client()?
-        .post(api_url(state, "/v1/events")?)
-        .bearer_auth(&state.credential)
+    let response = device_request(state,reqwest::Method::POST,"/v1/events")?
         .json(&serde_json::json!({"events":batch}))
         .send()?;
     if matches!(response.status().as_u16(), 401 | 403) {
@@ -826,12 +977,12 @@ mod tests {
     }
     fn signed(revision: u64) -> (Envelope, String) {
         let key = SigningKey::from_bytes(&[37u8; 32]);
-        let now = Utc::now();
+        let now = Timestamp::now();
         let p = Policy {
             version: 1,
             revision,
             issued_at: now,
-            expires_at: now + chrono::Duration::minutes(10),
+            expires_at: now + time::Duration::minutes(10),
             rules: vec![],
             collection: Collection {
                 prompt_content: false,
@@ -850,13 +1001,13 @@ mod tests {
     #[test]
     fn signature_tamper_replay_expiry() {
         let (e, k) = signed(4);
-        assert!(verify_policy(&e, &k, 4, Utc::now()).is_ok());
-        assert!(verify_policy(&e, &k, 5, Utc::now()).is_err());
-        assert!(verify_policy(&e, &k, 0, Utc::now() + chrono::Duration::hours(1)).is_err());
+        assert!(verify_policy(&e, &k, 4, Timestamp::now()).is_ok());
+        assert!(verify_policy(&e, &k, 5, Timestamp::now()).is_err());
+        assert!(verify_policy(&e, &k, 0, Timestamp::now() + time::Duration::hours(1)).is_err());
         let mut tampered = e.clone();
         tampered.payload = STANDARD.encode(b"{}");
-        assert!(verify_policy(&tampered, &k, 0, Utc::now()).is_err());
-        assert!(verify_policy(&e, &STANDARD.encode([1u8; 32]), 0, Utc::now()).is_err());
+        assert!(verify_policy(&tampered, &k, 0, Timestamp::now()).is_err());
+        assert!(verify_policy(&e, &STANDARD.encode([1u8; 32]), 0, Timestamp::now()).is_err());
     }
     #[test]
     fn urls_are_origins() {

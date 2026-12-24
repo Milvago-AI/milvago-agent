@@ -1,0 +1,13 @@
+[package]
+name = "milvago-proxy-inspection"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+milvago-proxy-core = { path = "../proxy-core" }
+milvago-dlp-engine = { path = "../dlp-engine" }
+serde = "=1.0.230"
+serde_json = { version = "=1.0.157", features = ["raw_value"] }

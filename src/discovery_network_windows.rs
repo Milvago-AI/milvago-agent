@@ -450,7 +450,7 @@ mod native {
         }
         let session = Session { handle, properties };
         let mut ids = EVENT_FILTER_EVENT_ID {
-            FilterIn: true,
+            FilterIn: u8::from(true),
             Reserved: 0,
             Count: 1,
             Events: [3006],

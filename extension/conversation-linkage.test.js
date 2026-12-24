@@ -9,6 +9,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
+import fileListUtils from 'jsdom/lib/generated/idl/utils.js';
 import { webcrypto } from 'node:crypto';
 // The content script reads its API namespace once, at load.
 globalThis.chrome = { storage: { local: { async get() { return {}; }, async set() {} } } };
@@ -145,10 +146,8 @@ test('an attachment joins the exchange it belongs to, not a thread of its own', 
     const input = f.doc.createElement('input');
     input.type = 'file';
     f.doc.body.appendChild(input);
-    // jsdom exposes no way to fill a FileList; the capture only reads `length`, the
-    // items by index and their `name`, never a byte.
-    const files = [{ name: 'synthetic-document.png' }];
-    Object.defineProperty(input, 'files', { value: files });
+    const file = new f.dom.window.File(['x'], 'synthetic-document.png');
+    fileListUtils.implForWrapper(input.files).push(fileListUtils.implForWrapper(file));
 
     await f.controller.upload(trusted('change', input));
     const attachment = f.submits().at(-1);

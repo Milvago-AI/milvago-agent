@@ -267,20 +267,20 @@
   }
   function warningReceipts(answer){const ids=Array.isArray(answer.dlp_receipts)?answer.dlp_receipts:[answer.dlp_receipt];return ids.length>0&&ids.length<=32&&ids.every(validReceipt)?ids:null;}
   async function acknowledgeWarning(answer){
-   const ids=warningReceipts(answer);if(!ids)return false;
-   for(const receipt of ids){const ack=await message({type:'dlp-confirmed',receipt});if(ack?.ok!==true||ack?.applied!==true)return false;}
+   const ids=warningReceipts(answer);if(!ids){return false;}
+   for(const receipt of ids){const ack=await message({type:'dlp-confirmed',receipt});if(ack?.ok!==true||ack?.applied!==true){return false;}}
    return true;
   }
   function cancelWarning(answer){for(const receipt of warningReceipts(answer)||[]){void message({type:'dlp-cancelled',receipt});}}
   async function confirmUpload(answer){
-   if(!warningReceipts(answer))return false;
+   if(!warningReceipts(answer)){return false;}
    return new Promise(resolve=>{
     let done=false,accepting=false,watch,timeout,shown;
-    const finish=value=>{if(done)return;done=true;win.clearInterval(watch);win.clearTimeout(timeout);resolve(value);};
+    const finish=value=>{if(done){return;}done=true;win.clearInterval(watch);win.clearTimeout(timeout);resolve(value);};
     notice('Confirmation requise',answer.reason||'Vérifiez cet envoi avant de confirmer.',undefined,async()=>{accepting=true;finish(await acknowledgeWarning(answer));},'Confirmer le transfert',()=>{cancelWarning(answer);finish(false);});
     shown=overlay;
-    watch=win.setInterval(()=>{if(disposed||!accepting&&overlay!==shown)finish(false);},100);
-    timeout=win.setTimeout(()=>{if(overlay===shown)close();cancelWarning(answer);finish(false);},10*60*1000);
+    watch=win.setInterval(()=>{if(disposed||!accepting&&overlay!==shown){finish(false);}},100);
+    timeout=win.setTimeout(()=>{if(overlay===shown){close();}cancelWarning(answer);finish(false);},10*60*1000);
    });
   }
   async function completeInspection(answer,editor,text,intent,snapshot){
@@ -289,7 +289,7 @@
    if(answer.action==='redirect'){onRedirectInspection(answer,text,labels);return;}
    const allow=async()=>{
     if(!unchanged(snapshot)||!editor.isConnected||A.read(editor)!==text){return;}
-    let approvalId;if(answer.confirmation===true){if(!(await acknowledgeWarning(answer))){notice('Envoi en attente','La confirmation a expiré. Réessayez.');return;}approvalId=answer.dlp_receipt;if(!unchanged(snapshot)||A.read(editor)!==text)return;}
+    let approvalId;if(answer.confirmation===true){if(!(await acknowledgeWarning(answer))){notice('Envoi en attente','La confirmation a expiré. Réessayez.');return;}approvalId=answer.dlp_receipt;if(!unchanged(snapshot)||A.read(editor)!==text){return;}}
     // The submitted text is whatever the editor actually contains: the agent inspects it
     // again on submit and rejects any difference from what it approved.
     // Held while the draft is rewritten: a send in that window would inspect a half-written draft.
@@ -342,6 +342,28 @@
   // when the actual selected FileList exists. Never read file contents.
   let uploadReplay;const fileSelections=new WeakMap();
 
+  // A stopped event alone leaves a file available to the page and its forms.
+  // Hold the original FileList off the input until this exact selection is approved.
+  function holdSelection(target,list,files,changePending){
+   try{
+    const empty=document.createElement('input');empty.type='file';
+    target.files=empty.files;
+    const held=target.files;
+    if(held?.length===0&&sameFiles(list,files)){
+     const selection={held,list,changePending,form:target.form};
+     selection.invalidate=()=>{if(fileSelections.get(target)===selection){fileSelections.delete(target);}};
+     selection.form?.addEventListener('reset',selection.invalidate,true);
+     target.addEventListener('cancel',selection.invalidate,true);
+     fileSelections.set(target,selection);
+     return selection;
+    }
+   }catch{/* A browser that cannot detach a selection cannot resume it. */}
+   target.value='';
+   return null;
+  }
+  function currentSelection(target,selection){
+   return fileSelections.get(target)===selection&&target.form===selection.form&&target.files===selection.held&&selection.held.length===0;
+  }
   function createUploadReplay(event,picker,files){
    if(picker){return new win.Event('change',{bubbles:true,cancelable:true});}
    else{
@@ -352,25 +374,31 @@
    }
   }
 
-  async function inspectUpload(event,picker,target,snapshot,files,resume){
+  async function inspectUpload(event,picker,target,snapshot,files,resume,selection){
    pending=true;
    try{
     const answer=await message({type:'inspect',text:'',upload:true});
-    if(!unchanged(snapshot)||!target?.isConnected){return;}
+    if(!unchanged(snapshot)||!target?.isConnected||(picker&&!currentSelection(target,selection))){return;}
     // A refusal by the policy is final and recorded; a control that did not answer may be retried.
     if(answer.ok&&answer.action==='block'){if(!answer.dlp_recorded){void emit('prompt','','blocked',Array.isArray(answer.labels)?answer.labels:[],win.crypto.randomUUID(),undefined,{decision_reason:'upload_blocked',...(policy?.config.collection.store_file_names?{files:fileNames(files)}:{})});}notice('Fichier refusé',answer.reason||'Le contrôle local refuse ce transfert.');return;}
-    let approvalId;if(answer.ok&&answer.action==='review'&&answer.confirmation===true){if(!(await confirmUpload(answer)))return;approvalId=answer.dlp_receipt;if(!unchanged(snapshot)||!target.isConnected)return;}
+    let approvalId;if(answer.ok&&answer.action==='review'&&answer.confirmation===true){if(!(await confirmUpload(answer))){return;}approvalId=answer.dlp_receipt;if(!unchanged(snapshot)||!target.isConnected){return;}}
     else if(!answer.ok||answer.action!=='observe'){notice('Fichier en attente',answer.reason||'Le contrôle local refuse ce transfert.');return;}
     draftCorrelation=draftCorrelation||win.crypto.randomUUID();
     // Each file by the fingerprint of its name and its size: the worker approves a text file of the
     // selection on them, once, without ever holding the name.
     const named=win.crypto.subtle?await Promise.all(files.filter(file=>typeof file?.name==='string'&&file.name&&Number.isSafeInteger(file.size)).slice(0,20).map(async file=>({name:await textFingerprint(file.name),size:file.size}))):[];
+    if(!unchanged(snapshot)||!target.isConnected||(picker&&!currentSelection(target,selection))){return;}
     const final=await message({type:'submit',text:'',upload:true,files:named,...(approvalId?{approval_id:approvalId}:{}),event:{kind:'prompt',action:'observed',characters:0,labels:[],url:location.href,correlation_id:draftCorrelation,...(policy?.config.collection.store_file_names?{files:fileNames(files)}:{})}});
     if(!final.ok||final.action!=='observe'||final.text!==''||(final.recording_required!==false&&(final.durable!==true||!validReceipt(final.delivery_id)))||!unchanged(snapshot)||!target.isConnected){notice('Fichier en attente',final.reason||'La validation finale a échoué.');return;}
+    if(picker){
+     if(!currentSelection(target,selection)||!sameFiles(selection.list,files)){return;}
+     try{target.files=selection.list;}catch{return;}
+     if(!sameFiles(target.files,files)){target.value='';return;}
+    }
     const resumedFiles=replayedFiles(picker,event,target,resume);
     if(!sameFiles(resumedFiles,files)){notice('Fichier en attente',final.reason||'La validation finale a échoué.');return;}
     if(picker){attached.clear();}attach(files);uploadReplay=resume;
-    try{if(picker){const input=new win.Event('input',{bubbles:true,cancelable:false});uploadReplay=input;target.dispatchEvent(input);uploadReplay=resume;}target.dispatchEvent(resume);}finally{uploadReplay=null;}
+    try{if(picker){const input=new win.Event('input',{bubbles:true,cancelable:false});uploadReplay=input;target.dispatchEvent(input);if(!sameFiles(target.files,files)||!target.isConnected){return;}uploadReplay=resume;}target.dispatchEvent(resume);}finally{uploadReplay=null;}
     return true;
    }finally{pending=false;}
   }
@@ -379,17 +407,35 @@
    if(event===uploadReplay){return;}
    if(!event.isTrusted){return;}
    const {picker,list}=uploadSelection(event);
-   if(!list?.length){if(picker){attached.clear();draftCorrelation=null;draftEpoch++;fileSelections.delete(event.target);}return;}
+   const target=event.target;
+   if(picker&&event.type==='change'){
+    const prior=fileSelections.get(target);
+    if(prior?.changePending&&currentSelection(target,prior)){stop(event);prior.changePending=false;return;}
+   }
+   if(!list?.length){if(picker){attached.clear();draftCorrelation=null;draftEpoch++;fileSelections.delete(target);}return;}
    stop(event);
-   if(picker&&event.type==='change'){const selection=fileSelections.get(event.target);if(selection?.changePending&&sameFiles(list,selection.files)){selection.changePending=false;return;}}
-   draftEpoch++;if(pending){return;}
-   const target=event.target,snapshot=state(),files=Array.from(list||[]);
-   if(picker){fileSelections.set(target,{files,changePending:event.type==='input'});}
+   draftEpoch++;
+   const snapshot=state(),files=Array.from(list);
+   let selection;
+   if(picker){
+    attached.clear();
+    fileSelections.delete(target);
+    if(pending){target.value='';return;}
+    selection=holdSelection(target,list,files,event.type==='input');
+    if(!selection){notice('Fichier en attente','Impossible de vérifier cette sélection.');return;}
+   }else if(pending){return;}
    // The event data store is readable only during dispatch. Preserve File references
    // synchronously; no contents or names are read here.
    const resume=createUploadReplay(event,picker,files);if(!resume){return;}
-   const run=inspectUpload(event,picker,target,snapshot,files,resume).catch(()=>false);uploading=run;
-   try{await run;}finally{if(uploading===run){uploading=null;}}
+   const run=inspectUpload(event,picker,target,snapshot,files,resume,selection).catch(()=>false);uploading=run;
+   try{await run;}finally{
+    if(selection){
+     selection.form?.removeEventListener('reset',selection.invalidate,true);
+     target.removeEventListener('cancel',selection.invalidate,true);
+     selection.invalidate();
+    }
+    if(uploading===run){uploading=null;}
+   }
   }
   // Pasted or dropped text under masking: held in the capture phase before any page handler,
   // inspected by the agent (in pieces when long), shown for review when masked, then given to the
@@ -468,7 +514,7 @@
    const put=async()=>{
     if(!here()){return;}
     if(answer.confirmation===true&&!(await acknowledgeWarning(answer))){notice('Collage refusé','La confirmation a expiré. Réessayez.');return;}
-    if(!here())return;
+    if(!here()){return;}
     if(typeof answer.token==='string'){
      const confirmed=await message({type:'paste-confirm',token:answer.token});
      if(!confirmed?.ok){notice('Collage refusé',confirmed?.reason||'Le texte contrôlé n’a pas pu être inséré.');return;}

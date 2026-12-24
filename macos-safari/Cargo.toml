@@ -1,0 +1,24 @@
+[package]
+name = "milvago-macos-safari"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[features]
+commercial = []
+
+[dependencies]
+milvago-macos-browser-ipc = { path = "../macos-browser-ipc", features = ["app-extension"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+zeroize = "=1.9.2"
+
+[build-dependencies]
+cc = "=1.4.5"
+
+[dev-dependencies]
+tempfile = "=3.27.0"

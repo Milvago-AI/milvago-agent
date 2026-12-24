@@ -3,12 +3,34 @@ import assert from 'node:assert/strict';
 import {validPolicy,eventForPolicy} from './policy.js';
 import './adapters.js';
 import {contentControl,requestDecision,nameDigest} from './model-access.js';
+import {wireFacts} from './detection.js';
 
 const policy=()=>({version:4,revision:20,expires_at:'2099-01-01T00:00:00Z',config:{
  services:[{id:'chatgpt',domains:['chatgpt.com'],enabled:true,mode:'observe'}],model_access:[],
  collection:{enabled:false,store_content:false},protection:{keywords:[],block_uploads:false},privacy:{enabled:false},
  dlp_control:{enabled:true,journal:true,fingerprint:'a'.repeat(64)}
 }});
+test('dedicated DLP holds explicit JSON drafts outside catalogue routes without changing page traffic',()=>{
+ const p=policy(),url='https://chatgpt.com/fixture-receive';
+ function check(body,method='POST'){
+  const details={url,method,type:'xmlhttprequest',tabId:1,requestBody:{raw:[{bytes:new TextEncoder().encode(JSON.stringify(body)).buffer}]}};
+  const wire=wireFacts(details,null,new URL(url));
+  return requestDecision(details,p,wire,[{kind:'send',text:'synthetic'}]);
+ }
+ for(const method of ['POST','PUT','PATCH','DELETE']){
+  for(const body of [{input:'synthetic'},{prompt:'synthetic'},{messages:[{content:'synthetic'}]},{input:{image:'fixture'}},{model:'demo',input:'synthetic'}]){
+   assert.equal(check(body,method)?.reason,'control_unavailable',method+' '+Object.keys(body));
+  }
+  for(const body of [{status:'ok'},{model:'demo'},{input:false},{input:null},{message_count:3}]){
+   assert.equal(check(body,method),null);
+  }
+ }
+ p.config.dlp_control.enabled=false;
+ p.config.privacy.enabled=true;
+ assert.equal(check({input:'synthetic'}),null);
+ assert.equal(check({model:'demo',input:'synthetic'})?.reason,'control_unavailable');
+});
+
 test('v4 seals controlled transports independently of legacy Shadow masking',()=>{
  const p=policy();assert.equal(validPolicy(p),true);assert.equal(contentControl(p),true);
  p.config.dlp_control.enabled=false;assert.equal(contentControl(p),false);

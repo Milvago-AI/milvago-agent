@@ -38,7 +38,7 @@ struct Collector {
     authority: Authority,
     cache: Cache,
     observer: Option<crate::discovery_network::Observer>,
-    active: Option<(DateTime<Utc>, Instant)>,
+    active: Option<(milvago_browser_agent::Timestamp, Instant)>,
 }
 fn require_system() -> Result<()> {
     use windows_sys::Win32::{
@@ -286,11 +286,11 @@ impl Collector {
             &peer,
             &request.authorization,
             request.collect,
-            Utc::now(),
+            milvago_browser_agent::Timestamp::now(),
             Instant::now(),
             |policy| {
                 let keep = policy.configuration.network
-                    && active.as_ref().is_some_and(|(expires,deadline)| *expires>Utc::now() && *deadline>Instant::now() && policy.expires_at>=*expires)
+                    && active.as_ref().is_some_and(|(expires,deadline)| *expires>milvago_browser_agent::Timestamp::now() && *deadline>Instant::now() && policy.expires_at>=*expires)
                     && observer.as_ref().is_some_and(|observer|observer.can_keep(&policy.catalog,policy.revision,policy.expires_at.timestamp()));
                 if !keep { *observer = None; *active = None; }
             },
@@ -307,8 +307,7 @@ impl Collector {
                     policy,
                     retry_after,
                 } => {
-                    let validity = (policy.expires_at - Utc::now())
-                        .to_std()
+                    let validity = std::time::Duration::try_from(policy.expires_at - milvago_browser_agent::Timestamp::now())
                         .unwrap_or_default()
                         .min(Duration::from_secs(600));
                     self.observation(&policy, Instant::now() + validity)?;
@@ -356,7 +355,7 @@ impl Collector {
                     )?;
                     Self::save(&self.directory, &self.authority.ledger, &self.cache)?;
                     self.check_anchor()?;
-                    if policy.expires_at <= Utc::now() || Instant::now() >= deadline {
+                    if policy.expires_at <= milvago_browser_agent::Timestamp::now() || Instant::now() >= deadline {
                         self.observer = None;
                         self.active = None;
                         return Err("Windows discovery authorization expired".into());
@@ -389,7 +388,7 @@ impl Collector {
     fn maintain(&mut self) {
         if self
             .active
-            .is_some_and(|(expiry, deadline)| expiry <= Utc::now() || Instant::now() >= deadline)
+            .is_some_and(|(expiry, deadline)| expiry <= milvago_browser_agent::Timestamp::now() || Instant::now() >= deadline)
             || self.check_anchor().is_err()
         {
             self.observer = None;

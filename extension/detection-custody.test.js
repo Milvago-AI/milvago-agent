@@ -105,3 +105,14 @@ test('a received delivery receipt persists its identity and resumes custody safe
  assert.equal(calls.at(-1).id,preparation);assert.equal(calls.at(-1).retry,true);
  assert.equal(calls.at(-1).value.label,'before-mutation');assert.equal(calls.at(-1).value.nested.value,'original');
 });
+
+test('retiring pending preparations releases only their committed in-flight identities',async()=>{
+ let refuse=false;
+ const fusion=new Fusion(async()=>{},()=>0,async()=>{if(refuse){throw Error('storage refused');}});
+ const first=await fusion.prepare({kind:'prompt'},'document-a','a'.repeat(64));
+ const second=await fusion.prepare({kind:'prompt'},'document-b','b'.repeat(64));
+ refuse=true;await assert.rejects(fusion.retain(entry=>entry.id===second),/storage refused/);
+ assert.deepEqual(fusion.pending.map(entry=>entry.id),[first,second]);assert.deepEqual([...fusion.inflight],[first,second]);
+ refuse=false;await fusion.retain(entry=>entry.id===second);
+ assert.deepEqual(fusion.pending.map(entry=>entry.id),[second]);assert.deepEqual([...fusion.inflight],[second]);
+});

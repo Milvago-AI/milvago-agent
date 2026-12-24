@@ -1,6 +1,6 @@
 //! Shared durable reservation; callers authenticate their OS peer before entering.
 use crate::{Result, discovery::Policy};
-use chrono::{DateTime, Utc};
+use milvago_browser_agent::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -13,8 +13,8 @@ pub struct Ledger {
     pub(crate) binding: String,
     pub(crate) settings_revision: u64,
     pub(crate) catalog_revision: u64,
-    pub(crate) used_runs: BTreeMap<String, DateTime<Utc>>,
-    pub(crate) not_before: Option<DateTime<Utc>>,
+    pub(crate) used_runs: BTreeMap<String, Timestamp>,
+    pub(crate) not_before: Option<Timestamp>,
 }
 
 pub(crate) struct Reservation {
@@ -27,7 +27,7 @@ pub(crate) fn reserve(
     ledger: &Ledger,
     last_scan: Option<Instant>,
     policy: &Policy,
-    now: DateTime<Utc>,
+    now: Timestamp,
     clock: Instant,
     acquire: bool,
 ) -> Result<Reservation> {
@@ -49,7 +49,7 @@ pub(crate) fn reserve(
         .unwrap_or_default();
     let persisted = ledger
         .not_before
-        .and_then(|until| (until - now).to_std().ok())
+        .and_then(|until| std::time::Duration::try_from(until - now).ok())
         .unwrap_or_default();
     let remaining = monotonic.max(persisted);
     let collect = acquire && active && (remaining.is_zero() || new_run);
@@ -64,13 +64,13 @@ pub(crate) fn reserve(
             // Remember its identity beyond this policy's ten-minute window,
             // so a later policy refresh cannot replay the same request.
             next.used_runs
-                .insert(run, policy.expires_at + chrono::Duration::minutes(30));
+                .insert(run, policy.expires_at + time::Duration::minutes(30));
         }
     }
 
     if collect {
         next.not_before =
-            Some(now + chrono::Duration::seconds(policy.configuration.interval_seconds as i64));
+            Some(now + time::Duration::seconds(policy.configuration.interval_seconds as i64));
     }
     Ok(Reservation {
         next,

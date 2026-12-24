@@ -13,17 +13,51 @@ export const providers=[...globalThis.MilvagoAdapters.adapters.map(a=>a.domain),
 export function detectTool(nav=globalThis.navigator){
  const brands=(nav?.userAgentData?.brands||[]).map(b=>String(b?.brand||''));
  const has=pattern=>brands.some(b=>pattern.test(b));
+ const ua=String(nav?.userAgent||'');
+ const mac=nav?.userAgentData?.platform==='macOS'||/Macintosh/.test(ua);
+ if(mac&&(has(/^Vivaldi$/i)||/\bVivaldi\//i.test(ua))){return 'vivaldi';}
+ if(mac&&(has(/^Arc$/i)||/\bArc\//.test(ua))){return 'arc';}
  if(has(/Microsoft Edge/i)){return 'edge';}
  if(has(/Brave/i)){return 'brave';}
  if(has(/Google Chrome/i)){return 'chrome';}
- const ua=String(nav?.userAgent||'');
  if(/Firefox\//.test(ua)){return 'firefox';}
  if(/Edg\//.test(ua)){return 'edge';}
  if(has(/Chromium/i)||/Chrome\//.test(ua)){return 'chromium';}
+ if(/Macintosh/.test(ua)&&/Version\/\d/.test(ua)&&/Safari\//.test(ua)&&!/CriOS\/|FxiOS\/|OPR\//.test(ua)){return 'safari';}
  return 'chrome';
 }
 export function trustedProvider(value){return globalThis.MilvagoAdapters.resolve(value)?.domain||null;}
-export function validPolicy(policy,now=Date.now()){return !!policy&&[1,2,3,4].includes(policy.version)&&modelRulesValid(policy)&&Number.isInteger(policy.revision)&&Number.isFinite(Date.parse(policy.expires_at))&&Date.parse(policy.expires_at)>now;}
+// The native agent authenticates the v5 document and its device-bound proof.
+// This projection contains only the controls required by the browser.
+function validHybridProjection(policy,now,expires){
+ const {services,collection,dlp_control:dlp}=policy.config??{};
+ const issued=Date.parse(policy.issued_at),signed=Date.parse(policy.signed_expires_at);
+ if(typeof policy.issued_at!=='string'||typeof policy.signed_expires_at!=='string'||typeof policy.expires_at!=='string'
+  ||!Number.isSafeInteger(policy.revision)||policy.revision<1||!Number.isFinite(now)
+  ||!Number.isFinite(issued)||!Number.isFinite(signed)||issued>now+60000||signed<=now||signed<=issued
+  ||signed-issued>900000||expires-now>90000||typeof collection?.enabled!=='boolean'
+  ||typeof dlp?.enabled!=='boolean'||typeof dlp.journal!=='boolean'||typeof dlp.fingerprint!=='string'
+  ||!/^[a-f0-9]{64}$/.test(dlp.fingerprint)||!Array.isArray(services)||!services.length||services.length>128){return false;}
+ const seen=new Set();
+ for(const service of services){
+  if(typeof service?.id!=='string'||!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(service.id)||seen.has(service.id)
+   ||typeof service.enabled!=='boolean'||!['observe','block','redirect'].includes(service.mode)
+   ||!Array.isArray(service.domains)||!service.domains.length
+   ||service.domains.some(d=>typeof d!=='string'||!/^[a-z0-9.-]{1,253}$/.test(d))){return false;}
+  seen.add(service.id);
+ }
+ return true;
+}
+export function validPolicy(policy,now=Date.now()){
+ if(!policy||![1,2,3,4,5].includes(policy.version)||!Number.isInteger(policy.revision)||!modelRulesValid(policy)){return false;}
+ const expires=Date.parse(policy.expires_at);
+ return Number.isFinite(expires)&&expires>now&&(policy.version!==5||validHybridProjection(policy,now,expires));
+}
+// Propagate the shorter deadline to status and the restricted Safari content copy.
+export function browserLease(policy){
+ return policy.version===5&&Date.parse(policy.signed_expires_at)<Date.parse(policy.expires_at)
+  ?{...policy,expires_at:policy.signed_expires_at}:policy;
+}
 // The notice page is served under the extension's fixed id (`use_dynamic_url: false` in the manifest):
 // `extensionPath` resolves to that id. Under a per-session id, Chrome installed by policy gave the fixed
 // id from `runtime.getURL` and refused it for the page (real campaign 0.7.6).
@@ -65,7 +99,7 @@ function eventContext(input,senderUrl,policy){
  return policy.config.services.some(s=>s.enabled&&s.domains.includes(context.provider))?context:null;
 }
 export function eventForPolicy(input,senderUrl,tool,policy,dlpSubmission=false){
- if(!validPolicy(policy)||![2,3,4].includes(policy.version)||(!policy.config.collection.enabled&&!(dlpSubmission&&policy.config.dlp_control?.journal))){return null;}
+ if(!validPolicy(policy)||![2,3,4,5].includes(policy.version)||(!policy.config.collection.enabled&&!(dlpSubmission&&policy.config.dlp_control?.journal))){return null;}
  const context=eventContext(input,senderUrl,policy);
  if(!context){return null;}
  if(!validObservedEvent(input)){return null;}
