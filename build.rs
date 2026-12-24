@@ -1,6 +1,8 @@
 use std::{env, fs, path::PathBuf};
 #[path = "packaging/macos/agent-info.rs"]
 mod macos_agent_info;
+#[path = "chrome-webstore-build.rs"]
+mod chrome_webstore;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=MILVAGO_HYBRID_BOOTSTRAP");
@@ -55,6 +57,7 @@ fn main() {
         macos_agent_info::emit_provider_if_requested(edition, &env::var("CARGO_PKG_VERSION").unwrap(), extension_version)
             .expect("macOS network-provider metadata refused");
     }
+    chrome_webstore::configure(edition);
     let ports: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("extension-ports.json")).unwrap()).unwrap();
     let port = ports[edition]

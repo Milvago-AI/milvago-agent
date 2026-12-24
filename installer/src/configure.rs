@@ -4,6 +4,7 @@
 //! user planted before a first installation is moved aside), m5 (Entra + MDM counts as
 //! managed), m6 (120 s per agent step), and the MSI properties `MILVAGO_PROXY`,
 //! `MILVAGO_SYSTEM_STORE`, `MILVAGO_SELF_UPDATE`.
+use crate::browser_channel;
 use crate::paths::{self, ADMINISTRATORS, Access, SYSTEM};
 use crate::reg::{self, RegValue};
 use crate::services::{self, Configuration, Recovery, RecoveryAction};
@@ -232,6 +233,9 @@ fn managed_pin(l: &Layout) -> Result<Option<String>> {
 }
 fn pin_keys(chromium: &str, gecko: &str) -> Vec<String> {
     let mut keys: Vec<String> = FORCED.iter().map(|v| format!(r"Software\Policies\{v}\3rdparty\extensions\{chromium}\policy")).collect();
+    if !browser_channel::STORE_ID.is_empty() && browser_channel::STORE_ID != chromium {
+        keys.push(format!(r"Software\Policies\Google\Chrome\3rdparty\extensions\{}\policy", browser_channel::STORE_ID));
+    }
     keys.push(format!(r"Software\Policies\Mozilla\Firefox\3rdparty\Extensions\{gecko}"));
     keys
 }
@@ -542,6 +546,14 @@ pub fn install(l: &Layout, options: &Install) -> Result<String> {
     if !crate::browser::chromium_id(&id) || !crate::browser::gecko_id(&gecko) {
         return fail("Invalid extension identity");
     }
+    let store_id = browser_channel::installed_id(&l.install).map_err(|step| Failure { step, detail: String::new() })?;
+    if store_id != browser_channel::STORE_ID { return fail("Installer Chrome Web Store identity mismatch"); }
+    let local: Json = serde_json::from_str(&agent("Embedded extension channel", &l.agent, &["extension-info"])? )
+        .map_err(|_| Failure { step: "Embedded extension identity mismatch", detail: String::new() })?;
+    if local["embedded"] != true || local["chromium_id"] != id.as_str() || local["firefox_id"] != gecko.as_str()
+        || local["chrome_webstore_id"].as_str() != Some(browser_channel::STORE_ID) {
+        return fail("Embedded extension identity mismatch");
+    }
     if let Some(pin) = managed_pin(l)? {
         for key in pin_keys(&id, &gecko) {
             reg::write_value(&key, &string("milvago_pin", &pin))?;
@@ -551,7 +563,7 @@ pub fn install(l: &Layout, options: &Install) -> Result<String> {
         return fail("Versioned browser relay missing");
     }
     let relay = l.relay.to_string_lossy().into_owned();
-    let chromium_manifest = json!({"name": "app.milvago.browser", "description": "Milvago browser policy bridge", "path": relay, "type": "stdio", "allowed_origins": [format!("chrome-extension://{id}/")]});
+    let chromium_manifest = json!({"name": "app.milvago.browser", "description": "Milvago browser policy bridge", "path": relay, "type": "stdio", "allowed_origins": browser_channel::origins(&id)});
     let firefox_manifest = json!({"name": "app.milvago.browser", "description": "Milvago browser policy bridge", "path": relay, "type": "stdio", "allowed_extensions": [gecko]});
     let (chromium_path, firefox_path) = (l.install.join("native-chromium.json"), l.install.join("native-firefox.json"));
     paths::publish_bytes(serde_json::to_string_pretty(&chromium_manifest).unwrap_or_default().as_bytes(), &chromium_path)?;
@@ -563,22 +575,29 @@ pub fn install(l: &Layout, options: &Install) -> Result<String> {
         reg::write_value(&format!(r"Software\{browser}\NativeMessagingHosts\app.milvago.browser"), &string("", &manifest.to_string_lossy()))
             .map_err(|failure| Failure { step: "Native messaging registration failed", detail: format!("{browser}: {}", failure.step) })?;
     }
-    let local: Json = serde_json::from_str(&agent("Embedded extension channel", &l.agent, &["extension-info"])?)
-        .map_err(|_| Failure { step: "Embedded extension identity mismatch", detail: String::new() })?;
-    if local["embedded"] != true || local["chromium_id"] != id.as_str() || local["firefox_id"] != gecko.as_str() {
-        return fail("Embedded extension identity mismatch");
-    }
     let update_url = format!("{}/ext/update.xml", local["origin"].as_str().unwrap_or_default());
     for vendor in FORCED {
-        set_forced(vendor, &id, &update_url).and_then(|()| set_extension_settings(vendor, &id, &update_url))
+        let target_id = browser_channel::for_vendor(vendor, &id);
+        let url = if vendor == "Google\\Chrome" && !store_id.is_empty() { browser_channel::STORE_UPDATE_URL } else { &update_url };
+        set_forced(vendor, target_id, url).and_then(|()| set_extension_settings(vendor, target_id, url))
             .map_err(|failure| Failure { step: "Extension force-install failed", detail: format!("{vendor}: {}", failure.step) })?;
+    }
+    if !store_id.is_empty() && store_id != id {
+        // Removing the old Chrome entry is part of this transaction: two active
+        // identities would run the same enforcement logic twice.
+        for slot in slots("Google\\Chrome")? {
+            if slot.data.as_str().is_some_and(|data| data.split(';').next() == Some(id.as_str())) {
+                reg::remove_value(&forcelist_key("Google\\Chrome"), &slot.name)?;
+            }
+        }
+        reg::delete_tree(&format!(r"Software\Policies\Google\Chrome\ExtensionSettings\{id}"))?;
     }
     // The obsolete Brave policy path of older releases, scoped to our identity.
     remove_forced(&id, &LEGACY_FORCED)?;
     remove_extension_settings(&id, &LEGACY_FORCED)?;
     set_firefox_extension(&gecko, local["firefox_install_url"].as_str().unwrap_or_default(),
         &format!("{}/ext/updates.json", local["firefox_origin"].as_str().unwrap_or_default()))?;
-    if !managed_machine() {
+    if !managed_machine() && store_id.is_empty() {
         win::event(1002, false, &format!("Extension policy written for {id} but this computer is not joined to an Active Directory domain or to Microsoft Entra ID, nor enrolled in an MDM. Chrome and Edge may refuse to install an extension hosted outside the Chrome Web Store on such a machine."));
     }
     // Agent service: NetworkService, automatic, restart on failure.
@@ -718,6 +737,10 @@ pub fn remove(l: &Layout) -> Result<String> {
     if crate::browser::chromium_id(&id) {
         remove_forced(&id, &all)?;
         remove_extension_settings(&id, &all)?;
+    }
+    if !browser_channel::STORE_ID.is_empty() {
+        remove_forced(browser_channel::STORE_ID, &["Google\\Chrome"])?;
+        remove_extension_settings(browser_channel::STORE_ID, &["Google\\Chrome"])?;
     }
     if crate::browser::gecko_id(&gecko) {
         remove_firefox_extension(&gecko)?;
