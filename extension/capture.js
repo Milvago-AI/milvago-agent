@@ -41,6 +41,16 @@
  ["Copie impossible","Copy failed","No se pudo copiar","Não foi possível copiar"],
  ["Sécurisé par Milvago Community","Secured by Milvago Community","Protegido por Milvago Community","Protegido pelo Milvago Community"]];
 
+ function releaseSelection(target,selection){
+  selection.form?.removeEventListener('reset',selection.invalidate,true);
+  target.removeEventListener('cancel',selection.invalidate,true);
+  selection.invalidate();
+ }
+ // A password is never sent for inspection: it is not text the person composes for the provider.
+ function pasteTarget(event){
+  const target=event.target?.nodeType===1?event.target:event.target?.parentElement;
+  return !target||target.closest('input[type="password"]')?null:target;
+ }
  function start(document,location,send){
   const adapter=A.resolve(location.href);if(!adapter){return null;}
   const win=document.defaultView;
@@ -474,11 +484,6 @@
    if(!selection){notice('Fichier en attente','Impossible de vérifier cette sélection.');}
    return selection;
   }
-  function releaseSelection(target,selection){
-   selection.form?.removeEventListener('reset',selection.invalidate,true);
-   target.removeEventListener('cancel',selection.invalidate,true);
-   selection.invalidate();
-  }
   async function upload(event){
    if(event===uploadReplay){return;}
    if(!event.isTrusted){return;}
@@ -538,11 +543,6 @@
    // After this drop's own `beforeinput`, which the browser fires during the drop.
    if(event.type==='drop'&&draggingInside){win.setTimeout(()=>{draggingInside=false;},0);}
    return false;
-  }
-  // A password is never sent for inspection: it is not text the person composes for the provider.
-  function pasteTarget(event){
-   const target=event.target?.nodeType===1?event.target:event.target?.parentElement;
-   return !target||target.closest('input[type="password"]')?null:target;
   }
   const carriesContent=transfer=>[...(transfer?.types||[])].some(type=>type!=='Files');
   // Without masking the paste goes to the page untouched, but it still opens the exchange: the page may
