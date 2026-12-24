@@ -46,7 +46,7 @@ struct Masked {
 }
 #[path = "authority_replay.rs"]
 mod authority_replay;
-pub(crate) use authority_replay::{Operation, run as run_replayed};
+pub(crate) use authority_replay::{Operation, Replayed};
 
 const MASKED_ENTRIES: usize = 32;
 const MASKED_LINES: usize = 256;
@@ -76,6 +76,16 @@ enum Storage {
     FaultedMemory,
 }
 use crate::cache_replay_authority::{Input as AgentState, matches as cache_matches};
+
+/// What one browser request is answered under: the live agent policy, or the sealed copy
+/// during grace, with the journal its events are admitted against.
+struct Grant {
+    mode: &'static str,
+    response: Option<Value>,
+    policy: crate::shadow::ShadowPolicy,
+    document: Result<Value>,
+    journal: Journal,
+}
 
 enum CacheSync {
     Current,
@@ -559,13 +569,14 @@ impl Authority {
             else { exchange(request) }
         }, boot, tick)
     }
-    fn answer_with(
+    /// `None` is an explicit refusal by the agent.
+    fn grant(
         &mut self,
         parsed: &crate::browser_broker::Parsed,
         exchange: &mut impl FnMut(&Value) -> Result<Value>,
         boot: &str,
         tick: u64,
-    ) -> Result<(&'static str, Value)> {
+    ) -> Result<Option<Grant>> {
         parsed.check_authority(&self.stored.journal)?;
         let mut document = cache::open(&self.stored.journal, &self.stored.keys);
         let state = agent_state(exchange(&json!({"op":"policy_v3","tool":parsed.request.tool})));
@@ -612,9 +623,8 @@ impl Authority {
             )?;
             ("grace", None, policy)
         } else {
-            return self.refuse_agent();
+            return Ok(None);
         };
-        let connected = response.is_some();
         let mut admission_journal = self.stored.journal.clone();
         if let Some(response) = &response {
             admission_journal.policy_revision = policy.revision;
@@ -622,306 +632,343 @@ impl Authority {
                 .as_u64()
                 .ok_or("agent catalog revision absent")?;
         }
-        match parsed.request.op.as_str() {
-            "browser_policy" if connected => {
-                let r = response.as_ref().ok_or("agent unavailable")?;
-                Ok((
-                    mode,
-                    json!({"ok":true,"policy":r["policy"],"online":r["online"]}),
-                ))
-            }
-            "browser_policy" => {
-                Ok((
-                    mode,
-                    json!({"ok":true,"policy":crate::native::browser_policy(&policy),"online":false}),
-                ))
-            }
+        Ok(Some(Grant { mode, response, policy, document, journal: admission_journal }))
+    }
+    fn answer_with(
+        &mut self,
+        parsed: &crate::browser_broker::Parsed,
+        exchange: &mut impl FnMut(&Value) -> Result<Value>,
+        boot: &str,
+        tick: u64,
+    ) -> Result<(&'static str, Value)> {
+        let Some(grant) = self.grant(parsed, exchange, boot, tick)? else {
+            return self.refuse_agent();
+        };
+        let reply = match parsed.request.op.as_str() {
+            "browser_policy" => match &grant.response {
+                Some(r) => json!({"ok":true,"policy":r["policy"],"online":r["online"]}),
+                None => json!({"ok":true,"policy":crate::native::browser_policy(&grant.policy),"online":false}),
+            },
             // Common policy/clock/revocation checks and queue maintenance above
             // still apply. This lookup itself performs no admission or inspection.
-            "browser_receipt" => Ok((
-                mode,
-                self.stored.queue.receipt(&self.stored.journal, parsed)?,
-            )),
-            // A completion goes where its event still is. One awaiting delivery is
-            // completed here, so an outage loses nothing and nothing extra travels;
-            // one already handed to the agent is completed there. A delivery identity
-            // this account never used designates neither, and is dropped.
-            "browser_complete" => {
-                let mut completion = crate::shadow::ShadowCompletion::parse_for(
-                    uuid::Uuid::nil(),
-                    parsed
-                        .request
-                        .completion
-                        .as_ref()
-                        .ok_or("completion absent")?,
-                )?;
-                let Some(id) = self.stored.queue.completed(&self.stored.journal, parsed)? else {
-                    return Ok((mode, json!({"ok":true,"applied":false})));
-                };
-                completion.id = id;
-                // An attempted handoff may already be durable remotely even when
-                // its ACK was lost. Never promise enrichment or forward it early.
-                if self.stored.queue.pending.iter().any(|pending|pending.event.id==id&&(pending.principal.is_empty()||pending.transfer_started)) {
-                    return Ok((mode,json!({"ok":true,"applied":false})));
-                }
-                if self.stored.queue.complete(&completion) {
-                    self.save()?;
-                    return Ok((mode, json!({"ok":true,"applied":true})));
-                }
-                // A local capacity refusal does not transfer ownership. The
-                // receiver may otherwise accept enrichment before seeing the event.
-                if self.stored.queue.pending.iter().any(|pending|pending.event.id==id) {
-                    return Ok((mode,json!({"ok":true,"applied":false})));
-                }
-                // The agent already holds the event. Failing to reach it costs the
-                // enrichment, never the event: the completion is simply not placed.
-                let answer = exchange(&json!({"op":"broker_complete","completion":completion}));
-                Ok((
-                    mode,
-                    json!({"ok":true,"applied":answer.is_ok_and(|a| a["ok"] == true && a["applied"] == true)}),
-                ))
+            "browser_receipt" => self.stored.queue.receipt(&self.stored.journal, parsed)?,
+            "browser_complete" => self.complete_event(parsed, exchange)?,
+            "browser_submit" => self.submit(parsed, &grant, exchange)?,
+            "browser_inspect" => self.inspect_draft(parsed, &grant, exchange)?,
+            "browser_confirm" => self.confirm_draft(parsed, &grant),
+            "browser_cancelled" => self.cancel_draft(parsed, &grant, exchange)?,
+            "browser_catalog" => self.catalog(parsed, &grant, exchange)?,
+            "browser_health" => self.admit_health(parsed, &grant)?,
+            "browser_event" => self.admit_event(parsed, &grant, exchange)?,
+            _ => return Err("browser operation refused".into()),
+        };
+        Ok((grant.mode, reply))
+    }
+    /// A completion goes where its event still is. One awaiting delivery is
+    /// completed here, so an outage loses nothing and nothing extra travels;
+    /// one already handed to the agent is completed there. A delivery identity
+    /// this account never used designates neither, and is dropped.
+    fn complete_event(&mut self, parsed: &crate::browser_broker::Parsed,
+        exchange: &mut impl FnMut(&Value) -> Result<Value>) -> Result<Value> {
+        let mut completion = crate::shadow::ShadowCompletion::parse_for(
+            uuid::Uuid::nil(),
+            parsed
+                .request
+                .completion
+                .as_ref()
+                .ok_or("completion absent")?,
+        )?;
+        let Some(id) = self.stored.queue.completed(&self.stored.journal, parsed)? else {
+            return Ok(json!({"ok":true,"applied":false}));
+        };
+        completion.id = id;
+        // An attempted handoff may already be durable remotely even when
+        // its ACK was lost. Never promise enrichment or forward it early.
+        if self.stored.queue.pending.iter().any(|pending|pending.event.id==id&&(pending.principal.is_empty()||pending.transfer_started)) {
+            return Ok(json!({"ok":true,"applied":false}));
+        }
+        if self.stored.queue.complete(&completion) {
+            self.save()?;
+            return Ok(json!({"ok":true,"applied":true}));
+        }
+        // A local capacity refusal does not transfer ownership. The
+        // receiver may otherwise accept enrichment before seeing the event.
+        if self.stored.queue.pending.iter().any(|pending|pending.event.id==id) {
+            return Ok(json!({"ok":true,"applied":false}));
+        }
+        // The agent already holds the event. Failing to reach it costs the
+        // enrichment, never the event: the completion is simply not placed.
+        let answer = exchange(&json!({"op":"broker_complete","completion":completion}));
+        Ok(json!({"ok":true,"applied":answer.is_ok_and(|a| a["ok"] == true && a["applied"] == true)}))
+    }
+    fn inspect_submission(&self, parsed: &crate::browser_broker::Parsed, grant: &Grant, request: &mut Value,
+        exchange: &mut impl FnMut(&Value) -> Result<Value>) -> Result<Value> {
+        let policy = &grant.policy;
+        let key=masked_key(parsed,policy.revision,&request["text"]);
+        let fingerprint=policy.config["dlp_fingerprint"].as_str().or_else(||policy.config["dlp_control"]["fingerprint"].as_str());
+        // Exact bytes already passed final verification in this policy and
+        // context. Reuse only privileged custody, never a page-supplied marker.
+        let sealed=self.masked.iter().find(|m|m.key==key&&m.confirmed&&(!m.requires_confirmation||Some(m.receipt.as_str())==parsed.request.approval_id.as_deref())&&m.verified_policy.as_deref().is_some()&&m.verified_policy.as_deref()==fingerprint);
+        if let Some(sealed)=sealed {
+            let mut answer=json!({"ok":true,"action":"observe","text":request["text"],"labels":sealed.labels});
+            if let Some(trace)=&sealed.dlp {answer["dlp"]=serde_json::to_value(&trace.decisions)?;answer["dlp_fingerprint"]=json!(trace.fingerprint);}
+            return Ok(answer);
+        }
+        let Some(response) = &grant.response else {
+            return exchange(&json!({"op":"cache_local_inspect","policy":policy,"request":request}));
+        };
+        request["op"] = json!("broker_inspect");
+        let answer = exchange(request)?;
+        if answer["ok"] != true || answer["policy_content_hash"] != response["cache_policy_content_hash"] {
+            return Err("inspection policy changed".into());
+        }
+        Ok(answer["inspection"].clone())
+    }
+    /// Takes the reviewed texts this draft carries, single-use.
+    fn take_masked(&mut self, parsed: &crate::browser_broker::Parsed, revision: u64, text: &Value) -> Vec<Masked> {
+        let key = masked_key(parsed, revision, text);
+        self.masked.retain(|m| m.at.elapsed() < MASKED_TTL);
+        let mut lent = Vec::new();
+        if let Some(found) = self.masked.iter().position(|m| m.key == key && m.confirmed && (!m.requires_confirmation || Some(m.receipt.as_str())==parsed.request.approval_id.as_deref())) {
+            lent.push(self.masked.remove(found));
+        }
+        // Then every masked text whose lines all appear in this draft: a paste reviewed
+        // apart, sent with or without words around it.
+        let sent: std::collections::HashSet<String> =
+            masked_lines(parsed, revision, text.as_str().unwrap_or("")).collect();
+        while let Some(found) = self.masked.iter().position(|m| m.confirmed && !m.requires_confirmation && !m.lines.is_empty() && m.lines.iter().all(|line| sent.contains(line))) {
+            lent.push(self.masked.remove(found));
+        }
+        lent
+    }
+    fn submit(&mut self, parsed: &crate::browser_broker::Parsed, grant: &Grant,
+        exchange: &mut impl FnMut(&Value) -> Result<Value>) -> Result<Value> {
+        let policy = &grant.policy;
+        let mut request = parsed.request.inspection();
+        self.masked.retain(|m|m.at.elapsed()<MASKED_TTL);
+        let mut reply = self.inspect_submission(parsed, grant, &mut request, exchange)?;
+        // A transformed/reviewed text requires the person to decide again and
+        // send a new request. It can never inherit authorization for the old body.
+        if reply["ok"] != true
+            || reply["action"] != "observe"
+            || reply["text"] != request["text"]
+        {
+            return Ok(reply);
+        }
+        let lent = self.take_masked(parsed, policy.revision, &request["text"]);
+        let mut dlp=crate::shadow::dlp_transport::Trace::inspection(&reply,&request["text"]);
+        let transformed=lent.iter().any(|m|m.transformed);
+        if !lent.is_empty() {
+            lend_masked(&mut reply, &mut dlp, lent);
+        }
+        if let Some(trace)=&mut dlp {if trace.action=="review" {trace.action=if transformed {"transform"}else{"observe"}.into();}}
+        let required = policy.config["collection"]["enabled"] == true || dlp.is_some();
+        reply["recording_required"] = json!(required);
+        reply["recorded"] = json!(false);
+        if required {
+            self.record_submission(parsed, grant, &request, &mut reply, dlp, exchange)?;
+        }
+        Ok(reply)
+    }
+    fn record_submission(&mut self, parsed: &crate::browser_broker::Parsed, grant: &Grant, request: &Value,
+        reply: &mut Value, dlp: Option<crate::shadow::dlp_transport::Trace>,
+        exchange: &mut impl FnMut(&Value) -> Result<Value>) -> Result<()> {
+        let policy = &grant.policy;
+        let mut custody = parsed.clone();
+        let event = custody
+            .request
+            .event
+            .as_mut()
+            .ok_or("submission event absent")?;
+        let object = event.as_object_mut().ok_or("submission event invalid")?;
+        object.insert("kind".into(), json!("prompt"));
+        object.insert("source".into(), json!("browser"));
+        object.insert("provider".into(), request["provider"].clone());
+        object.insert("tool".into(), request["tool"].clone());
+        object.insert("action".into(), json!("observed"));
+        object.insert("labels".into(), reply["labels"].clone());
+        object.insert(
+            "characters".into(),
+            json!(
+                request["text"]
+                    .as_str()
+                    .ok_or("submission text absent")?
+                    .chars()
+                    .count()
+            ),
+        );
+        object.insert("prompt".into(), request["text"].clone());
+        object.remove("response");
+        self.stored
+            .queue
+            .restrict(Some(policy), self.stored.journal.generation);
+        let id = if let Some(trace) = dlp {
+            let prepared=Self::prepare_local_event(policy,self.stored.journal.catalog_revision,event.clone(),Some(trace),exchange)?;
+            self.stored.queue.admit_prepared(&grant.journal,&custody,prepared)?
+        } else if let Some(response) = &grant.response {
+            let prepared = self.prepare_connected_event(&custody, response, exchange)?;
+            self.stored.queue.admit_prepared(&grant.journal, &custody, prepared)?
+        } else {
+            {
+                let input=custody.request.event.clone().ok_or("submission event absent")?;
+                let prepared=Self::prepare_local_event(policy,grant.journal.catalog_revision,input,None,exchange)?;
+                self.stored.queue.admit_prepared(&grant.journal,&custody,prepared)?
             }
-            "browser_submit" => {
-                let mut request = parsed.request.inspection();
-                self.masked.retain(|m|m.at.elapsed()<MASKED_TTL);
-                let key=masked_key(parsed,policy.revision,&request["text"]);
-                let fingerprint=policy.config["dlp_fingerprint"].as_str().or_else(||policy.config["dlp_control"]["fingerprint"].as_str());
-                // Exact bytes already passed final verification in this policy and
-                // context. Reuse only privileged custody, never a page-supplied marker.
-                let sealed=self.masked.iter().find(|m|m.key==key&&m.confirmed&&(!m.requires_confirmation||Some(m.receipt.as_str())==parsed.request.approval_id.as_deref())&&m.verified_policy.as_deref().is_some()&&m.verified_policy.as_deref()==fingerprint);
-                let mut reply = if let Some(sealed)=sealed {
-                    let mut answer=json!({"ok":true,"action":"observe","text":request["text"],"labels":sealed.labels});
-                    if let Some(trace)=&sealed.dlp {answer["dlp"]=serde_json::to_value(&trace.decisions)?;answer["dlp_fingerprint"]=json!(trace.fingerprint);}
-                    answer
-                } else if connected {
-                    request["op"] = json!("broker_inspect");
-                    let answer = exchange(&request)?;
-                    if answer["ok"] != true
-                        || answer["policy_content_hash"]
-                            != response.as_ref().ok_or("agent unavailable")?["cache_policy_content_hash"]
-                    {
-                        return Err("inspection policy changed".into());
-                    }
-                    answer["inspection"].clone()
-                } else {
-                    exchange(&json!({"op":"cache_local_inspect","policy":policy,"request":request}))?
-                };
-                // A transformed/reviewed text requires the person to decide again and
-                // send a new request. It can never inherit authorization for the old body.
-                if reply["ok"] != true
-                    || reply["action"] != "observe"
-                    || reply["text"] != request["text"]
-                {
-                    return Ok((mode, reply));
-                }
-                let key = masked_key(parsed, policy.revision, &request["text"]);
-                self.masked.retain(|m| m.at.elapsed() < MASKED_TTL);
-                let mut lent = Vec::new();
-                if let Some(found) = self.masked.iter().position(|m| m.key == key && m.confirmed && (!m.requires_confirmation || Some(m.receipt.as_str())==parsed.request.approval_id.as_deref())) {
-                    lent.push(self.masked.remove(found));
-                }
-                // Then every masked text whose lines all appear in this draft: a paste reviewed
-                // apart, sent with or without words around it.
-                let sent: std::collections::HashSet<String> =
-                    masked_lines(parsed, policy.revision, request["text"].as_str().unwrap_or("")).collect();
-                while let Some(found) = self.masked.iter().position(|m| m.confirmed && !m.requires_confirmation && !m.lines.is_empty() && m.lines.iter().all(|line| sent.contains(line))) {
-                    lent.push(self.masked.remove(found));
-                }
-                let mut dlp=crate::shadow::dlp_transport::Trace::inspection(&reply,&request["text"]);
-                let transformed=lent.iter().any(|m|m.transformed);
-                if !lent.is_empty() {
-                    for masked in &lent {
-                        if let Some(trace)=masked.dlp.clone() {
-                            if let Some(current)=&mut dlp {current.merge(trace);} else {dlp=Some(trace);}
-                        }
-                    }
-                    let mut merged = reply["labels"].as_array().cloned().unwrap_or_default();
-                    for label in lent.into_iter().flat_map(|m| m.labels) {
-                        if !merged.contains(&label) {
-                            merged.push(label);
-                        }
-                    }
-                    reply["labels"] = json!(merged);
-                }
-                if let Some(trace)=&mut dlp {if trace.action=="review" {trace.action=if transformed {"transform"}else{"observe"}.into();}}
-                let required = policy.config["collection"]["enabled"] == true || dlp.is_some();
-                reply["recording_required"] = json!(required);
-                reply["recorded"] = json!(false);
-                if required {
-                    let mut custody = parsed.clone();
-                    let event = custody
-                        .request
-                        .event
-                        .as_mut()
-                        .ok_or("submission event absent")?;
-                    let object = event.as_object_mut().ok_or("submission event invalid")?;
-                    object.insert("kind".into(), json!("prompt"));
-                    object.insert("source".into(), json!("browser"));
-                    object.insert("provider".into(), request["provider"].clone());
-                    object.insert("tool".into(), request["tool"].clone());
-                    object.insert("action".into(), json!("observed"));
-                    object.insert("labels".into(), reply["labels"].clone());
-                    object.insert(
-                        "characters".into(),
-                        json!(
-                            request["text"]
-                                .as_str()
-                                .ok_or("submission text absent")?
-                                .chars()
-                                .count()
-                        ),
-                    );
-                    object.insert("prompt".into(), request["text"].clone());
-                    object.remove("response");
-                    self.stored
-                        .queue
-                        .restrict(Some(&policy), self.stored.journal.generation);
-                    let id = if let Some(trace) = dlp {
-                        let prepared=Self::prepare_local_event(&policy,self.stored.journal.catalog_revision,event.clone(),Some(trace),exchange)?;
-                        self.stored.queue.admit_prepared(&admission_journal,&custody,prepared)?
-                    } else if let Some(response) = &response {
-                        let prepared = self.prepare_connected_event(&custody, response, exchange)?;
-                        self.stored.queue.admit_prepared(&admission_journal, &custody, prepared)?
-                    } else {
-                        {
-                            let input=custody.request.event.clone().ok_or("submission event absent")?;
-                            let prepared=Self::prepare_local_event(&policy,admission_journal.catalog_revision,input,None,exchange)?;
-                            self.stored.queue.admit_prepared(&admission_journal,&custody,prepared)?
-                        }
-                    };
-                    self.save()?;
-                    reply["id"] = json!(id);
-                    reply["delivery_id"] = json!(parsed.request.delivery_id);
-                    reply["durable"] = json!(true);
-                    reply["recorded"] = json!(true);
-                    if self.storage_failed {
-                        return Err("submission custody unavailable".into());
-                    }
-                }
-                Ok((mode, reply))
+        };
+        self.save()?;
+        reply["id"] = json!(id);
+        reply["delivery_id"] = json!(parsed.request.delivery_id);
+        reply["durable"] = json!(true);
+        reply["recorded"] = json!(true);
+        if self.storage_failed {
+            return Err("submission custody unavailable".into());
+        }
+        Ok(())
+    }
+    fn inspect_draft(&mut self, parsed: &crate::browser_broker::Parsed, grant: &Grant,
+        exchange: &mut impl FnMut(&Value) -> Result<Value>) -> Result<Value> {
+        // Pending prompts only: informational health batches never refuse one.
+        if self.stored.queue.pending.len() >= crate::browser_broker::MAX_EVENTS {
+            return Err("browser queue full".into());
+        }
+        let request = parsed.request.inspection();
+        let mut reply = if grant.response.is_some() {
+            exchange(&request)?
+        } else {
+            exchange(&json!({"op":"cache_local_inspect","policy":grant.policy,"request":request}))?
+        };
+        self.hold_masked(parsed, &grant.policy, &request, &mut reply);
+        if reply["action"]=="block" && request["observation"]!=true {
+            self.record_blocked(parsed, grant, &request, &mut reply, exchange)?;
+        }
+        Ok(reply)
+    }
+    /// Keeps the labels of a text the inspection rewrote, for the submit that carries it.
+    fn hold_masked(&mut self, parsed: &crate::browser_broker::Parsed, policy: &crate::shadow::ShadowPolicy,
+        request: &Value, reply: &mut Value) {
+        if let Some(labels) = reply["labels"].as_array().filter(|labels| {
+            reply["ok"] == true && request["observation"]!=true && (!labels.is_empty() || reply["dlp"].as_array().is_some_and(|d|!d.is_empty()) || policy.version>=4) && reply["text"].is_string() && (reply["text"] != request["text"] || reply["confirmation"]==true)
+        }) {
+            self.masked.retain(|m| m.at.elapsed() < MASKED_TTL);
+            if self.masked.len() >= MASKED_ENTRIES {
+                self.masked.remove(0);
             }
-            "browser_inspect" => {
-                // Pending prompts only: informational health batches never refuse one.
-                if self.stored.queue.pending.len() >= crate::browser_broker::MAX_EVENTS {
-                    return Err("browser queue full".into());
-                }
-                let request = parsed.request.inspection();
-                let mut reply = if connected {
-                    exchange(&request)?
-                } else {
-                    exchange(&json!({"op":"cache_local_inspect","policy":policy,"request":request}))?
-                };
-                if let Some(labels) = reply["labels"].as_array().filter(|labels| {
-                    reply["ok"] == true && request["observation"]!=true && (!labels.is_empty() || reply["dlp"].as_array().is_some_and(|d|!d.is_empty()) || policy.version>=4) && reply["text"].is_string() && (reply["text"] != request["text"] || reply["confirmation"]==true)
-                }) {
-                    self.masked.retain(|m| m.at.elapsed() < MASKED_TTL);
-                    if self.masked.len() >= MASKED_ENTRIES {
-                        self.masked.remove(0);
-                    }
-                    let labels = labels.iter().take(16).cloned().collect();
-                    let text = reply["text"].as_str().unwrap_or("");
-                    let lines = if reply["confirmation"]==true {vec![]}else{masked_lines(parsed, policy.revision, text).take(MASKED_LINES).collect()};
-                    let receipt=uuid::Uuid::new_v4().to_string();
-                    reply["dlp_receipt"]=json!(receipt);
-                    let verified_policy=if policy.version>=4 {policy.config["dlp_fingerprint"].as_str().or_else(||policy.config["dlp_control"]["fingerprint"].as_str()).map(str::to_owned)}else{None};
-                    self.masked.push(Masked { transformed:reply["text"]!=request["text"],requires_confirmation:reply["confirmation"]==true,confirmed:reply["confirmation"]!=true,verified_policy,receipt,owner:cache::hash(json!([parsed.principal,parsed.request.tool]).to_string().as_bytes()),provider:request["provider"].as_str().unwrap_or("").into(),key: masked_key(parsed, policy.revision, &reply["text"]), lines, labels, dlp:crate::shadow::dlp_transport::Trace::inspection(&reply,&request["text"]), at: Instant::now() });
-                }
-                if reply["action"]=="block" && request["observation"]!=true {
-                    if let Some(trace)=crate::shadow::dlp_transport::Trace::inspection(&reply,&request["text"]) {
-                        let input=json!({"source":"browser","tool":parsed.request.tool,"provider":request["provider"],"kind":"prompt","action":"blocked","characters":request["text"].as_str().unwrap_or("").chars().count(),"labels":reply["labels"],"prompt":request["text"]});
-                        let mut custody=parsed.clone();
-                        custody.request.op="browser_event".into();
-                        custody.request.delivery_id=Some(uuid::Uuid::new_v4().to_string());
-                        custody.request.event=Some(input.clone());
-                        let event=Self::prepare_local_event(&policy,self.stored.journal.catalog_revision,input,Some(trace),exchange)?;
-                        let id=self.stored.queue.admit_prepared(&admission_journal,&custody,event)?;
-                        self.save()?;
-                        reply["dlp_recorded"]=json!(true);
-                        reply["id"]=json!(id);
-                    }
-                }
-                Ok((mode, reply))
-            }
-            "browser_confirm" => {
-                let owner=cache::hash(json!([parsed.principal,parsed.request.tool]).to_string().as_bytes());
-                self.masked.retain(|m|m.at.elapsed()<MASKED_TTL);
-                // Connected responses carry the redacted browser projection; grace
-                // uses the complete signed policy. Bind both to the same fingerprint.
-                let Some(fingerprint)=policy.config["dlp_fingerprint"].as_str().or_else(||policy.config["dlp_control"]["fingerprint"].as_str()) else {return Ok((mode,json!({"ok":true,"applied":false})));};
-                let Some(pending)=self.masked.iter_mut().find(|m|m.owner==owner&&Some(m.receipt.as_str())==parsed.request.delivery_id.as_deref()&&m.verified_policy.as_deref()==Some(fingerprint)) else {return Ok((mode,json!({"ok":true,"applied":false})));};
-                if !pending.requires_confirmation||pending.confirmed{return Ok((mode,json!({"ok":true,"applied":false})));}
-                pending.confirmed=true;
-                Ok((mode,json!({"ok":true,"applied":true})))
-            }
-            "browser_cancelled" => {
-                let owner=cache::hash(json!([parsed.principal,parsed.request.tool]).to_string().as_bytes());
-                self.masked.retain(|m|m.at.elapsed()<MASKED_TTL);
-                let Some(index)=self.masked.iter().position(|m|m.owner==owner&&Some(m.receipt.as_str())==parsed.request.delivery_id.as_deref()) else {return Ok((mode,json!({"ok":true,"applied":false})));};
-                let pending=self.masked.remove(index);
-                let Some(mut trace)=pending.dlp else {return Ok((mode,json!({"ok":true,"applied":false})));};
-                trace.delivery="cancelled".into();
-                for decision in &mut trace.decisions {if decision.outcome=="prepared" {decision.outcome="cancelled".into();}}
-                let input=json!({"source":"browser","tool":parsed.request.tool,"provider":pending.provider,"kind":"prompt","action":"observed","characters":0,"characters_known":false,"labels":pending.labels});
-                let mut custody=parsed.clone();custody.request.op="browser_event".into();custody.request.event=Some(input.clone());
-                let event=Self::prepare_local_event(&policy,self.stored.journal.catalog_revision,input,Some(trace),exchange)?;
-                let id=self.stored.queue.admit_prepared(&admission_journal,&custody,event)?;self.save()?;
-                Ok((mode,json!({"ok":true,"applied":true,"id":id})))
-            }
-            "browser_catalog" => {
-                let mut reply = if connected {
-                    exchange(&json!({"op":"catalog","tool":parsed.request.tool}))?
-                } else {
-                    let document = document.as_ref().map_err(|_| "cache invalid")?;
-                    json!({"ok":true,"catalog":document["catalog"],"revision":self.stored.journal.catalog_revision,
-                        "expires_at":milvago_browser_agent::Timestamp::now()+time::Duration::minutes(5),"catalog_state":"ok","excluded_domains":document["excluded_domains"]})
-                };
-                if let Some(catalog) = reply["catalog"].as_object_mut() {
-                    catalog.remove("native_tools");
-                }
-                Ok((mode, reply))
-            }
-            "browser_health" => {
-                self.stored
-                    .queue
-                    .restrict(Some(&policy), self.stored.journal.generation);
-                self.stored
-                    .queue
-                    .admit_health(&admission_journal, &policy, parsed)?;
-                self.save()?;
-                if self.storage_failed {
-                    return Err("browser custody failed".into());
-                }
-                Ok((
-                    mode,
-                    json!({"ok":true,"durable":true,"accepted_health_ids":[parsed.request.batch.as_ref().ok_or("health absent")?["id"]]}),
-                ))
-            }
-            "browser_event" => {
-                self.stored
-                    .queue
-                    .restrict(Some(&policy), self.stored.journal.generation);
-                let id = if let Some(response) = &response {
-                    let prepared = self.prepare_connected_event(parsed, response, exchange)?;
-                    self.stored.queue.admit_prepared(&admission_journal, parsed, prepared)?
-                } else {
-                    {
-                        let input=parsed.request.event.clone().ok_or("browser event absent")?;
-                        let prepared=Self::prepare_local_event(&policy,admission_journal.catalog_revision,input,None,exchange)?;
-                        self.stored.queue.admit_prepared(&admission_journal,parsed,prepared)?
-                    }
-                };
-                self.save()?;
-                if self.storage_failed {
-                    return Err("browser custody failed".into());
-                }
-                Ok((
-                    mode,
-                    json!({"ok":true,"id":id,"delivery_id":parsed.request.delivery_id,"durable":true}),
-                ))
-            }
-            _ => Err("browser operation refused".into()),
+            let labels = labels.iter().take(16).cloned().collect();
+            let text = reply["text"].as_str().unwrap_or("");
+            let lines = if reply["confirmation"]==true {vec![]}else{masked_lines(parsed, policy.revision, text).take(MASKED_LINES).collect()};
+            let receipt=uuid::Uuid::new_v4().to_string();
+            reply["dlp_receipt"]=json!(receipt);
+            let verified_policy=if policy.version>=4 {policy.config["dlp_fingerprint"].as_str().or_else(||policy.config["dlp_control"]["fingerprint"].as_str()).map(str::to_owned)}else{None};
+            self.masked.push(Masked { transformed:reply["text"]!=request["text"],requires_confirmation:reply["confirmation"]==true,confirmed:reply["confirmation"]!=true,verified_policy,receipt,owner:cache::hash(json!([parsed.principal,parsed.request.tool]).to_string().as_bytes()),provider:request["provider"].as_str().unwrap_or("").into(),key: masked_key(parsed, policy.revision, &reply["text"]), lines, labels, dlp:crate::shadow::dlp_transport::Trace::inspection(reply,&request["text"]), at: Instant::now() });
         }
     }
+    fn record_blocked(&mut self, parsed: &crate::browser_broker::Parsed, grant: &Grant, request: &Value,
+        reply: &mut Value, exchange: &mut impl FnMut(&Value) -> Result<Value>) -> Result<()> {
+        if let Some(trace)=crate::shadow::dlp_transport::Trace::inspection(reply,&request["text"]) {
+            let input=json!({"source":"browser","tool":parsed.request.tool,"provider":request["provider"],"kind":"prompt","action":"blocked","characters":request["text"].as_str().unwrap_or("").chars().count(),"labels":reply["labels"],"prompt":request["text"]});
+            let mut custody=parsed.clone();
+            custody.request.op="browser_event".into();
+            custody.request.delivery_id=Some(uuid::Uuid::new_v4().to_string());
+            custody.request.event=Some(input.clone());
+            let event=Self::prepare_local_event(&grant.policy,self.stored.journal.catalog_revision,input,Some(trace),exchange)?;
+            let id=self.stored.queue.admit_prepared(&grant.journal,&custody,event)?;
+            self.save()?;
+            reply["dlp_recorded"]=json!(true);
+            reply["id"]=json!(id);
+        }
+        Ok(())
+    }
+    fn confirm_draft(&mut self, parsed: &crate::browser_broker::Parsed, grant: &Grant) -> Value {
+        let policy = &grant.policy;
+        let owner=cache::hash(json!([parsed.principal,parsed.request.tool]).to_string().as_bytes());
+        self.masked.retain(|m|m.at.elapsed()<MASKED_TTL);
+        // Connected responses carry the redacted browser projection; grace
+        // uses the complete signed policy. Bind both to the same fingerprint.
+        let Some(fingerprint)=policy.config["dlp_fingerprint"].as_str().or_else(||policy.config["dlp_control"]["fingerprint"].as_str()) else {return json!({"ok":true,"applied":false});};
+        let Some(pending)=self.masked.iter_mut().find(|m|m.owner==owner&&Some(m.receipt.as_str())==parsed.request.delivery_id.as_deref()&&m.verified_policy.as_deref()==Some(fingerprint)) else {return json!({"ok":true,"applied":false});};
+        if !pending.requires_confirmation||pending.confirmed{return json!({"ok":true,"applied":false});}
+        pending.confirmed=true;
+        json!({"ok":true,"applied":true})
+    }
+    fn cancel_draft(&mut self, parsed: &crate::browser_broker::Parsed, grant: &Grant,
+        exchange: &mut impl FnMut(&Value) -> Result<Value>) -> Result<Value> {
+        let owner=cache::hash(json!([parsed.principal,parsed.request.tool]).to_string().as_bytes());
+        self.masked.retain(|m|m.at.elapsed()<MASKED_TTL);
+        let Some(index)=self.masked.iter().position(|m|m.owner==owner&&Some(m.receipt.as_str())==parsed.request.delivery_id.as_deref()) else {return Ok(json!({"ok":true,"applied":false}));};
+        let pending=self.masked.remove(index);
+        let Some(mut trace)=pending.dlp else {return Ok(json!({"ok":true,"applied":false}));};
+        trace.delivery="cancelled".into();
+        for decision in &mut trace.decisions {if decision.outcome=="prepared" {decision.outcome="cancelled".into();}}
+        let input=json!({"source":"browser","tool":parsed.request.tool,"provider":pending.provider,"kind":"prompt","action":"observed","characters":0,"characters_known":false,"labels":pending.labels});
+        let mut custody=parsed.clone();custody.request.op="browser_event".into();custody.request.event=Some(input.clone());
+        let event=Self::prepare_local_event(&grant.policy,self.stored.journal.catalog_revision,input,Some(trace),exchange)?;
+        let id=self.stored.queue.admit_prepared(&grant.journal,&custody,event)?;self.save()?;
+        Ok(json!({"ok":true,"applied":true,"id":id}))
+    }
+    fn catalog(&self, parsed: &crate::browser_broker::Parsed, grant: &Grant,
+        exchange: &mut impl FnMut(&Value) -> Result<Value>) -> Result<Value> {
+        let mut reply = if grant.response.is_some() {
+            exchange(&json!({"op":"catalog","tool":parsed.request.tool}))?
+        } else {
+            let document = grant.document.as_ref().map_err(|_| "cache invalid")?;
+            json!({"ok":true,"catalog":document["catalog"],"revision":self.stored.journal.catalog_revision,
+                "expires_at":milvago_browser_agent::Timestamp::now()+time::Duration::minutes(5),"catalog_state":"ok","excluded_domains":document["excluded_domains"]})
+        };
+        if let Some(catalog) = reply["catalog"].as_object_mut() {
+            catalog.remove("native_tools");
+        }
+        Ok(reply)
+    }
+    fn admit_health(&mut self, parsed: &crate::browser_broker::Parsed, grant: &Grant) -> Result<Value> {
+        self.stored
+            .queue
+            .restrict(Some(&grant.policy), self.stored.journal.generation);
+        self.stored
+            .queue
+            .admit_health(&grant.journal, &grant.policy, parsed)?;
+        self.save()?;
+        if self.storage_failed {
+            return Err("browser custody failed".into());
+        }
+        Ok(json!({"ok":true,"durable":true,"accepted_health_ids":[parsed.request.batch.as_ref().ok_or("health absent")?["id"]]}))
+    }
+    fn admit_event(&mut self, parsed: &crate::browser_broker::Parsed, grant: &Grant,
+        exchange: &mut impl FnMut(&Value) -> Result<Value>) -> Result<Value> {
+        self.stored
+            .queue
+            .restrict(Some(&grant.policy), self.stored.journal.generation);
+        let id = if let Some(response) = &grant.response {
+            let prepared = self.prepare_connected_event(parsed, response, exchange)?;
+            self.stored.queue.admit_prepared(&grant.journal, parsed, prepared)?
+        } else {
+            {
+                let input=parsed.request.event.clone().ok_or("browser event absent")?;
+                let prepared=Self::prepare_local_event(&grant.policy,grant.journal.catalog_revision,input,None,exchange)?;
+                self.stored.queue.admit_prepared(&grant.journal,parsed,prepared)?
+            }
+        };
+        self.save()?;
+        if self.storage_failed {
+            return Err("browser custody failed".into());
+        }
+        Ok(json!({"ok":true,"id":id,"delivery_id":parsed.request.delivery_id,"durable":true}))
+    }
+}
+
+/// Merges the labels and traces of the texts a draft carries into its own reply.
+fn lend_masked(reply: &mut Value, dlp: &mut Option<crate::shadow::dlp_transport::Trace>, lent: Vec<Masked>) {
+    for masked in &lent {
+        if let Some(trace)=masked.dlp.clone() {
+            if let Some(current)=dlp {current.merge(trace);} else {*dlp=Some(trace);}
+        }
+    }
+    let mut merged = reply["labels"].as_array().cloned().unwrap_or_default();
+    for label in lent.into_iter().flat_map(|m| m.labels) {
+        if !merged.contains(&label) {
+            merged.push(label);
+        }
+    }
+    reply["labels"] = json!(merged);
 }
 
 /// Best-effort preparation does not affect connected operation with old updater.

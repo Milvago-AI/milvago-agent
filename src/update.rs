@@ -595,7 +595,7 @@ pub fn apply_root(home: &Path, target: &Path, edition: &str, service: &str) -> R
 #[cfg(unix)]
 fn request_root_update(home: &Path) -> Result<bool> {
     static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if last.is_some_and(|at| at.elapsed() < Duration::from_secs(3600)) {
         return Ok(false);
     }
@@ -1034,13 +1034,13 @@ impl Drop for UpdateLease {
 fn staging_root(target: &Path, edition: &str) -> Result<PathBuf> {
     let parent = target.parent().ok_or("update staging parent missing")?;
     let runtime = parent.parent().ok_or("update staging parent missing")?;
-    if runtime.file_name().and_then(|name| name.to_str()) != Some("runtime") {
+    if runtime.file_name().and_then(std::ffi::OsStr::to_str) != Some("runtime") {
         return Ok(runtime.to_path_buf());
     }
 
     let runtime_version = parent
         .file_name()
-        .and_then(|name| name.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .ok_or("runtime version is not UTF-8")?;
     version(runtime_version)?;
     let installation_root = runtime.parent().ok_or("runtime installation root missing")?;
@@ -1049,10 +1049,10 @@ fn staging_root(target: &Path, edition: &str) -> Result<PathBuf> {
         "commercial" => ("Commercial", "milvago-commercial-bridge.exe"),
         _ => return Err("invalid update edition".into()),
     };
-    if installation_root.file_name().and_then(|name| name.to_str()) != Some(expected_root) {
+    if installation_root.file_name().and_then(std::ffi::OsStr::to_str) != Some(expected_root) {
         return Err("runtime is outside its edition installation root".into());
     }
-    if target.file_name().and_then(|name| name.to_str()) != Some(expected_binary) {
+    if target.file_name().and_then(std::ffi::OsStr::to_str) != Some(expected_binary) {
         return Err("runtime target is not this edition's installed binary".into());
     }
     regular_path(target)?;
@@ -1140,6 +1140,31 @@ fn system_installer() -> Result<PathBuf> {
     regular_path(&path)?;
     Ok(path)
 }
+/// Whether this SID is SYSTEM or the Administrators group.
+#[cfg(windows)]
+fn privileged_sid(sid: *const std::ffi::c_void) -> Result<bool> {
+    use std::ffi::c_void;
+    #[link(name="advapi32")]
+    unsafe extern "system" { fn ConvertSidToStringSidW(sid: *mut c_void, out: *mut *mut u16) -> i32; }
+    if sid.is_null() { return Err("receipt SID is absent".into()); }
+    let mut text = std::ptr::null_mut();
+    if unsafe { ConvertSidToStringSidW(sid.cast_mut(), &mut text) } == 0 { return Err("receipt SID unavailable".into()); }
+    let _memory = LocalAllocation(text.cast());
+    let mut len = 0;
+    while unsafe { *text.add(len) } != 0 { len += 1; }
+    let sid = String::from_utf16(unsafe { std::slice::from_raw_parts(text, len) })?;
+    Ok(matches!(sid.as_str(), "S-1-5-18" | "S-1-5-32-544"))
+}
+#[cfg(windows)]
+struct LocalAllocation(*mut std::ffi::c_void);
+#[cfg(windows)]
+impl Drop for LocalAllocation {
+    fn drop(&mut self) {
+        #[link(name="kernel32")]
+        unsafe extern "system" { fn LocalFree(memory: *mut std::ffi::c_void) -> *mut std::ffi::c_void; }
+        unsafe { LocalFree(self.0); }
+    }
+}
 /// Read the receipt from the handles whose ownership and ACL were verified.
 /// An attacker-created ProgramData directory must never attest a rollback.
 #[cfg(windows)]
@@ -1153,22 +1178,7 @@ fn private_receipt(path: &Path) -> Result<Vec<u8>> {
     #[link(name="advapi32")]
     unsafe extern "system" {
         fn GetSecurityInfo(handle: isize, kind: i32, information: u32, owner: *mut *mut c_void, group: *mut *mut c_void, dacl: *mut *mut c_void, sacl: *mut *mut c_void, descriptor: *mut *mut c_void) -> u32;
-        fn ConvertSidToStringSidW(sid: *mut c_void, out: *mut *mut u16) -> i32;
         fn GetAce(acl: *const Acl, index: u32, ace: *mut *mut c_void) -> i32;
-    }
-    #[link(name="kernel32")]
-    unsafe extern "system" { fn LocalFree(memory: *mut c_void) -> *mut c_void; }
-    struct Allocation(*mut c_void);
-    impl Drop for Allocation { fn drop(&mut self) { unsafe { LocalFree(self.0); } } }
-    fn privileged(sid: *const c_void) -> Result<bool> {
-        if sid.is_null() { return Err("receipt SID is absent".into()); }
-        let mut text = std::ptr::null_mut();
-        if unsafe { ConvertSidToStringSidW(sid.cast_mut(), &mut text) } == 0 { return Err("receipt SID unavailable".into()); }
-        let _memory = Allocation(text.cast());
-        let mut len = 0;
-        while unsafe { *text.add(len) } != 0 { len += 1; }
-        let sid = String::from_utf16(unsafe { std::slice::from_raw_parts(text, len) })?;
-        Ok(matches!(sid.as_str(), "S-1-5-18" | "S-1-5-32-544"))
     }
     fn verify(file: &fs::File) -> Result<()> {
         if file.metadata()?.file_attributes() & 0x400 != 0 { return Err("redirected receipt refused".into()); }
@@ -1177,8 +1187,8 @@ fn private_receipt(path: &Path) -> Result<Vec<u8>> {
         let mut descriptor = std::ptr::null_mut();
         let status = unsafe { GetSecurityInfo(file.as_raw_handle() as isize, 1, 5, &mut owner,
             std::ptr::null_mut(), &mut dacl, std::ptr::null_mut(), &mut descriptor) };
-        let _memory = Allocation(descriptor);
-        if status != 0 || dacl.is_null() || !privileged(owner)? {
+        let _memory = LocalAllocation(descriptor);
+        if status != 0 || dacl.is_null() || !privileged_sid(owner)? {
             return Err("receipt owner or ACL is not privileged".into());
         }
         let dacl = dacl as *mut Acl;
@@ -1191,7 +1201,7 @@ fn private_receipt(path: &Path) -> Result<Vec<u8>> {
             if header.kind != 0 || header.size < 12 { return Err("unsupported receipt ACL".into()); }
             let mask = unsafe { *((ace as *const u8).add(4) as *const u32) };
             let writes = 0x10000000 | 0x40000000 | 0x000d0156;
-            if mask & writes != 0 && !privileged(unsafe { (ace as *const u8).add(8).cast() })? {
+            if mask & writes != 0 && !privileged_sid(unsafe { (ace as *const u8).add(8).cast() })? {
                 return Err("receipt is writable by an untrusted principal".into());
             }
         }

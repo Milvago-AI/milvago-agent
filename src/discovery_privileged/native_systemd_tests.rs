@@ -1,12 +1,17 @@
 //! Opt-in qualification on an owned offline VM acting as a Linux endpoint.
-use super::*;
+use super::{Anchor, Directory, Installation, STANDARD, Store, URL_SAFE_NO_PAD};
+use base64::Engine as _;
 use std::{
-    io::{BufRead, BufReader},
-    os::unix::fs::PermissionsExt,
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::{fs::{MetadataExt, PermissionsExt}, process::CommandExt},
+    path::Path,
+    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 fn guard() -> String {

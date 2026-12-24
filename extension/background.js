@@ -93,6 +93,23 @@ function rememberConfirmation(receipt,sender){
 }
 // A picked file: the SHA-256 of its name, computed in the page, and its size.
 const validFile=f=>!!f&&typeof f.name==='string'&&DIGEST.test(f.name)&&Number.isSafeInteger(f.size)&&f.size>=0;
+// The document a stored entry names (see `documentOf`), or null.
+function storedPlace(e){
+ if(typeof e.documentId==='string'&&e.documentId.length<=128){return {documentId:e.documentId};}
+ if(Number.isSafeInteger(e.frameId)&&e.frameId>=0&&typeof e.origin==='string'&&e.origin.length<=2048){return {frameId:e.frameId,origin:e.origin};}
+ return null;
+}
+const validParts=parts=>Array.isArray(parts)&&parts.length<=2*PART_LINES&&parts.every(p=>typeof p==='string'&&DIGEST.test(p));
+const validConfirmations=ids=>Array.isArray(ids)&&ids.length<=32&&ids.every(id=>typeof id==='string'&&UUID.test(id));
+// What a stored entry approves: a file's name and size, or the fingerprints of a text. Null when malformed.
+function storedBody(e){
+ if(e.kind==='file'){return validFile(e)?{name:e.name,size:e.size}:null;}
+ if(!(e.digest===null||DIGEST.test(e.digest))||!Number.isSafeInteger(e.bytes)||e.bytes<0){return null;}
+ const {parts,labels}=e;
+ if(parts!==undefined&&(e.kind!=='send'||!validParts(parts))){return null;}
+ if(labels!==undefined&&(e.kind!=='paste'||!validLabels(labels))){return null;}
+ return {...(DIGEST.test(e.exact||'')?{exact:e.exact}:{}),digest:e.digest,bytes:e.bytes,...(parts?{parts}:{}),...(labels?{labels:[...labels]}:{})};
+}
 // A stored entry is read back field by field: anything malformed, or living longer than its kind allows, is dropped.
 function storedApproval(e,now){
  if(!e||typeof e!=='object'||!Number.isSafeInteger(e.tabId)||e.tabId<0||!Object.hasOwn(LIFETIME,e.kind)){return null;}
@@ -100,20 +117,10 @@ function storedApproval(e,now){
  if(pending!==undefined&&(e.kind!=='paste'||typeof pending!=='string'||!UUID.test(pending))){return null;}
  if(!Number.isFinite(e.expires)||e.expires<=now||e.expires>now+(pending?REVIEW_MS:LIFETIME[e.kind])){return null;}
  if(typeof e.platform!=='string'||e.platform.length>64||!Number.isSafeInteger(e.revision)||!DIGEST.test(e.binding||'')){return null;}
- let place=null;
- if(typeof e.documentId==='string'&&e.documentId.length<=128){place={documentId:e.documentId};}
- else if(Number.isSafeInteger(e.frameId)&&e.frameId>=0&&typeof e.origin==='string'&&e.origin.length<=2048){place={frameId:e.frameId,origin:e.origin};}
+ const place=storedPlace(e);
  if(!place){return null;}
- const confirmations=e.confirmations;if(confirmations!==undefined&&(e.kind!=='paste'||!pending||!Array.isArray(confirmations)||confirmations.length>32||!confirmations.every(id=>typeof id==='string'&&UUID.test(id)))){return null;}
- let body=null;
- if(e.kind==='file'){body=validFile(e)?{name:e.name,size:e.size}:null;}
- else if((e.digest===null||DIGEST.test(e.digest))&&Number.isSafeInteger(e.bytes)&&e.bytes>=0){
-  const parts=e.parts;
-  if(parts!==undefined&&(e.kind!=='send'||!Array.isArray(parts)||parts.length>2*PART_LINES||!parts.every(p=>typeof p==='string'&&DIGEST.test(p)))){return null;}
-  const labels=e.labels;
-  if(labels!==undefined&&(e.kind!=='paste'||!validLabels(labels))){return null;}
-  body={...(DIGEST.test(e.exact||'')?{exact:e.exact}:{}),digest:e.digest,bytes:e.bytes,...(parts?{parts}:{}),...(labels?{labels:[...labels]}:{})};
- }
+ const confirmations=e.confirmations;if(confirmations!==undefined&&(e.kind!=='paste'||!pending||!validConfirmations(confirmations))){return null;}
+ const body=storedBody(e);
  return body?{tabId:e.tabId,entry:{...body,kind:e.kind,platform:e.platform,revision:e.revision,binding:e.binding,...place,expires:e.expires,...(pending?{pending}:{}),...(confirmations?{confirmations:[...confirmations]}:{})}}:null;
 }
 function restoreApprovals(stored){
@@ -231,8 +238,9 @@ function adopt(answer){managed=!answer.legacy;mode=answer.legacy?'connected':ans
 // adopting it sealed every covered page for a refused record (real campaign 0.7.8: an idle page of
 // another service sealed 0.8 s after a refusal). Whether the agent is still there is asked again instead,
 // after any policy request already on its way: that one may have left before the agent turned blocked.
-function adoptDelivery(answer){if(!answer.legacy&&answer.mode==='blocked'){const asked=refreshing;void (asked?asked.then(()=>refresh()):refresh());return;}adopt(answer);}
+function adoptDelivery(answer){if(!answer.legacy&&answer.mode==='blocked'){const asked=refreshing;if(asked){void asked.then(()=>refresh());}else{void refresh();}return;}adopt(answer);}
 function remaining(){return Math.max(0,Math.min(graceDeadline-performance.now(),graceWallDeadline-Date.now()));}
+const graceLeft=()=>mode==='grace'?Math.floor(remaining()):0;
 function authorized(){if(!validPolicy(policy)||mode==='blocked'||(mode==='grace'&&!blocking)){return false;}if(mode!=='grace'){return true;}const wallElapsed=Date.now()-graceWallStart,perfElapsed=performance.now()-gracePerfStart;return performance.now()<graceDeadline&&Date.now()>=graceWallStart&&Date.now()<graceWallDeadline&&Math.abs(wallElapsed-perfElapsed)<=1000;}
 // Completion names an existing durable delivery and carries no new event or text.
 async function completeBrowserEvent(message){
@@ -260,7 +268,7 @@ async function guarded(op,fields,legacy,expectedAuthority){
 // The send each tab just made durable through the DOM, for the network guard that may
 // still cancel it on its model: that event then becomes the blocked one, rather than
 // standing as observed beside a second, blocked record of the same send.
-const SUBMITTED_MS=10000,PROMPT_REASONS=['model_denied','model_unknown','control_unavailable'];
+const SUBMITTED_MS=10000,PROMPT_REASONS=new Set(['model_denied','model_unknown','control_unavailable']);
 const submitted=new Map();
 // Only where the network guard decides that platform's sends: elsewhere nothing binds the record to the
 // request that carried it, which has already gone out when a refusal comes (a broker that answers
@@ -293,12 +301,19 @@ function takeSubmit(details,platform){
 // A refusal decided on the headers is keyed on the body its request carried (`queueDecision`): a page that resent a
 // refused session opening three times, byte for byte, was told and recorded three times (real campaign 0.7.10).
 const REPEAT_MS=120000,repeats=new Map(),beacons=new Map();
+// The bytes that identify a refused body, or null when it holds a file, is too large or cannot be read.
+function bodyMaterial(request){
+ if(Array.isArray(request.raw)){
+  let size=0;for(const part of request.raw){if(!part?.bytes||part.file){return null;}size+=part.bytes.byteLength;}
+  if(size>1024*1024){return null;}
+  const material=new Uint8Array(size);let at=0;for(const part of request.raw){material.set(new Uint8Array(part.bytes),at);at+=part.bytes.byteLength;}
+  return material;
+ }
+ return request.formData?new TextEncoder().encode(JSON.stringify(request.formData)):null;
+}
 function repeated(details,decision,own=false){
  const request=details.requestBody;if(decision.page||!request||request.error){return false;}
- let material;
- if(Array.isArray(request.raw)){let size=0;for(const part of request.raw){if(!part?.bytes||part.file){return false;}size+=part.bytes.byteLength;}if(size>1024*1024){return false;}material=new Uint8Array(size);let at=0;for(const part of request.raw){material.set(new Uint8Array(part.bytes),at);at+=part.bytes.byteLength;}}
- else if(request.formData){material=new TextEncoder().encode(JSON.stringify(request.formData));}
- else{return false;}
+ const material=bodyMaterial(request);if(!material){return false;}
  const place=[details.tabId,details.documentId||'',decision.platform_id,details.method,details.url.split('?')[0]],digest=bytesDigest(material),now=Date.now();
  // Real campaign 0.7.11 (a denied model): the page resent the refused opening 20 ms later, its send approval
  // already spent, so the copy was refused `control_unavailable` and told over the model notice; 7 s later it opened a
@@ -312,6 +327,16 @@ function repeated(details,decision,own=false){
  for(const key of keys){if(repeats.size>=256){repeats.delete(repeats.keys().next().value);}repeats.delete(key);repeats.set(key,now);}
  return hit;
 }
+// The event of a refusal, under its service's own domain: an alias host names no service to the agent, which refused
+// the record (real campaign 0.7.8: a refusal on an alias host left no event).
+function refusalEvent(decision){
+ // A held service is a visit, blocked or redirected, never a prompt nobody sent.
+ const visit=!!decision.page,action=decision.reason==='service_redirected'?'redirected':'blocked';
+ const provider=globalThis.MilvagoAdapters.adapters.find(a=>a.id===decision.platform_id)?.domain||decision.provider;
+ const event={provider,url:'https://'+provider,source:'browser',tool,kind:visit?'navigation':'prompt',action:visit?action:'blocked',characters:0,labels:[],policy_revision:policy.revision,platform_id:decision.platform_id,decision_reason:decision.reason};
+ if(decision.model){event.model=decision.model;}
+ return event;
+}
 function notifyBlock(details,decision){
  if(reported.has(details.requestId)){return;}reported.add(details.requestId);
  if(reported.size>2048){reported.delete(reported.values().next().value);}
@@ -319,7 +344,7 @@ function notifyBlock(details,decision){
  // A DOM record still waiting for this request is a new send of the person, never the page's retry: folding it
  // left that record "observed" for a send that was refused.
  // A refusal outside the catalogue must not consume an unrelated draft.
- const canPair=!decision.unattributed&&PROMPT_REASONS.includes(decision.reason)&&details.tabId>=0;
+ const canPair=!decision.unattributed&&PROMPT_REASONS.has(decision.reason)&&details.tabId>=0;
  const own=canPair&&(entry=>!!entry&&(entry.requestId===undefined||entry.requestId===details.requestId))(submitFor(details,decision.platform_id));
  if(repeated(details,decision,own)&&!own){return;}
  // A held page is replaced by its destination or the notice page: no notice in a page that is gone.
@@ -327,13 +352,7 @@ function notifyBlock(details,decision){
  // Taken even with collection off: the record only marks a send of the person, whose next refusal must not be folded.
  const sent=canPair?takeSubmit(details,decision.platform_id):null;
  if(!policy||!validPolicy(policy)||!policy.config.collection.enabled){return;}
- // A held service is a visit, blocked or redirected, never a prompt nobody sent.
- const visit=!!decision.page,action=decision.reason==='service_redirected'?'redirected':'blocked';
- // Under its service's own domain: an alias host names no service to the agent, which refused the
- // record (real campaign 0.7.8: a refusal on an alias host left no event).
- const provider=globalThis.MilvagoAdapters.adapters.find(a=>a.id===decision.platform_id)?.domain||decision.provider;
- const event={provider,url:'https://'+provider,source:'browser',tool,kind:visit?'navigation':'prompt',action:visit?action:'blocked',characters:0,labels:[],policy_revision:policy.revision,platform_id:decision.platform_id,decision_reason:decision.reason};
- if(decision.model){event.model=decision.model;}
+ const event=refusalEvent(decision);
  const record=()=>brokerBridge({op:'event_v2',tool,event,delivery_id:crypto.randomUUID()}).catch(()=>{});
  if(!sent){void record();return;}
  // Wherever that event now is (browser queue, agent, server), the agent completes it;
@@ -343,7 +362,8 @@ function notifyBlock(details,decision){
 }
 function cancel(details,decision){notifyBlock(details,decision);return {cancel:true};}
 // A held service's page: sent to its destination, or to the extension's notice page (`blocked`).
-function replacePage(details,decision){notifyBlock(details,decision);return {redirectUrl:decision.page==='blocked'?api.runtime.getURL('/blocked.html?service='+encodeURIComponent(decision.service_host)):decision.page};}
+function pageFor(decision){return decision.page==='blocked'?api.runtime.getURL('/blocked.html?service='+encodeURIComponent(decision.service_host)):decision.page;}
+function replacePage(details,decision){notifyBlock(details,decision);return {redirectUrl:pageFor(decision)};}
 function blockedWithoutPolicy(details){
  if(!booted&&bootReadable(details)){return {};}
  let apiHit=false;
@@ -431,6 +451,10 @@ function requestInputs(details,platform){
  if(u){wire=wireFacts(details,detection.catalog(),u);wire.keys=detection.catalog()?.heuristics?.keys;}
  return {wire,approval:approvalFor(details,platform.id)};
 }
+// A route body read whole with no text at its paths (a session opening): only the repeat check uses it.
+function textlessBody(details){
+ try{const w=wireFacts(details,detection.catalog(),new URL(details.url));return !!w.readable&&!w.malformed&&!w.prose&&!w.groups?.length&&!(w.texts||[]).some(t=>typeof t!=='string'||globalThis.MilvagoAdapters.layout(t)!=='');}catch{return false;}
+}
 // Keep the body verdict until the headers guard checks the same request.
 function queueDecision(details,platform,decision){
  // Firefox also labels an empty CORS preflight as XHR. It has no model
@@ -439,12 +463,27 @@ function queueDecision(details,platform,decision){
  if(platform&&(ruleFor(policy,platform.id)||contentControl(policy))&&(details.type==='xmlhttprequest'||['POST','PUT'].includes(details.method))){
   if(decisions.size>=64){return cancel(details,{platform_id:platform.id,provider:platform.domain,reason:'control_unavailable',revision:policy?.revision});}
   const model=requestModel(details,platform.id),route=decision?.platform_id===platform.id?decision.route||null:null;
-  // A route body read whole with no text at its paths (a session opening): only the repeat check uses it.
-  let textless=false;
-  if(route){try{const w=wireFacts(details,detection.catalog(),new URL(details.url));textless=!!w.readable&&!w.malformed&&!w.prose&&!w.groups?.length&&!(w.texts||[]).some(t=>typeof t!=='string'||globalThis.MilvagoAdapters.layout(t)!=='');}catch{}}
+  const textless=!!route&&textlessBody(details);
   decisions.set(details.requestId,{platform,model,revision:policy?.revision,binding:bindingFor(policy),scoped:!!decision?.scoped&&decision.platform_id===platform.id,route,body:details.requestBody,textless});
  }
  return {};
+}
+// A session's empty terminate beacon passed on its body; its headers must still show an empty string.
+// The refusal when too many already wait for their headers, or null.
+function holdBeacon(details,platform){
+ if(!platform||!(contentControl(policy)||ruleFor(policy,platform.id))||!sessionBeacon(details,detection.catalog())){return null;}
+ if(beacons.size>=64){return cancel(details,{platform_id:platform.id,provider:platform.domain,reason:'control_unavailable',revision:policy?.revision});}
+ beacons.set(details.requestId,platform);return null;
+}
+// An approval only serves once: it is removed as soon as a request
+// consumes it, and the request is flagged so the headers guard lets it through.
+// The revision that approved it travels with it: the text was only ever inspected under
+// that one. The `Referer` removal, on the other hand, is not memorized: it is RECOMPUTED on
+// send, so that no queue saturation can make it forgotten.
+function spendApproval(details,platform,decision){
+ consume(details.tabId,decision.consumed);lend(details,platform.id,decision.consumed);
+ if(approved.size>=64){approved.delete(approved.keys().next().value);}
+ approved.set(details.requestId,bindingFor(policy));
 }
 try{
  api.webRequest.onBeforeRequest.addListener(details=>{
@@ -452,19 +491,14 @@ try{
   const platform=networkPlatform(details.url)||networkPlatform(details.initiator||details.originUrl||details.documentUrl);
   const {wire,approval}=requestInputs(details,platform);
   const decision=requestDecision(details,policy,wire,approval,Date.now(),scopeFor(details));
-  // A session's empty terminate beacon passed on its body; its headers must still show an empty string.
-  if(platform&&(contentControl(policy)||ruleFor(policy,platform.id))&&sessionBeacon(details,detection.catalog())){if(beacons.size>=64){return cancel(details,{platform_id:platform.id,provider:platform.domain,reason:'control_unavailable',revision:policy?.revision});}beacons.set(details.requestId,platform);}
+  const refused=holdBeacon(details,platform);
+  if(refused){return refused;}
   if(decision?.page){return replacePage(details,decision);}
   if(decision?.reason){return cancel(details,decision);}
   // An approved prompt route still has its model decided on its headers.
   if(decision?.allow&&decision.route){const held=queueDecision(details,platform,decision);if(held.cancel){return held;}}
   if(decision?.allow){
-   // An approval only serves once: it is removed as soon as a request
-   // consumes it, and the request is flagged so the headers guard lets it through.
-   // The revision that approved it travels with it: the text was only ever inspected under
-   // that one. The `Referer` removal, on the other hand, is not memorized: it is RECOMPUTED on
-   // send, so that no queue saturation can make it forgotten.
-   if(decision.approved){consume(details.tabId,decision.consumed);lend(details,platform.id,decision.consumed);if(approved.size>=64){approved.delete(approved.keys().next().value);}approved.set(details.requestId,bindingFor(policy));}
+   if(decision.approved){spendApproval(details,platform,decision);}
    return {};
   }
   return queueDecision(details,platform,decision);
@@ -522,6 +556,13 @@ function closedRules(){
   {id:id++,priority:200,action:{type:'block'},condition:{initiatorDomains:domains}}
  ];
 }
+// API contracts are implemented. A web provider is `applied` only when every prompt
+// route of its catalogue names the model in a header the blocking handler reads
+// (`headerModelProvider`); other private web routes have not been qualified.
+function enforcementState(rule){
+ if(!blocking){return {status:'unavailable',reason:'managed_extension_required'};}
+ return headerModelProvider(detection.catalog(),rule.platform_id)?{status:'applied',reason:''}:{status:'unavailable',reason:'unverified_web_transport'};
+}
 async function report(active){
  if(!policyUnchanged(active)){return;}
  if(active.version>=4&&active.config.dlp_control){
@@ -530,11 +571,7 @@ async function report(active){
  for(const rule of active.config.model_access||[]){
   if(!policyUnchanged(active)){return;}
   if(rule.channel!=='browser'||rule.mode==='off'){continue;}
-  // API contracts are implemented. A web provider is `applied` only when every prompt
-  // route of its catalogue names the model in a header the blocking handler reads
-  // (`headerModelProvider`); other private web routes have not been qualified.
-  const applied=blocking&&!!headerModelProvider(detection.catalog(),rule.platform_id);
-  await bridge({op:'enforcement',revision:active.revision,platform_id:rule.platform_id,channel:'browser',status:applied?'applied':'unavailable',reason:applied?'':(blocking?'unverified_web_transport':'managed_extension_required'),mechanism:'browser-request',tool});
+  await bridge({op:'enforcement',revision:active.revision,platform_id:rule.platform_id,channel:'browser',...enforcementState(rule),mechanism:'browser-request',tool});
  }
 }
 // Remote supervision must not consume the local authorization deadline. Keep
@@ -556,22 +593,28 @@ async function reloadCovered(match,skip=new Set()){
 // or the notice page. Reloaded, it relied on the redirect of its own navigation, which a page's service
 // worker takes over (a reload or a navigation it answers is no `main_frame` request): tabs reloaded at the
 // switch to `block` stayed blank on Chrome and Edge (real campaign 0.7.7; reproduced with a service worker).
+// Where such a tab goes, or null when it stays: `visit` is the refusal to record, absent for a tab that was
+// already on the notice page (its visit was recorded when the notice replaced it: following the policy is not another one).
+function heldTabMove(tab,active,notice){
+ // A tab already on the notice page follows the new revision too (real campaign 0.7.11: it stayed there after the
+ // switch to `redirect`): to the destination, or back to its service once that is no longer held.
+ const service=!!notice&&typeof tab.url==='string'&&tab.url.startsWith(notice+'?')?noticeService(tab.url,active):null;
+ const url=service?'https://'+service+'/':tab.url;
+ const details={requestId:'held-'+active.revision+'-'+tab.id,tabId:tab.id,url,method:'GET',type:'main_frame'};
+ const decision=typeof url==='string'?requestDecision(details,active,null,null):null;
+ const target=decision?.page?pageFor(decision):service&&url;
+ if(!target||target===tab.url){return null;}
+ return {target,visit:service?null:{details,decision}};
+}
 async function replaceHeldTabs(active){
  const moved=new Set();
  if(!api.tabs){return moved;}
  let notice=null;try{notice=api.runtime.getURL('/blocked.html');}catch{/* no notice page to follow */}
  for(const tab of await api.tabs.query({})){
-  // A tab already on the notice page follows the new revision too (real campaign 0.7.11: it stayed there after the
-  // switch to `redirect`): to the destination, or back to its service once that is no longer held.
-  const service=!!notice&&typeof tab.url==='string'&&tab.url.startsWith(notice+'?')?noticeService(tab.url,active):null;
-  const url=service?'https://'+service+'/':tab.url;
-  const details={requestId:'held-'+active.revision+'-'+tab.id,tabId:tab.id,url,method:'GET',type:'main_frame'};
-  const decision=typeof url==='string'?requestDecision(details,active,null,null):null;
-  const target=decision?.page?(decision.page==='blocked'?api.runtime.getURL('/blocked.html?service='+encodeURIComponent(decision.service_host)):decision.page):service&&url;
-  if(!target||target===tab.url){continue;}
-  // The visit was recorded when the notice replaced it: following the policy is not another one.
-  moved.add(tab.id);if(!service){notifyBlock(details,decision);}
-  await api.tabs.update(tab.id,{url:target}).catch(()=>{});
+  const move=heldTabMove(tab,active,notice);
+  if(!move){continue;}
+  moved.add(tab.id);if(move.visit){notifyBlock(move.visit.details,move.visit.decision);}
+  await api.tabs.update(tab.id,{url:move.target}).catch(()=>{});
  }
  return moved;
 }
@@ -597,7 +640,7 @@ async function reconcileOpenTabs(previousPolicy,active){
  else if(changed&&(active.config.model_access||[]).some(r=>r.channel==='browser'&&r.mode!=='off')){await reloadCovered(a=>!!ruleFor(active,a.id),held);}
 }
 function policyStatus(active,online){
- return {status:{connected:mode!=='blocked',mode,remaining_ms:mode==='grace'?Math.floor(remaining()):0,online,managed,revision:active.revision,expires_at:active.expires_at,content_control:contentControl(active)?'unavailable':'off',content_control_reason:(()=>{if(!contentControl(active)){return null;}if(blocking){return 'unverified_web_transport';}return 'managed_extension_required';})(),model_control:(active.config.model_access||[]).some(r=>r.channel==='browser'&&r.mode!=='off')?'unavailable':'off',updated_at:new Date().toISOString()}};
+ return {status:{connected:mode!=='blocked',mode,remaining_ms:graceLeft(),online,managed,revision:active.revision,expires_at:active.expires_at,content_control:contentControl(active)?'unavailable':'off',content_control_reason:(()=>{if(!contentControl(active)){return null;}if(blocking){return 'unverified_web_transport';}return 'managed_extension_required';})(),model_control:(active.config.model_access||[]).some(r=>r.channel==='browser'&&r.mode!=='off')?'unavailable':'off',updated_at:new Date().toISOString()}};
 }
 // Each refresh carries its generation: one abandoned on its deadline (or overtaken) keeps
 // running, and must not write mode, policy, rules or status once its stalled call returns.
@@ -647,8 +690,9 @@ async function handleRefreshFailure(error){
  // rejection.
  try{await api.storage.local.set({status:{connected:false}});}catch{}
  }
+async function sealFailedRefresh(run,error){if(run===generation){generation++;}try{await within(handleRefreshFailure(error),REFRESH_MS);}catch{/* The next alarm retries. */}}
 // Bounded: a refresh that stalls counts as failed (sealed), and the next alarm retries.
-async function refresh(){if(refreshing){return refreshing;}const run=++generation;const current=within(updatePolicy(run),REFRESH_MS).catch(error=>{if(run===generation){generation++;}return within(handleRefreshFailure(error),REFRESH_MS).catch(()=>{});}).finally(()=>{if(refreshing===current){refreshing=null;}endBoot();});refreshing=current;return current;}
+async function refresh(){if(refreshing){return refreshing;}const run=++generation;const current=within(updatePolicy(run),REFRESH_MS).catch(error=>sealFailedRefresh(run,error)).finally(()=>{if(refreshing===current){refreshing=null;}endBoot();});refreshing=current;return current;}
 async function currentPolicy(){if(!(performance.now()-refreshedAt<REUSE_MS&&authorized())){await refresh();}if(!authorized()){throw new Error('Policy unavailable');}return policy;}
 // Firefox can reopen an updated XPI with the previous version's dynamic
 // rules after an interrupted shutdown. Reload once on the next browser
@@ -708,10 +752,15 @@ async function inspectMessage(message,sender,provider,active){
 // beyond PASTE_LIMIT is refused (fail-closed).
 const PASTE_LIMIT=192*1024,PIECE=32768,SEAM=256;
 const utf8=text=>new TextEncoder().encode(text).length;
+function utf8Width(cp){
+ if(cp<0x80){return 1;}
+ if(cp<0x800){return 2;}
+ return cp<0x10000?3:4;
+}
 function cutLine(line){
  const out=[];let start=0,bytes=0,blank=-1;
  for(let i=0;i<line.length;){
-  const cp=line.codePointAt(i),width=cp<0x80?1:cp<0x800?2:cp<0x10000?3:4,units=cp>0xffff?2:1;
+  const cp=line.codePointAt(i),width=utf8Width(cp),units=cp>0xffff?2:1;
   if(bytes+width>PIECE){const end=blank>start?blank:i;out.push(line.slice(start,end));start=end;bytes=utf8(line.slice(start,i));blank=-1;}
   bytes+=width;i+=units;if(/\s/u.test(String.fromCodePoint(cp))){blank=i;}
  }
@@ -738,23 +787,34 @@ async function inspectPiece(text,sender,provider,active,state){
  for(const label of Array.isArray(answer.labels)?answer.labels:[]){state.labels.add(label);}
  return {text:answer.text};
 }
+// Joins the inspected pieces, each seam inspected again, or gives the refusal that ends the paste (`stop`).
+async function joinPieces(outputs,parts,inspect){
+ let text=outputs[0];
+ for(let i=1;i<outputs.length;i++){
+  let from=Math.max(0,text.length-SEAM),to=Math.min(outputs[i].length,SEAM);
+  if(low(text,from)){from--;}if(low(outputs[i],to)){to++;}
+  const read=await inspect(text.slice(from)+parts[i].sep+outputs[i].slice(0,to));if(read.stop){return read;}
+  text=text.slice(0,from)+read.text+outputs[i].slice(to);
+ }
+ return {text};
+}
+// Approved only once the person confirms the paste in the page (`paste-confirm`), with the token returned.
+function approvePaste(sender,text,state,active){
+ const token=crypto.randomUUID();
+ approve(sender,networkPlatform(sender.url)?.id,{...textFields(text),pending:token,...(state.receipts.size?{confirmations:[...state.receipts]}:{}),...(state.labels.size?{labels:[...state.labels].filter(label=>typeof label==='string'&&LABEL.test(label)).slice(0,16)}:{})},'paste',active);
+ return token;
+}
 async function pasteMessage(message,sender,provider,active){
  const refused={ok:false,reason:'Le texte collé dépasse la limite du contrôle local. Collez-le en plusieurs fois.'};
  if(typeof message.text!=='string'||utf8(message.text)>PASTE_LIMIT){return refused;}
  if(active.version>=4&&active.config.dlp_control?.enabled===true&&utf8(message.text)>PIECE){return refused;}
  const parts=pieces(message.text.replaceAll(/\r\n?/g,'\n')),state={action:'observe',labels:new Set(),receipts:new Set(),reasons:new Set()},outputs=[];
- for(const part of parts){const read=await inspectPiece(part.text,sender,provider,active,state);if(read.stop){return read.stop;}outputs.push(read.text);}
- let text=outputs[0];
- for(let i=1;i<outputs.length;i++){
-  let from=Math.max(0,text.length-SEAM),to=Math.min(outputs[i].length,SEAM);
-  if(low(text,from)){from--;}if(low(outputs[i],to)){to++;}
-  const read=await inspectPiece(text.slice(from)+parts[i].sep+outputs[i].slice(0,to),sender,provider,active,state);if(read.stop){return read.stop;}
-  text=text.slice(0,from)+read.text+outputs[i].slice(to);
- }
+ const inspect=piece=>inspectPiece(piece,sender,provider,active,state);
+ for(const part of parts){const read=await inspect(part.text);if(read.stop){return read.stop;}outputs.push(read.text);}
+ const joined=await joinPieces(outputs,parts,inspect);if(joined.stop){return joined.stop;}
+ const text=joined.text;
  if(!policyUnchanged(active)){return {ok:false};}
- // Approved only once the person confirms the paste in the page (`paste-confirm`), with this token.
- let token;
- if(contentControl(policy)){token=crypto.randomUUID();approve(sender,networkPlatform(sender.url)?.id,{...textFields(text),pending:token,...(state.receipts.size?{confirmations:[...state.receipts]}:{}),...(state.labels.size?{labels:[...state.labels].filter(label=>typeof label==='string'&&LABEL.test(label)).slice(0,16)}:{})},'paste',active);}
+ const token=contentControl(policy)?approvePaste(sender,text,state,active):undefined;
  const reason=[...state.reasons].join('\n\n');if(utf8(reason)>32768){return refused;}
  return {ok:true,action:state.action,text,labels:[...state.labels],...(state.receipts.size?{confirmation:true,dlp_receipts:[...state.receipts],reason}:{}),...(token?{token}:{})};
 }
@@ -775,12 +835,43 @@ async function submitDelivery(fields,managed,authority,recording){
  if(reread.milvago_pin){throw new Error('managed authority changed');}
  return {legacy:true,authority:null,reply:{ok:true,action:'observe',text:fields.text,recording_required:recording,durable:recording,delivery_id:fields.delivery_id,id:saved?.id}};
 }
+function validSubmission(message){
+ if(typeof message.text!=='string'||new TextEncoder().encode(message.text).length>32768||typeof message.upload!=='boolean'||!message.event||typeof message.event!=='object'){return false;}
+ return message.files===undefined||(Array.isArray(message.files)&&message.files.length<=20&&message.files.every(validFile));
+}
+// A confirmation the person gave in this document, under this revision, used once.
+function spendConfirmation(id,sender,active){
+ const ack=confirmedReceipts.get(id);
+ if(!UUID.test(id)||!ack||ack.expires<=Date.now()||ack.tabId!==sender.tab.id||ack.revision!==active.revision||!sameDocument(ack,sender.documentId,sender.frameId,sender.url)){return false;}
+ confirmedReceipts.delete(id);return true;
+}
+// Why the agent's answer does not let this submission go, or null.
+function submissionRefusal(reply,text,delivery_id){
+ if(!authorized()||!reply?.ok||reply.action!=='observe'||reply.text!==text){return {ok:false,reason:reply?.reason||'Le texte doit être contrôlé de nouveau.'};}
+ if(reply.recording_required!==false&&(reply.durable!==true||reply.delivery_id!==delivery_id||typeof reply.id!=='string')){return {ok:false,reason:'Événement non conservé.'};}
+ return null;
+}
+// True once the network guard will let the submission through: without content control it asks for no approval.
+function approveSubmission(message,sender,provider,active){
+ if(!contentControl(policy)){return true;}
+ const platform=provider&&networkPlatform(sender.url)?.id;if(!approve(sender,platform,{...textFields(message.text),parts:lineParts(message.text)},'send',active)){return false;}
+ // The text files of a validated selection, by name and size: the provider declares them so when it uploads them.
+ return !message.upload||(message.files||[]).every(file=>approve(sender,platform,{name:file.name,size:file.size},'file',active));
+}
+const recorded=active=>active.config.collection.enabled===true||active.config.dlp_control?.journal===true;
+// Null when the policy records submissions and this one is not an event it accepts.
+function submissionEvent(message,sender,provider,active,recording){
+ if(!recording){return {tool,provider,source:'browser'};}
+ const input={...message.event,kind:'prompt',action:'observed',characters:Array.from(message.text).length,prompt:message.text};
+ return eventForPolicy(input,sender.url,tool,active,true);
+}
+function submissionFields(message,provider,event,delivery_id){
+ return {text:message.text,provider,upload:message.upload,tool,event,delivery_id,...(message.approval_id?{approval_id:message.approval_id}:{})};
+}
 async function submitMessage(message,sender,provider,active){
-    if(typeof message.text!=='string'||new TextEncoder().encode(message.text).length>32768||typeof message.upload!=='boolean'||!message.event||typeof message.event!=='object'){return {ok:false};}
-    if(message.files!==undefined&&(!Array.isArray(message.files)||message.files.length>20||!message.files.every(validFile))){return {ok:false};}
-    const input={...message.event,kind:'prompt',action:'observed',characters:Array.from(message.text).length,prompt:message.text};
-    const recording=active.config.collection.enabled===true||active.config.dlp_control?.journal===true;
-    const event=recording?eventForPolicy(input,sender.url,tool,active,true):{tool,provider,source:'browser'};
+    if(!validSubmission(message)){return {ok:false};}
+    const recording=recorded(active);
+    const event=submissionEvent(message,sender,provider,active,recording);
     if(!event){return {ok:false};}
     const managed=await api.storage.managed?.get('milvago_pin')||{};
     if(!managed.milvago_pin){
@@ -792,20 +883,15 @@ async function submitMessage(message,sender,provider,active){
      delete event.prompt;delete event.response;
      if(contentControl(active)){return {ok:false,reason:'Installation non gérée : le contrôle de contenu exige une installation administrée.'};}
     }
-    if(message.approval_id!==undefined){
-     const ack=confirmedReceipts.get(message.approval_id);
-     if(!UUID.test(message.approval_id)||!ack||ack.expires<=Date.now()||ack.tabId!==sender.tab.id||ack.revision!==active.revision||!sameDocument(ack,sender.documentId,sender.frameId,sender.url)){return {ok:false};}
-     confirmedReceipts.delete(message.approval_id);
-    }
+    if(message.approval_id!==undefined&&!spendConfirmation(message.approval_id,sender,active)){return {ok:false};}
     const authority=await currentAuthority(api);
     const delivery_id=recording?await detection.prepareSubmit(event,sender,authority):crypto.randomUUID();
     try{
     if(message.approval_id!==undefined&&!UUID.test(message.approval_id)){return {ok:false};}
-    const fields={text:message.text,provider,upload:message.upload,tool,event,delivery_id,...(message.approval_id?{approval_id:message.approval_id}:{})};
+    const fields=submissionFields(message,provider,event,delivery_id);
     const result=await submitDelivery(fields,managed,authority,recording);
    adopt(result);const reply=result.reply;
-   if(!authorized()||!reply?.ok||reply.action!=='observe'||reply.text!==message.text){return {ok:false,reason:reply?.reason||'Le texte doit être contrôlé de nouveau.'};}
-   if(reply.recording_required!==false&&(reply.durable!==true||reply.delivery_id!==fields.delivery_id||typeof reply.id!=='string')){return {ok:false,reason:'Événement non conservé.'};}
+   const refusal=submissionRefusal(reply,message.text,delivery_id);if(refusal){return refusal;}
    // The broker either kept the event or explicitly required none. Retire the
    // local intent in both cases; otherwise a metadata-only non-match retries forever.
    // This only clears Fusion's pending intent and creates no persistence receipt.
@@ -814,12 +900,8 @@ async function submitMessage(message,sender,provider,active){
    // above). The approval is set right before the content script replays the
    // send, and not before: nothing must pass on the strength of a refused inspection.
    if(!policyUnchanged(active)){return {ok:false,reason:'Policy changed; inspect this submission again.'};}
-   if(contentControl(policy)){
-    const platform=provider&&networkPlatform(sender.url)?.id;if(!approve(sender,platform,{...textFields(message.text),parts:lineParts(message.text)},'send',active)){return {ok:false};}
-    // The text files of a validated selection, by name and size: the provider declares them so when it uploads them.
-    if(message.upload){for(const file of message.files||[]){if(!approve(sender,platform,{name:file.name,size:file.size},'file',active)){return {ok:false};}}}
-   }
-   return {ok:true,authority:result.authority,mode,remaining_ms:mode==='grace'?Math.floor(remaining()):0,action:reply.action,text:reply.text,durable:reply.durable,recording_required:reply.recording_required,delivery_id:reply.delivery_id};
+   if(!approveSubmission(message,sender,provider,active)){return {ok:false};}
+   return {ok:true,authority:result.authority,mode,remaining_ms:graceLeft(),action:reply.action,text:reply.text,durable:reply.durable,recording_required:reply.recording_required,delivery_id:reply.delivery_id};
    }finally{if(recording){detection.releaseSubmit(delivery_id);}}
 }
 async function eventMessage(message,sender,active){

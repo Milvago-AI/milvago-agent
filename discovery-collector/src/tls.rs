@@ -56,6 +56,25 @@ fn host(value: &[u8]) -> Result<String, &'static str> {
     Ok(value.to_ascii_lowercase())
 }
 
+// Contents of one server_name extension; only a single DNS host name is accepted.
+fn server_name_list(bytes: &[u8], name: &mut Option<String>) -> Result<(), &'static str> {
+    let mut names = Cursor { bytes };
+    let size = names.word()?;
+    if size != names.bytes.len() || size == 0 {
+        return Err("invalid_server_name");
+    }
+    while !names.bytes.is_empty() {
+        let kind = names.byte()?;
+        let size = names.word()?;
+        let value = names.take(size)?;
+        if kind != 0 || name.is_some() {
+            return Err("invalid_server_name");
+        }
+        *name = Some(host(value)?);
+    }
+    Ok(())
+}
+
 pub fn server_name(record: &[u8]) -> Result<Option<String>, &'static str> {
     if record.len() > 65535 {
         return Err("metadata_limit");
@@ -128,20 +147,7 @@ pub fn server_name(record: &[u8]) -> Result<Option<String>, &'static str> {
         if kind != 0 {
             continue;
         }
-        let mut names = Cursor { bytes };
-        let size = names.word()?;
-        if size != names.bytes.len() || size == 0 {
-            return Err("invalid_server_name");
-        }
-        while !names.bytes.is_empty() {
-            let kind = names.byte()?;
-            let size = names.word()?;
-            let value = names.take(size)?;
-            if kind != 0 || name.is_some() {
-                return Err("invalid_server_name");
-            }
-            name = Some(host(value)?);
-        }
+        server_name_list(bytes, &mut name)?;
     }
     // An ECH outer name does not establish the actual intended provider.
     Ok(if ech { None } else { name })

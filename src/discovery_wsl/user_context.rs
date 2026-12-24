@@ -224,47 +224,12 @@ impl Drop for Process {
     }
 }
 
-fn launch(
+/// The probe's whole environment, as the double-NUL terminated block Windows expects.
+fn environment_block(
+    request: &Request,
+    section: Option<&super::input_section::Input>,
     token: &Handle,
-    expected: &str,
-    request: Request,
-    budget: &Budget<'_>,
-) -> Result<Vec<u8>> {
-    launch_with_input(token, expected, request, budget, None)
-}
-
-fn launch_with_input(
-    token: &Handle,
-    expected: &str,
-    request: Request,
-    budget: &Budget<'_>,
-    input: Option<&[u8]>,
-) -> Result<Vec<u8>> {
-    #[cfg(feature = "windows-qualification")]
-    PROBE_EXIT.with(|value| value.set(None));
-    budget.check()?;
-    request.validate()?;
-    if token_identity(token.0)? != expected {
-        return Err("access_denied");
-    }
-    let path = std::env::current_exe().map_err(|_| "user_probe_unavailable")?;
-    let parent = path.parent().ok_or("user_probe_unavailable")?;
-    let directory =
-        crate::cache_windows::Directory::installed(parent).map_err(|_| "access_denied")?;
-    let _image = directory
-        .hold_file(path.file_name().ok_or("user_probe_unavailable")?)
-        .map_err(|_| "access_denied")?;
-    let application = wide(path.to_str().ok_or("user_probe_unavailable")?);
-    let operation = if input.is_some() {
-        "discovery-observer-probe"
-    } else {
-        "discovery-wsl-probe"
-    };
-    let mut command = wide(&format!(
-        "\"{}\" {operation}",
-        path.to_str().ok_or("user_probe_unavailable")?
-    ));
-    let section = input.map(super::input_section::Input::new).transpose()?;
+) -> Result<Vec<u16>> {
     let mut environment = BTreeMap::new();
     for name in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)"] {
         if let Some(value) = std::env::var_os(name) {
@@ -282,9 +247,9 @@ fn launch_with_input(
     environment.insert("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD".into());
     environment.insert(
         "MILVAGO_GUEST_INPUT".into(),
-        serde_json::to_string(&request).map_err(|_| "invalid_wsl_request")?,
+        serde_json::to_string(request).map_err(|_| "invalid_wsl_request")?,
     );
-    if let Some(section) = &section {
+    if let Some(section) = section {
         environment.insert("MILVAGO_OBSERVER_INPUT".into(), section.descriptor());
     }
     if matches!(request, Request::DesktopInventory { .. }) {
@@ -299,42 +264,10 @@ fn launch_with_input(
         block.extend(wide(&format!("{key}={value}")));
     }
     block.push(0);
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: std::ptr::null_mut(),
-        bInheritHandle: 1,
-    };
-    let (mut read, mut write) = (std::ptr::null_mut(), std::ptr::null_mut());
-    if unsafe { CreatePipe(&mut read, &mut write, &attributes, 8192) } == 0 {
-        return Err("user_probe_unavailable");
-    }
-    let read = Handle(read);
-    let write = Handle(write);
-    if unsafe { SetHandleInformation(read.0, HANDLE_FLAG_INHERIT, 0) } == 0 {
-        return Err("user_probe_unavailable");
-    }
-    let null = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("NUL")
-        .map_err(|_| "user_probe_unavailable")?;
-    let null_handle = null.as_raw_handle();
-    if unsafe { SetHandleInformation(null_handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
-        return Err("user_probe_unavailable");
-    }
-    let mut inherited = vec![write.0, null_handle];
-    if let Some(section) = &section {
-        inherited.push(section.child);
-    }
-    let mut attributes =
-        Attributes::new(&mut inherited).map_err(|_| probe_stage("qa_probe_attributes"))?;
-    let mut startup = STARTUPINFOEXW::default();
-    startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = null_handle;
-    startup.StartupInfo.hStdError = null_handle;
-    startup.StartupInfo.hStdOutput = write.0;
-    startup.lpAttributeList = attributes.memory.as_mut_ptr().cast();
+    Ok(block)
+}
+
+fn constrained_job() -> Result<Handle> {
     let job = Handle(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) });
     if job.0.is_null() {
         return Err(probe_stage("qa_probe_job_create"));
@@ -370,40 +303,36 @@ fn launch_with_input(
     {
         return Err(probe_stage("qa_probe_job_cpu"));
     }
-    let mut process = PROCESS_INFORMATION::default();
-    let working = wide(parent.to_str().ok_or("user_probe_unavailable")?);
-    let flags = CREATE_SUSPENDED
-        | CREATE_NO_WINDOW
-        | CREATE_UNICODE_ENVIRONMENT
-        | EXTENDED_STARTUPINFO_PRESENT;
-    if unsafe {
-        CreateProcessAsUserW(
-            token.0,
-            application.as_ptr(),
-            command.as_mut_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            1,
-            flags,
-            block.as_ptr().cast(),
-            working.as_ptr(),
-            &startup.StartupInfo,
-            &mut process,
-        )
-    } == 0
+    Ok(job)
+}
+
+fn exit_error(code: u32) -> &'static str {
+    #[cfg(feature = "windows-qualification")]
     {
-        return Err(probe_stage("qa_probe_create_process"));
+        PROBE_EXIT.with(|value| value.set(Some(code)));
+        match code {
+            41 => "qa_desktop_tool_unavailable",
+            42 => "qa_desktop_query_failed",
+            43 => "qa_desktop_profile_unavailable",
+            44 => "qa_desktop_access_denied",
+            45 => "qa_desktop_timeout",
+            46 => "qa_desktop_cancelled",
+            47 => "qa_desktop_stdout_failed",
+            48 => "qa_desktop_response_limit",
+            49 => "qa_desktop_invalid_inventory",
+            50 => "qa_desktop_invalid_owner",
+            _ => "guest_query_failed",
+        }
     }
-    let process = Process {
-        process: Handle(process.hProcess),
-        thread: Handle(process.hThread),
-    };
-    if unsafe { AssignProcessToJobObject(job.0, process.process.0) } == 0
-        || unsafe { ResumeThread(process.thread.0) } == u32::MAX
+    #[cfg(not(feature = "windows-qualification"))]
     {
-        return Err(probe_stage("qa_probe_assign_or_resume"));
+        let _ = code;
+        "guest_query_failed"
     }
-    drop(write);
+}
+
+/// Everything the probe writes until it exits successfully.
+fn probe_output(read: &Handle, process: &Process, budget: &Budget<'_>) -> Result<Vec<u8>> {
     let mut output = vec![];
     let mut buffer = [0u8; 8192];
     loop {
@@ -449,31 +378,7 @@ fn launch_with_input(
                     return Err("guest_query_failed");
                 }
                 if code != 0 {
-                    #[cfg(feature = "windows-qualification")]
-                    {
-                    PROBE_EXIT.with(|value| value.set(Some(code)));
-                    return Err(match code {
-                        41 => "qa_desktop_tool_unavailable",
-                        42 => "qa_desktop_query_failed",
-                        43 => "qa_desktop_profile_unavailable",
-                        44 => "qa_desktop_access_denied",
-                        45 => "qa_desktop_timeout",
-                        46 => "qa_desktop_cancelled",
-                        47 => "qa_desktop_stdout_failed",
-                        48 => "qa_desktop_response_limit",
-                        49 => "qa_desktop_invalid_inventory",
-                        50 => "qa_desktop_invalid_owner",
-                        _ => "guest_query_failed",
-                    });
-                    }
-                    #[cfg(not(feature = "windows-qualification"))]
-                    return Err("guest_query_failed");
-                }
-                if matches!(request, Request::Inventory {}) {
-                    super::validate_inventory_owner(&output, expected)?;
-                }
-                if let Request::DesktopInventory { desktop } = request {
-                    milvago_discovery_collector::user_vm::validate(&output, Some(expected), desktop)?;
+                    return Err(exit_error(code));
                 }
                 return Ok(output);
             }
@@ -481,6 +386,129 @@ fn launch_with_input(
             _ => return Err("user_probe_unavailable"),
         }
     }
+}
+
+fn launch(
+    token: &Handle,
+    expected: &str,
+    request: Request,
+    budget: &Budget<'_>,
+) -> Result<Vec<u8>> {
+    launch_with_input(token, expected, request, budget, None)
+}
+
+fn launch_with_input(
+    token: &Handle,
+    expected: &str,
+    request: Request,
+    budget: &Budget<'_>,
+    input: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    #[cfg(feature = "windows-qualification")]
+    PROBE_EXIT.with(|value| value.set(None));
+    budget.check()?;
+    request.validate()?;
+    if token_identity(token.0)? != expected {
+        return Err("access_denied");
+    }
+    let path = std::env::current_exe().map_err(|_| "user_probe_unavailable")?;
+    let parent = path.parent().ok_or("user_probe_unavailable")?;
+    let directory =
+        crate::cache_windows::Directory::installed(parent).map_err(|_| "access_denied")?;
+    let _image = directory
+        .hold_file(path.file_name().ok_or("user_probe_unavailable")?)
+        .map_err(|_| "access_denied")?;
+    let application = wide(path.to_str().ok_or("user_probe_unavailable")?);
+    let operation = if input.is_some() {
+        "discovery-observer-probe"
+    } else {
+        "discovery-wsl-probe"
+    };
+    let mut command = wide(&format!(
+        "\"{}\" {operation}",
+        path.to_str().ok_or("user_probe_unavailable")?
+    ));
+    let section = input.map(super::input_section::Input::new).transpose()?;
+    let block = environment_block(&request, section.as_ref(), token)?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: 1,
+    };
+    let (mut read, mut write) = (std::ptr::null_mut(), std::ptr::null_mut());
+    if unsafe { CreatePipe(&mut read, &mut write, &attributes, 8192) } == 0 {
+        return Err("user_probe_unavailable");
+    }
+    let read = Handle(read);
+    let write = Handle(write);
+    if unsafe { SetHandleInformation(read.0, HANDLE_FLAG_INHERIT, 0) } == 0 {
+        return Err("user_probe_unavailable");
+    }
+    let null = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("NUL")
+        .map_err(|_| "user_probe_unavailable")?;
+    let null_handle = null.as_raw_handle();
+    if unsafe { SetHandleInformation(null_handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+        return Err("user_probe_unavailable");
+    }
+    let mut inherited = vec![write.0, null_handle];
+    if let Some(section) = &section {
+        inherited.push(section.child);
+    }
+    let mut attributes =
+        Attributes::new(&mut inherited).map_err(|_| probe_stage("qa_probe_attributes"))?;
+    let mut startup = STARTUPINFOEXW::default();
+    startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = null_handle;
+    startup.StartupInfo.hStdError = null_handle;
+    startup.StartupInfo.hStdOutput = write.0;
+    startup.lpAttributeList = attributes.memory.as_mut_ptr().cast();
+    let job = constrained_job()?;
+    let mut process = PROCESS_INFORMATION::default();
+    let working = wide(parent.to_str().ok_or("user_probe_unavailable")?);
+    let flags = CREATE_SUSPENDED
+        | CREATE_NO_WINDOW
+        | CREATE_UNICODE_ENVIRONMENT
+        | EXTENDED_STARTUPINFO_PRESENT;
+    if unsafe {
+        CreateProcessAsUserW(
+            token.0,
+            application.as_ptr(),
+            command.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+            flags,
+            block.as_ptr().cast(),
+            working.as_ptr(),
+            &startup.StartupInfo,
+            &mut process,
+        )
+    } == 0
+    {
+        return Err(probe_stage("qa_probe_create_process"));
+    }
+    let process = Process {
+        process: Handle(process.hProcess),
+        thread: Handle(process.hThread),
+    };
+    if unsafe { AssignProcessToJobObject(job.0, process.process.0) } == 0
+        || unsafe { ResumeThread(process.thread.0) } == u32::MAX
+    {
+        return Err(probe_stage("qa_probe_assign_or_resume"));
+    }
+    drop(write);
+    let output = probe_output(&read, &process, budget)?;
+    if matches!(request, Request::Inventory {}) {
+        super::validate_inventory_owner(&output, expected)?;
+    }
+    if let Request::DesktopInventory { desktop } = request {
+        milvago_discovery_collector::user_vm::validate(&output, Some(expected), desktop)?;
+    }
+    Ok(output)
 }
 
 pub(crate) fn system_query(operation: &Query, budget: &Budget<'_>) -> Option<Result<Vec<u8>>> {

@@ -1,5 +1,9 @@
 //! Package-manager records establish installation metadata, never execution.
-use crate::*;
+use crate::{Budget, FieldBudget, coverage, identity};
+use milvago_discovery_engine::{
+    CoverageStatus, Entity, EntityKind, Field, MAX_ENTITIES, Snapshot, Source,
+};
+use std::collections::BTreeMap;
 
 const MAX_PACKAGES: usize = 5000;
 
@@ -187,7 +191,9 @@ pub fn collect(snapshot: &mut Snapshot, budget: &Budget<'_>) {
 
 #[cfg(windows)]
 mod windows {
-    use super::*;
+    use super::project;
+    use crate::{Budget, coverage};
+    use milvago_discovery_engine::{CoverageStatus, Snapshot};
     use windows_sys::Win32::System::Registry::*;
     struct Key(HKEY);
     impl Drop for Key {
@@ -334,6 +340,12 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::empty;
+    use milvago_discovery_engine::validate_snapshot;
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
     #[test]
     fn only_installed_package_records_are_projected_without_commands_or_descriptions() {
         let stop = AtomicBool::new(false);

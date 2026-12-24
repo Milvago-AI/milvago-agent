@@ -1,6 +1,12 @@
 //! Linux kernel corroboration for the read-only containerd task API.
-use crate::*;
+use crate::{Budget, MAX_RESPONSE, fact, host, identity};
+use milvago_discovery_engine::{
+    Entity, EntityDisplay, EntityKind, Field, MAX_ENTITIES, MAX_FACTS, Relation, RelationKind,
+    Snapshot, Source,
+};
 use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
@@ -100,7 +106,13 @@ fn project_at(
     budget: &Budget<'_>,
     proc: &Path,
 ) -> Result<Projection, &'static str> {
-    project_at_kind(snapshot, peer, container, id, pid, budget, proc, None)
+    let task = ContainerTask {
+        peer,
+        container,
+        id,
+        pid,
+    };
+    project_at_kind(snapshot, &task, budget, proc, None)
 }
 
 pub(super) fn docker_project(
@@ -112,16 +124,13 @@ pub(super) fn docker_project(
     budget: &Budget<'_>,
     podman: bool,
 ) -> Result<Projection, &'static str> {
-    project_at_kind(
-        snapshot,
+    let task = ContainerTask {
         peer,
         container,
         id,
         pid,
-        budget,
-        Path::new("/proc"),
-        Some(podman),
-    )
+    };
+    project_at_kind(snapshot, &task, budget, Path::new("/proc"), Some(podman))
 }
 
 fn docker_cgroup_matches(bytes: &[u8], id: &str, podman: bool) -> bool {
@@ -143,16 +152,109 @@ fn docker_cgroup_matches(bytes: &[u8], id: &str, podman: bool) -> bool {
     })
 }
 
+/// The task claimed by the runtime API, still to be corroborated by the kernel.
+struct ContainerTask<'a> {
+    peer: &'a Peer,
+    container: &'a str,
+    id: &'a str,
+    pid: u32,
+}
+
+fn scan_listeners(path: &Path, budget: &Budget<'_>) -> Result<Vec<SocketAddr>, &'static str> {
+    let mut descriptors = BTreeMap::new();
+    let mut complete = true;
+    for (index, fd) in std::fs::read_dir(path.join("fd"))
+        .map_err(|_| "process_unavailable")?
+        .enumerate()
+    {
+        budget.check()?;
+        if index >= 256 {
+            complete = false;
+            break;
+        }
+        let fd = fd.map_err(|_| "process_unavailable")?;
+        let link = std::fs::read_link(fd.path()).map_err(|_| "socket_unavailable")?;
+        if let Some(inode) = link
+            .to_str()
+            .and_then(|s| s.strip_prefix("socket:["))
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            descriptors.insert(inode.to_owned(), fd.path());
+        }
+    }
+    if !complete {
+        return Err("descriptor_limit");
+    }
+    let mut ports = vec![];
+    for table in ["net/tcp", "net/tcp6"] {
+        budget.check()?;
+        let bytes = host::read_limited(&path.join(table), MAX_RESPONSE)?;
+        for row in String::from_utf8_lossy(&bytes).lines().skip(1) {
+            budget.check()?;
+            let columns = row.split_whitespace().take(11).collect::<Vec<_>>();
+            if columns.len() < 10 || columns[3] != "0A" {
+                continue;
+            }
+            let Some(fd) = descriptors.get(columns[9]) else {
+                continue;
+            };
+            let Some(address) = host::parse_tcp_endpoint(columns[1]).filter(|a| a.port() != 0)
+            else {
+                continue;
+            };
+            if !std::fs::read_link(fd)
+                .is_ok_and(|s| s.to_str() == Some(&format!("socket:[{}]", columns[9])))
+            {
+                return Err("process_changed");
+            }
+            ports.push(address);
+            if ports.len() > 128 {
+                return Err("port_limit");
+            }
+        }
+    }
+    ports.sort();
+    ports.dedup();
+    Ok(ports)
+}
+
+fn publish_endpoints(snapshot: &mut Snapshot, process: &str, ports: &[SocketAddr], source: &str) {
+    for address in ports {
+        let endpoint = identity("endpoint", &[process, &address.to_string()]);
+        snapshot.entities.push(Entity {
+            // A wildcard is a listener binding, not a displayable address.
+            // Keep its identity without poisoning the complete machine snapshot.
+            display: (!address.ip().is_unspecified() && !address.ip().is_multicast()).then(|| {
+                EntityDisplay {
+                    address: Some(*address),
+                    ..Default::default()
+                }
+            }),
+            id: endpoint.clone(),
+            kind: EntityKind::Endpoint,
+        });
+        snapshot.relations.push(Relation {
+            from: process.into(),
+            to: endpoint,
+            kind: RelationKind::OwnsEndpoint,
+            source: source.into(),
+        });
+    }
+}
+
 fn project_at_kind(
     snapshot: &mut Snapshot,
-    peer: &Peer,
-    container: &str,
-    id: &str,
-    pid: u32,
+    task: &ContainerTask<'_>,
     budget: &Budget<'_>,
     proc: &Path,
     kind: Option<bool>,
 ) -> Result<Projection, &'static str> {
+    let &ContainerTask {
+        peer,
+        container,
+        id,
+        pid,
+    } = task;
     let cgroup_matches = |bytes: &[u8], id: &str| match kind {
         Some(podman) => docker_cgroup_matches(bytes, id, podman),
         None => cgroup_matches(bytes, id),
@@ -203,63 +305,7 @@ fn project_at_kind(
     // Port visibility is independent of the already corroborated process.
     // Discard incomplete socket evidence, while keeping positive execution
     // metadata if the final process/peer checks and authorization still hold.
-    let scanned_ports = (|| -> Result<Vec<std::net::SocketAddr>, &'static str> {
-        let mut descriptors = BTreeMap::new();
-        let mut complete = true;
-        for (index, fd) in std::fs::read_dir(path.join("fd"))
-            .map_err(|_| "process_unavailable")?
-            .enumerate()
-        {
-            budget.check()?;
-            if index >= 256 {
-                complete = false;
-                break;
-            }
-            let fd = fd.map_err(|_| "process_unavailable")?;
-            let link = std::fs::read_link(fd.path()).map_err(|_| "socket_unavailable")?;
-            if let Some(inode) = link
-                .to_str()
-                .and_then(|s| s.strip_prefix("socket:["))
-                .and_then(|s| s.strip_suffix(']'))
-            {
-                descriptors.insert(inode.to_owned(), fd.path());
-            }
-        }
-        if !complete {
-            return Err("descriptor_limit");
-        }
-        let mut ports = vec![];
-        for table in ["net/tcp", "net/tcp6"] {
-            budget.check()?;
-            let bytes = host::read_limited(&path.join(table), MAX_RESPONSE)?;
-            for row in String::from_utf8_lossy(&bytes).lines().skip(1) {
-                budget.check()?;
-                let columns = row.split_whitespace().take(11).collect::<Vec<_>>();
-                if columns.len() < 10 || columns[3] != "0A" {
-                    continue;
-                }
-                let Some(fd) = descriptors.get(columns[9]) else {
-                    continue;
-                };
-                let Some(address) = host::parse_tcp_endpoint(columns[1]).filter(|a| a.port() != 0)
-                else {
-                    continue;
-                };
-                if !std::fs::read_link(fd)
-                    .is_ok_and(|s| s.to_str() == Some(&format!("socket:[{}]", columns[9])))
-                {
-                    return Err("process_changed");
-                }
-                ports.push(address);
-                if ports.len() > 128 {
-                    return Err("port_limit");
-                }
-            }
-        }
-        ports.sort();
-        ports.dedup();
-        Ok(ports)
-    })();
+    let scanned_ports = scan_listeners(&path, budget);
     budget.check()?;
     let complete = scanned_ports.is_ok();
     let ports = scanned_ports.unwrap_or_default();
@@ -282,44 +328,21 @@ fn project_at_kind(
         id: process.clone(),
         kind: EntityKind::Process,
     });
+    let source = if kind.is_some() {
+        "docker-procfs"
+    } else {
+        "containerd-procfs"
+    };
     snapshot.relations.push(Relation {
         from: container.into(),
         to: process.clone(),
         kind: RelationKind::Contains,
-        source: if kind.is_some() {
-            "docker-procfs"
-        } else {
-            "containerd-procfs"
-        }
-        .into(),
+        source: source.into(),
     });
     if !fact(snapshot, &process, Source::ContainerProcess, fields) {
         return Err("fact_limit");
     }
-    for address in &ports {
-        let endpoint = identity("endpoint", &[&process, &address.to_string()]);
-        snapshot.entities.push(Entity {
-            // A wildcard is a listener binding, not a displayable address.
-            // Keep its identity without poisoning the complete machine snapshot.
-            display: (!address.ip().is_unspecified() && !address.ip().is_multicast()).then(|| EntityDisplay {
-                address: Some(*address),
-                ..Default::default()
-            }),
-            id: endpoint.clone(),
-            kind: EntityKind::Endpoint,
-        });
-        snapshot.relations.push(Relation {
-            from: process.clone(),
-            to: endpoint,
-            kind: RelationKind::OwnsEndpoint,
-            source: if kind.is_some() {
-                "docker-procfs"
-            } else {
-                "containerd-procfs"
-            }
-            .into(),
-        });
-    }
+    publish_endpoints(snapshot, &process, &ports, source);
     Ok(Projection {
         complete,
         listeners: if reachable {
@@ -339,6 +362,8 @@ fn project_at_kind(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::empty;
+    use milvago_discovery_engine::{Catalog, Engine, State};
     #[test]
     fn exact_cgroup_leaf_never_accepts_prefix_ancestor_or_host_root() {
         for path in [

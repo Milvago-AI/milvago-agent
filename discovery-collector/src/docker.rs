@@ -1,7 +1,10 @@
-use crate::*;
+#[cfg(all(unix, not(target_os = "linux")))]
+use crate::MAX_RESPONSE;
+use crate::{Budget, bounded_json, containers, coverage, identity};
+use milvago_discovery_engine::{CoverageStatus, Snapshot, validate_snapshot};
 #[cfg(all(unix, not(target_os = "linux")))]
 use std::io::Read;
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 #[derive(Clone, Debug)]
 pub struct LocalEngine {
@@ -21,6 +24,13 @@ pub(super) struct LocalResponse {
     pub(super) body: Vec<u8>,
     pub(super) authority: Authority,
 }
+/// A listed running container whose processes are to be projected.
+struct TopTarget<'a> {
+    runtime: &'a str,
+    container: &'a str,
+    id: &'a str,
+    podman: bool,
+}
 impl Authority {
     fn current(&self) -> bool {
         match self {
@@ -32,12 +42,9 @@ impl Authority {
     fn project(
         &self,
         snapshot: &mut Snapshot,
-        runtime: &str,
-        container: &str,
-        id: &str,
+        target: &TopTarget<'_>,
         bytes: &[u8],
         budget: &Budget<'_>,
-        podman: bool,
     ) -> Result<bool, &'static str> {
         let checkpoint = (
             snapshot.entities.len(),
@@ -50,8 +57,8 @@ impl Authority {
                 if !guard.current() {
                     return Err("unverified_engine_peer");
                 }
-                if podman || !guard.root_trusted() {
-                    let pids = containers::docker_top_pids(bytes, podman)?;
+                if target.podman || !guard.root_trusted() {
+                    let pids = containers::docker_top_pids(bytes, target.podman)?;
                     let mut complete = true;
                     for pid in pids {
                         budget.check()?;
@@ -63,11 +70,11 @@ impl Authority {
                         match crate::containerd_process::docker_project(
                             snapshot,
                             &guard.peer,
-                            container,
-                            id,
+                            target.container,
+                            target.id,
                             pid,
                             budget,
-                            podman,
+                            target.podman,
                         ) {
                             Ok(projection) => complete &= projection.complete,
                             Err(_) => {
@@ -81,11 +88,18 @@ impl Authority {
                     validate_snapshot(snapshot).map_err(|_| "invalid_container_snapshot")?;
                     return Ok(complete);
                 }
-                containers::docker_top(snapshot, runtime, container, bytes)?;
+                containers::docker_top(snapshot, target.runtime, target.container, bytes)?;
                 validate_snapshot(snapshot).map_err(|_| "invalid_container_snapshot")?;
                 return Ok(true);
             }
-            let _ = (runtime, container, id, bytes, budget, podman);
+            let _ = (
+                target.runtime,
+                target.container,
+                target.id,
+                target.podman,
+                bytes,
+                budget,
+            );
             Err("unverified_engine_peer")
         })();
         if result.is_err() {
@@ -232,6 +246,110 @@ fn instance_key(info: &serde_json::Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// An identified engine whose listing has just been projected into the snapshot.
+struct Channel<'a> {
+    engine: &'a LocalEngine,
+    authority: Authority,
+    podman: bool,
+    runtime: String,
+    // Entities before this index predate the listing and cannot be its containers.
+    first_entity: usize,
+}
+struct TopCalls {
+    used: usize,
+    per_engine: usize,
+}
+
+fn identify(
+    engine: &LocalEngine,
+    budget: &Budget<'_>,
+) -> Option<(serde_json::Value, Authority, String)> {
+    let response = request(engine, "/info", budget).ok()?;
+    let info = bounded_json(&response.body).ok()?;
+    let id = instance_key(&info)?;
+    Some((info, response.authority, id))
+}
+
+// Rotates over the running containers of one engine; false records a visibility gap.
+fn inspect_running(
+    snapshot: &mut Snapshot,
+    channel: &Channel<'_>,
+    rows: &[&serde_json::Value],
+    calls: &mut TopCalls,
+    cursor: &mut Cursor,
+    budget: &Budget<'_>,
+) -> bool {
+    let runtime = &channel.runtime;
+    let mut complete = true;
+    let start = cursor.containers.get(runtime).copied().unwrap_or(0);
+    for index in schedule(rows.len(), start, calls.per_engine) {
+        if calls.used >= 128 || budget.check().is_err() {
+            complete = false;
+            break;
+        }
+        calls.used += 1;
+        if !cursor.containers.contains_key(runtime) && cursor.containers.len() >= 64 {
+            if let Some(key) = cursor.containers.keys().next().cloned() {
+                cursor.containers.remove(&key);
+            }
+        }
+        cursor
+            .containers
+            .insert(runtime.clone(), (index + 1) % rows.len());
+        complete &= project_top(snapshot, channel, rows[index], budget);
+    }
+    complete
+}
+
+fn project_top(
+    snapshot: &mut Snapshot,
+    channel: &Channel<'_>,
+    row: &serde_json::Value,
+    budget: &Budget<'_>,
+) -> bool {
+    if row.get("State").and_then(serde_json::Value::as_str) != Some("running") {
+        return true;
+    }
+    let Some(container_id) = row
+        .get("Id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|v| v.len() >= 12 && v.len() <= 128 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        return false;
+    };
+    let entity = identity("container", &[&channel.runtime, container_id]);
+    if !snapshot.entities[channel.first_entity..]
+        .iter()
+        .any(|e| e.id == entity)
+    {
+        return false;
+    }
+    // Podman's PID column is relative to the container. The hpid descriptor
+    // reads host identity without running ps inside its namespaces.
+    let path = if channel.podman {
+        format!("/containers/{container_id}/top?ps_args=hpid")
+    } else {
+        format!("/containers/{container_id}/top?ps_args=-eo%20pid,lstart,args")
+    };
+    let projected = request(channel.engine, &path, budget).and_then(|mut response| {
+        if response.authority != channel.authority {
+            return Err("engine_peer_changed");
+        }
+        let target = TopTarget {
+            runtime: &channel.runtime,
+            container: &entity,
+            id: container_id,
+            podman: channel.podman,
+        };
+        let result = channel
+            .authority
+            .project(snapshot, &target, &response.body, budget);
+        response.body.fill(0);
+        result
+    });
+    matches!(projected, Ok(true))
+}
+
 pub fn collect(
     snapshot: &mut Snapshot,
     engines: &[LocalEngine],
@@ -263,7 +381,10 @@ pub fn collect_with_cursor(
         channels.push((index, engine));
     }
     let per_engine = (128 / paths.len().clamp(1, 64)).max(1);
-    let mut top_calls = 0;
+    let mut calls = TopCalls {
+        used: 0,
+        per_engine,
+    };
     let mut visited = std::collections::BTreeSet::new();
     for (index, engine) in &channels {
         if budget.check().is_err() {
@@ -274,16 +395,7 @@ pub fn collect_with_cursor(
         if !visited.insert(engine.socket.clone()) {
             continue;
         }
-        let (info, authority) = match request(engine, "/info", budget).and_then(|response| {
-            bounded_json(&response.body).map(|info| (info, response.authority))
-        }) {
-            Ok(v) => v,
-            Err(_) => {
-                complete = false;
-                continue;
-            }
-        };
-        let Some(id) = instance_key(&info) else {
+        let Some((info, authority, id)) = identify(engine, budget) else {
             complete = false;
             continue;
         };
@@ -334,68 +446,14 @@ pub fn collect_with_cursor(
             complete = false;
             continue;
         }
-        let podman = info.get("BuildahVersion").is_some();
-        let start = cursor.containers.get(&runtime).copied().unwrap_or(0);
-        for index in schedule(rows.len(), start, per_engine) {
-            if top_calls >= 128 || budget.check().is_err() {
-                complete = false;
-                break;
-            }
-            top_calls += 1;
-            if !cursor.containers.contains_key(&runtime) && cursor.containers.len() >= 64 {
-                if let Some(key) = cursor.containers.keys().next().cloned() {
-                    cursor.containers.remove(&key);
-                }
-            }
-            cursor
-                .containers
-                .insert(runtime.clone(), (index + 1) % rows.len());
-            let row = rows[index];
-            if row.get("State").and_then(serde_json::Value::as_str) != Some("running") {
-                continue;
-            }
-            let Some(container_id) =
-                row.get("Id")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|v| {
-                        v.len() >= 12 && v.len() <= 128 && v.bytes().all(|b| b.is_ascii_hexdigit())
-                    })
-            else {
-                complete = false;
-                continue;
-            };
-            let entity = identity("container", &[&runtime, container_id]);
-            if !snapshot.entities[before..].iter().any(|e| e.id == entity) {
-                complete = false;
-                continue;
-            }
-            // Podman's PID column is relative to the container. The hpid descriptor
-            // reads host identity without running ps inside its namespaces.
-            let path = if podman {
-                format!("/containers/{container_id}/top?ps_args=hpid")
-            } else {
-                format!("/containers/{container_id}/top?ps_args=-eo%20pid,lstart,args")
-            };
-            match request(engine, &path, budget).and_then(|mut response| {
-                if response.authority != authority {
-                    return Err("engine_peer_changed");
-                }
-                let result = authority.project(
-                    snapshot,
-                    &runtime,
-                    &entity,
-                    container_id,
-                    &response.body,
-                    budget,
-                    podman,
-                );
-                response.body.fill(0);
-                result
-            }) {
-                Ok(true) => (),
-                _ => complete = false,
-            }
-        }
+        let channel = Channel {
+            engine,
+            authority,
+            podman: info.get("BuildahVersion").is_some(),
+            runtime,
+            first_entity: before,
+        };
+        complete &= inspect_running(snapshot, &channel, &rows, &mut calls, cursor, budget);
         if rows.len() > per_engine {
             complete = false;
         }
@@ -413,9 +471,74 @@ pub fn collect_with_cursor(
     ports
 }
 
+#[cfg(target_os = "linux")]
+fn request(
+    engine: &LocalEngine,
+    path: &str,
+    budget: &Budget<'_>,
+) -> Result<LocalResponse, &'static str> {
+    crate::docker_socket::request(&engine.socket, path, budget)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn request(
+    engine: &LocalEngine,
+    path: &str,
+    budget: &Budget<'_>,
+) -> Result<LocalResponse, &'static str> {
+    let client = reqwest::blocking::Client::builder()
+        .unix_socket(engine.socket.clone())
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(budget.remaining()?)
+        .build()
+        .map_err(|_| "engine_transport")?;
+    let response = client
+        .get(format!("http://localhost{path}"))
+        .send()
+        .map_err(|_| "engine_transport")?;
+    if !response.status().is_success() {
+        return Err("engine_denied");
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(MAX_RESPONSE as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "engine_transport")?;
+    if bytes.len() > MAX_RESPONSE {
+        return Err("response_limit");
+    }
+    Ok(LocalResponse {
+        body: bytes,
+        authority: Authority::Unverified,
+    })
+}
+
+#[cfg(windows)]
+fn request(
+    engine: &LocalEngine,
+    path: &str,
+    budget: &Budget<'_>,
+) -> Result<LocalResponse, &'static str> {
+    // A pipe owner SID does not identify the process serving an instance:
+    // FILE_CREATE_PIPE_INSTANCE can let another principal serve the same name.
+    // Without an independently verified server principal, API data is metadata.
+    crate::pipe::http(&engine.socket, path, budget).map(|body| LocalResponse {
+        body,
+        authority: Authority::Unverified,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn request(_: &LocalEngine, _: &str, _: &Budget<'_>) -> Result<LocalResponse, &'static str> {
+    Err("unsupported_platform")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{empty, fact};
+    use milvago_discovery_engine::{Entity, EntityKind, Field, Source};
     use std::{sync::atomic::AtomicBool, time::Duration};
     #[cfg(unix)]
     #[test]
@@ -693,67 +816,4 @@ mod tests {
                 .any(|source| source.adapter == "containers" && source.complete)
         );
     }
-}
-
-#[cfg(target_os = "linux")]
-fn request(
-    engine: &LocalEngine,
-    path: &str,
-    budget: &Budget<'_>,
-) -> Result<LocalResponse, &'static str> {
-    crate::docker_socket::request(&engine.socket, path, budget)
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn request(
-    engine: &LocalEngine,
-    path: &str,
-    budget: &Budget<'_>,
-) -> Result<LocalResponse, &'static str> {
-    let client = reqwest::blocking::Client::builder()
-        .unix_socket(engine.socket.clone())
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(budget.remaining()?)
-        .build()
-        .map_err(|_| "engine_transport")?;
-    let response = client
-        .get(format!("http://localhost{path}"))
-        .send()
-        .map_err(|_| "engine_transport")?;
-    if !response.status().is_success() {
-        return Err("engine_denied");
-    }
-    let mut bytes = Vec::new();
-    response
-        .take(MAX_RESPONSE as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "engine_transport")?;
-    if bytes.len() > MAX_RESPONSE {
-        return Err("response_limit");
-    }
-    Ok(LocalResponse {
-        body: bytes,
-        authority: Authority::Unverified,
-    })
-}
-
-#[cfg(windows)]
-fn request(
-    engine: &LocalEngine,
-    path: &str,
-    budget: &Budget<'_>,
-) -> Result<LocalResponse, &'static str> {
-    // A pipe owner SID does not identify the process serving an instance:
-    // FILE_CREATE_PIPE_INSTANCE can let another principal serve the same name.
-    // Without an independently verified server principal, API data is metadata.
-    crate::pipe::http(&engine.socket, path, budget).map(|body| LocalResponse {
-        body,
-        authority: Authority::Unverified,
-    })
-}
-
-#[cfg(not(any(unix, windows)))]
-fn request(_: &LocalEngine, _: &str, _: &Budget<'_>) -> Result<LocalResponse, &'static str> {
-    Err("unsupported_platform")
 }

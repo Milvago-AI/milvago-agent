@@ -262,8 +262,45 @@ function pasteDecision(wire,approvals,masking){
  }
  return consumed.length?{allow:true,approved:true,consumed}:{seal:false};
 }
+// A draft posted to a sub-route of the send (`wireFacts`) is sealed without a notice or an event: the
+// person is typing, and the send itself is inspected. Approved text passes without spending the approval.
+function draftDecision(wire,approvals,strict){
+ const quiet=!wire.loud;
+ if(!wire.readable||wire.prose){return {seal:true,quiet};}
+ if(!wire.groups.length){return {seal:strict,quiet};}
+ return covering(wire.groups,approvals,strict)?{allow:true}:{seal:true,quiet};
+}
+// What a request that carries a send does under masking. `strict`: under contextual DLP rules.
+function sendDecision(wire,approvals,strict){
+ // A body the synchronous path cannot read only goes out, on a prompt route,
+ // within the window opened by an approval, for that tab and that document: this is
+ // the case for claude.ai, which compresses its request body. Outside a prompt route, it passes.
+ // A form route whose field is missing, repeated or not JSON (see `wireFacts`).
+ if(wire?.malformed){return {seal:true};}
+ if(!wire?.readable){return unreadableContentDecision(wire,approvals,strict);}
+ // A send with no text at its route's paths (an image alone, an upload RPC, a retry with nothing
+ // new) has nothing to compare: it passes unless prose travels elsewhere in its body
+ // (`wireFacts`). Real campaign 0.7.3: sealing it made attachments impossible under masking.
+ // A protobuf send reads every string of its body: prose outside its text paths seals it, approved or not.
+ if(wire.route&&wire.prose){return {seal:true};}
+ if(wire.route&&!wire.groups?.length&&Object.hasOwn(wire,'prose')){return {seal:strict};}
+ if(!wire.texts.length&&!promptShaped(wire.body,wire.keys)){return {seal:strict&&!!wire.route};}
+ // The text must be PRESENT, not merely equal: without this condition, a body shaped
+ // like a prompt but carrying nothing at its rule's path yields an empty string,
+ // and an approval for empty text — which an empty submission is enough to obtain —
+ // would match it. The payload could then travel in any other field of the body.
+ // Compared under the layout tolerance the composer write already accepts (line breaks,
+ // non-breaking spaces, surrounding blanks): a rich editor's `innerText` doubles the
+ // break between two paragraphs while the page sends one. Only whitespace differs, so
+ // no masked content can travel through it. A text reduced to blanks matches nothing.
+ // Every text path the body fills must carry the approved text (`groups`), not only the first:
+ // a masked copy in one field must not cover a clear copy in another.
+ if(!wire.texts.length){return {seal:true};}
+ const consumed=covering(wire.groups?.length?wire.groups:[wire.texts],approvals,strict);
+ return consumed?{allow:true,approved:true,consumed}:{seal:true};
+}
 function contentDecision(details,policy,wire,approval,adapter){
- const protection=policy.config?.protection,masking=masks(policy),approvals=approvalList(approval);
+ const protection=policy.config?.protection,masking=masks(policy),approvals=approvalList(approval),strict=policy.config?.dlp_control?.enabled===true;
  // `HEAD` and `OPTIONS` follow the `GET` rule because they carry NO payload:
  // a CORS preflight is a metadata request, and sealing it protected nothing
  // while killing the real request that follows it — the browser does not even emit
@@ -294,8 +331,8 @@ function contentDecision(details,policy,wire,approval,adapter){
  // file-upload blocking, before any read of the body.
  // An opaque upload route cannot prove which selected file it carries.
  // Dedicated DLP upload conditions therefore need a qualified private proof.
- if(wire?.file){return {seal:policy.config?.dlp_control?.enabled===true||!!protection?.block_uploads};}
- if(wire?.paste){return policy.config?.dlp_control?.enabled===true?{seal:true}:pasteDecision(wire,approvals,masking);}
+ if(wire?.file){return {seal:strict||!!protection?.block_uploads};}
+ if(wire?.paste){return strict?{seal:true}:pasteDecision(wire,approvals,masking);}
  // Product decision of 2026-09-16: without masking, blocking file uploads seals
  // these routes and NOTHING ELSE — not a method (`PATCH` for account settings and the
  // model selector), not a host (third-party `GET`, API host), not the shape of a body.
@@ -306,14 +343,7 @@ function contentDecision(details,policy,wire,approval,adapter){
  // was not a file. The file picker is otherwise still intercepted in the page.
  // Under masking, everything that follows stays closed.
  if(!masking){return {seal:false};}
- // A draft posted to a sub-route of the send (`wireFacts`) is sealed without a notice or an event: the
- // person is typing, and the send itself is inspected. Approved text passes without spending the approval.
- if(wire?.draft&&details.requestBody){
-  const quiet=!wire.loud;
-  if(!wire.readable||wire.prose){return {seal:true,quiet};}
-  if(!wire.groups.length){return {seal:policy.config?.dlp_control?.enabled===true,quiet};}
-  return covering(wire.groups,approvals,policy.config?.dlp_control?.enabled===true)?{allow:true}:{seal:true,quiet};
- }
+ if(wire?.draft&&details.requestBody){return draftDecision(wire,approvals,strict);}
  // Under masking, same principle (product decision of 2026-09-16): only what CARRIES a
  // prompt is held back — a prompt route from the catalog, or a body shaped like a
  // prompt — and nothing else. Measured after a keyword block: compressed Datadog
@@ -323,31 +353,7 @@ function contentDecision(details,policy,wire,approval,adapter){
  // a prompt route unknown to the catalog with an unreadable body would pass under masking.
  // Any other method on a prompt route that carries a body is a send too (PATCH, DELETE).
  if(!['POST','PUT'].includes(details.method)&&!(wire?.route&&details.requestBody)){return {seal:false};}
- // A body the synchronous path cannot read only goes out, on a prompt route,
- // within the window opened by an approval, for that tab and that document: this is
- // the case for claude.ai, which compresses its request body. Outside a prompt route, it passes.
- // A form route whose field is missing, repeated or not JSON (see `wireFacts`).
- if(wire?.malformed){return {seal:true};}
- if(!wire?.readable){return unreadableContentDecision(wire,approvals,policy.config?.dlp_control?.enabled===true);}
- // A send with no text at its route's paths (an image alone, an upload RPC, a retry with nothing
- // new) has nothing to compare: it passes unless prose travels elsewhere in its body
- // (`wireFacts`). Real campaign 0.7.3: sealing it made attachments impossible under masking.
- // A protobuf send reads every string of its body: prose outside its text paths seals it, approved or not.
- if(wire.route&&wire.prose){return {seal:true};}
- if(wire.route&&!wire.groups?.length&&Object.hasOwn(wire,'prose')){return {seal:policy.config?.dlp_control?.enabled===true};}
- if(!wire.texts.length&&!promptShaped(wire.body,wire.keys)){return {seal:policy.config?.dlp_control?.enabled===true&&!!wire.route};}
- // The text must be PRESENT, not merely equal: without this condition, a body shaped
- // like a prompt but carrying nothing at its rule's path yields an empty string,
- // and an approval for empty text — which an empty submission is enough to obtain —
- // would match it. The payload could then travel in any other field of the body.
- // Compared under the layout tolerance the composer write already accepts (line breaks,
- // non-breaking spaces, surrounding blanks): a rich editor's `innerText` doubles the
- // break between two paragraphs while the page sends one. Only whitespace differs, so
- // no masked content can travel through it. A text reduced to blanks matches nothing.
- // Every text path the body fills must carry the approved text (`groups`), not only the first:
- // a masked copy in one field must not cover a clear copy in another.
- const consumed=wire.texts.length?covering(wire.groups?.length?wire.groups:[wire.texts],approvals,policy.config?.dlp_control?.enabled===true):null;
- return consumed?{allow:true,approved:true,consumed}:{seal:true};
+ return sendDecision(wire,approvals,strict);
 }
 function heldService(policy,platforms){
  return platforms.filter(Boolean).map(a=>policy?.config?.services?.find(s=>s.enabled&&['block','redirect'].includes(s.mode)&&(s.id===a.id||s.domains?.includes(a.domain)))).find(Boolean)||null;
@@ -385,6 +391,23 @@ function controlledRequestDecision(details,policy,wire,approval,adapter,u,base){
 function unqualifiedNavigation(details,target,u){
  return target&&u?.protocol==='https:'&&!apiHosts[hostOf(u)]&&details.type==='main_frame'&&details.method==='GET'&&!details.requestBody&&!u.search&&(u.pathname==='/'||target.conversation.test(u.pathname));
 }
+// The covered provider whose page sends the request, however this browser names that page.
+function pageProvider(details){return networkPlatform(details.initiator||details.originUrl||details.documentUrl);}
+// The page's own provider decides when it is under a model rule and calls another one.
+function decidingAdapter(policy,target,origin){
+ return origin&&ruleFor(policy,origin.id)&&origin.id!==target?.id?origin:target||origin;
+}
+function ruleScope(rule,scopeOf,platformId,u){return rule&&typeof scopeOf==='function'?scopeOf(platformId,u):null;}
+// An approved send is still a send: its model is checked on its headers too.
+function routedVerdict(verdict,scope){
+ return verdict?.allow&&scope?.route?{...verdict,scoped:true,route:scope.route}:verdict;
+}
+function modelVerdict(details,policy,judged){
+ // A CORS preflight never names a model: refusing it `model_unknown` killed the allowed send behind it.
+ if(details.method==='OPTIONS'&&!details.requestBody){return null;}
+ const model=requestModel(details,judged.id),reason=modelDecision(ruleFor(policy,judged.id),model);
+ return reason?{platform_id:judged.id,provider:judged.domain,revision:policy?.revision,reason,model:model||undefined}:null;
+}
 // `scopeOf(platformId,url)`: what the catalogue says of this request for a provider whose
 // prompt routes name their model in a header (`headerModelScope` in detection.js, passed
 // in to keep that module out of this one's imports), or null. For such a provider only
@@ -392,8 +415,8 @@ function unqualifiedNavigation(details,target,u){
 // header handler (`route`); the page's other requests (`scoped` without `route`) are not
 // cancelled for a model.
 export function requestDecision(details,policy,wire,approval,now=Date.now(),scopeOf=null){
- const target=networkPlatform(details.url),origin=networkPlatform(details.initiator||details.originUrl||details.documentUrl);
- const adapter=(origin&&ruleFor(policy,origin.id)&&origin.id!==target?.id)?origin:target||origin;if(!adapter){return null;}
+ const target=networkPlatform(details.url),origin=pageProvider(details);
+ const adapter=decidingAdapter(policy,target,origin);if(!adapter){return null;}
  const fresh=policy&&Date.parse(policy.expires_at)>now,rule=ruleFor(policy,adapter.id);
  const base={platform_id:adapter.id,provider:adapter.domain,revision:policy?.revision};
  // A top-level visit is held for where it goes, not where it came from: leaving a held page is free.
@@ -404,12 +427,9 @@ export function requestDecision(details,policy,wire,approval,now=Date.now(),scop
  if(fresh&&!rule&&!controlled){return null;}
  const u=urlOf(details.url);
  if(!fresh){return {...base,reason:'control_unavailable'};}
- const scope=rule&&typeof scopeOf==='function'?scopeOf(adapter.id,u):null;
- if(controlled){
-  const verdict=controlledRequestDecision(details,policy,wire,approval,adapter,u,base);
-  // An approved send is still a send: its model is checked on its headers too.
-  if(verdict){return verdict.allow&&scope?.route?{...verdict,scoped:true,route:scope.route}:verdict;}
- }
+ const scope=ruleScope(rule,scopeOf,adapter.id,u);
+ const verdict=controlled?routedVerdict(controlledRequestDecision(details,policy,wire,approval,adapter,u,base),scope):null;
+ if(verdict){return verdict;}
  // Outside content control, a top-level navigation to the root or to a
  // conversation remains a navigation, not a request to qualify: this is the
  // compatibility that per-model rules have always had. Under content control,
@@ -418,8 +438,5 @@ export function requestDecision(details,policy,wire,approval,now=Date.now(),scop
  // The leeway of a header-qualified page covers its own provider and third parties, never
  // another covered provider: that one is decided on its body under its own rule.
  if(scope&&(!target||target.id===adapter.id)){return {...base,scoped:true,route:scope.route||null};}
- // A CORS preflight never names a model: refusing it `model_unknown` killed the allowed send behind it.
- if(details.method==='OPTIONS'&&!details.requestBody){return null;}
- const judged=scope?target:adapter,model=requestModel(details,judged.id),reason=modelDecision(ruleFor(policy,judged.id),model);
- return reason?{platform_id:judged.id,provider:judged.domain,revision:policy?.revision,reason,model:model||undefined}:null;
+ return modelVerdict(details,policy,scope?target:adapter);
 }

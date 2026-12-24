@@ -1,4 +1,6 @@
-use crate::*;
+use milvago_discovery_engine::{
+    Entity, EntityKind, MAX_ENTITIES, Relation, RelationKind, Snapshot, validate_snapshot,
+};
 
 // Fill the relationship budget with a valid graph whose entity/fact budgets
 // remain small. This exercises independent limits, not duplicate invalid edges.

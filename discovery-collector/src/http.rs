@@ -1,6 +1,16 @@
-use crate::*;
+use crate::{
+    Budget, FieldBudget, coverage,
+    http_transport::{Fetched, Transport},
+    identity,
+};
+use milvago_discovery_engine::{
+    CoverageStatus, Entity, EntityDisplay, EntityKind, Field, MAX_ENTITIES, Relation, RelationKind,
+    Snapshot, Source, default_http_paths, valid_http_path,
+};
 use std::{
+    collections::BTreeMap,
     net::{IpAddr, SocketAddr},
+    ops::ControlFlow,
 };
 
 #[derive(Clone, Debug)]
@@ -65,28 +75,25 @@ pub fn collect_paths_with_connections(
     paths: &[String],
     budget: &Budget<'_>,
 ) -> (usize, Vec<Connection>) {
-    let mut unique = std::collections::BTreeSet::new();
-    if paths.is_empty()
-        || paths.len() > milvago_discovery_engine::MAX_HTTP_PATHS
-        || paths
-            .iter()
-            .any(|path| !valid_http_path(path) || !unique.insert(path))
-    {
+    if !valid_paths(paths) {
         coverage(snapshot, "http", CoverageStatus::Partial, false);
         return (0, vec![]);
     }
     let mut paths = paths.to_vec();
     let length = paths.len();
     paths.rotate_left(snapshot.sequence as usize % length);
-    let mut connections = vec![];
-    let mut complete = targets.len() <= 128;
     let mut consumed = 0;
-    let mut attempts = 0;
-    let mut field_budget = FieldBudget::new(snapshot);
+    let mut pass = Pass {
+        complete: targets.len() <= 128,
+        field_budget: FieldBudget::new(snapshot),
+        snapshot,
+        connections: vec![],
+        attempts: 0,
+    };
     let mut seen = std::collections::BTreeSet::new();
-    'targets: for target in targets.iter().take(128) {
-        if budget.check().is_err() || attempts >= 128 {
-            complete = false;
+    for target in targets.iter().take(128) {
+        if budget.check().is_err() || pass.attempts >= 128 {
+            pass.complete = false;
             break;
         }
         consumed += 1;
@@ -94,7 +101,7 @@ pub fn collect_paths_with_connections(
             continue;
         }
         if !admitted(target.address, allowed) {
-            complete = false;
+            pass.complete = false;
             continue;
         }
         // A stalled service must leave time for other listeners, including VM
@@ -104,104 +111,30 @@ pub fn collect_paths_with_connections(
         } else {
             30
         }));
-        if target_budget.check().is_err() { complete = false; break; }
-        let client = match crate::http_transport::Transport::new(target, allowed) {
+        if target_budget.check().is_err() {
+            pass.complete = false;
+            break;
+        }
+        let client = match Transport::new(target, allowed) {
             Ok(client) => client,
-            Err(_) => { complete = false; continue; }
+            Err(_) => {
+                pass.complete = false;
+                continue;
+            }
         };
-        let mut endpoint_scheme = None;
-        for path in &paths {
-            if target_budget.check().is_err() {
-                complete = false;
-                break;
-            }
-            let mut response = None;
-            for scheme in ["http", "https"] {
-                if endpoint_scheme.is_some_and(|selected| selected != scheme) {
-                    continue;
-                }
-                if attempts >= 128 {
-                    complete = false;
-                    break 'targets;
-                }
-                if target_budget.check().is_err() { complete = false; break; }
-                attempts += 1;
-                if let Ok(found) = client.get(path, scheme == "https", endpoint_scheme.is_none() && scheme == "http", &target_budget) {
-                    if endpoint_scheme.is_none() && scheme == "http" && found.status == 400 { continue; }
-                    // A response group describes one origin, including transport.
-                    // An error on a later path must not switch to another protocol.
-                    endpoint_scheme = Some(scheme);
-                    response = Some(found);
-                    break;
-                }
-            }
-            let Some(response) = response else {
-                complete = false;
-                continue;
-            };
-            let status = response.status.to_string();
-            let content_type = response.content_type;
-            let connection = response.connection;
-            let Some(bytes) = response.body else { complete = false; continue; };
-            let Ok(body) = String::from_utf8(bytes) else {
-                complete = false;
-                continue;
-            };
-            let id = identity("endpoint", &[&snapshot.scope, &target.address.to_string()]);
-            if !snapshot.entities.iter().any(|entity| entity.id == id) {
-                if snapshot.entities.len() >= MAX_ENTITIES {
-                    complete = false;
-                    break 'targets;
-                }
-                snapshot.entities.push(Entity {
-                    display: Some(EntityDisplay {
-                        address: Some(target.address),
-                        ..Default::default()
-                    }),
-                    id: id.clone(),
-                    kind: EntityKind::Endpoint,
-                });
-                if let Some(origin) = target
-                    .origin
-                    .as_ref()
-                    .filter(|origin| snapshot.entities.iter().any(|entity| entity.id == **origin))
-                {
-                    if snapshot.relations.len() >= MAX_ENTITIES {
-                        complete = false;
-                        break 'targets;
-                    }
-                    snapshot.relations.push(Relation {
-                        from: origin.clone(),
-                        to: id.clone(),
-                        kind: if target.published {
-                            RelationKind::PublishedEndpoint
-                        } else {
-                            RelationKind::OwnsEndpoint
-                        },
-                        source: if target.published {
-                            "container-api-publication"
-                        } else {
-                            "socket-map"
-                        }
-                        .into(),
-                    });
-                }
-            }
-            let mut fields = BTreeMap::from([
-                (Field::HttpStatus, vec![status]),
-                (Field::HttpBody, vec![body]),
-                (Field::HttpPath, vec![path.clone()]),
-            ]);
-            if let Some(content_type) = content_type {
-                fields.insert(Field::HttpContentType, vec![content_type]);
-            }
-            if !field_budget.insert(snapshot, &id, Source::Http, fields) {
-                complete = false;
-                break 'targets;
-            }
-            connections.push(connection);
+        if pass
+            .probe_target(target, &client, &paths, &target_budget)
+            .is_break()
+        {
+            break;
         }
     }
+    let Pass {
+        snapshot,
+        connections,
+        complete,
+        ..
+    } = pass;
     coverage(
         snapshot,
         "http",
@@ -215,14 +148,223 @@ pub fn collect_paths_with_connections(
     (consumed, connections)
 }
 
+fn valid_paths(paths: &[String]) -> bool {
+    let mut unique = std::collections::BTreeSet::new();
+    !paths.is_empty()
+        && paths.len() <= milvago_discovery_engine::MAX_HTTP_PATHS
+        && paths
+            .iter()
+            .all(|path| valid_http_path(path) && unique.insert(path))
+}
+
+/// State shared by every target of one collection pass. `Break` ends the whole pass.
+struct Pass<'a> {
+    snapshot: &'a mut Snapshot,
+    field_budget: FieldBudget,
+    connections: Vec<Connection>,
+    attempts: usize,
+    complete: bool,
+}
+impl Pass<'_> {
+    fn probe_target(
+        &mut self,
+        target: &Target,
+        client: &Transport,
+        paths: &[String],
+        budget: &Budget<'_>,
+    ) -> ControlFlow<()> {
+        let mut endpoint_scheme = None;
+        for path in paths {
+            if budget.check().is_err() {
+                self.complete = false;
+                break;
+            }
+            let Some(response) = self.fetch(client, path, &mut endpoint_scheme, budget)? else {
+                self.complete = false;
+                continue;
+            };
+            let Some((fields, connection)) = response_fields(response, path) else {
+                self.complete = false;
+                continue;
+            };
+            let id = identity(
+                "endpoint",
+                &[&self.snapshot.scope, &target.address.to_string()],
+            );
+            if !record_endpoint(self.snapshot, target, &id)
+                || !self
+                    .field_budget
+                    .insert(self.snapshot, &id, Source::Http, fields)
+            {
+                self.complete = false;
+                return ControlFlow::Break(());
+            }
+            self.connections.push(connection);
+        }
+        ControlFlow::Continue(())
+    }
+
+    // Tries the schemes for one path; the first answer pins the origin of the whole group.
+    fn fetch(
+        &mut self,
+        client: &Transport,
+        path: &str,
+        endpoint_scheme: &mut Option<&'static str>,
+        budget: &Budget<'_>,
+    ) -> ControlFlow<(), Option<Fetched>> {
+        for scheme in ["http", "https"] {
+            if endpoint_scheme.is_some_and(|selected| selected != scheme) {
+                continue;
+            }
+            if self.attempts >= 128 {
+                self.complete = false;
+                return ControlFlow::Break(());
+            }
+            if budget.check().is_err() {
+                self.complete = false;
+                break;
+            }
+            self.attempts += 1;
+            let unpinned_http = endpoint_scheme.is_none() && scheme == "http";
+            if let Ok(found) = client.get(path, scheme == "https", unpinned_http, budget) {
+                if unpinned_http && found.status == 400 {
+                    continue;
+                }
+                // A response group describes one origin, including transport.
+                // An error on a later path must not switch to another protocol.
+                *endpoint_scheme = Some(scheme);
+                return ControlFlow::Continue(Some(found));
+            }
+        }
+        ControlFlow::Continue(None)
+    }
+}
+
+// None for a refused or non-textual body, which cannot become evidence.
+fn response_fields(
+    response: Fetched,
+    path: &str,
+) -> Option<(BTreeMap<Field, Vec<String>>, Connection)> {
+    let body = String::from_utf8(response.body?).ok()?;
+    let mut fields = BTreeMap::from([
+        (Field::HttpStatus, vec![response.status.to_string()]),
+        (Field::HttpBody, vec![body]),
+        (Field::HttpPath, vec![path.to_owned()]),
+    ]);
+    if let Some(content_type) = response.content_type {
+        fields.insert(Field::HttpContentType, vec![content_type]);
+    }
+    Some((fields, response.connection))
+}
+
+// False when the graph is full.
+fn record_endpoint(snapshot: &mut Snapshot, target: &Target, id: &str) -> bool {
+    if snapshot.entities.iter().any(|entity| entity.id == id) {
+        return true;
+    }
+    if snapshot.entities.len() >= MAX_ENTITIES {
+        return false;
+    }
+    snapshot.entities.push(Entity {
+        display: Some(EntityDisplay {
+            address: Some(target.address),
+            ..Default::default()
+        }),
+        id: id.into(),
+        kind: EntityKind::Endpoint,
+    });
+    let Some(origin) = target
+        .origin
+        .as_ref()
+        .filter(|origin| snapshot.entities.iter().any(|entity| entity.id == **origin))
+    else {
+        return true;
+    };
+    if snapshot.relations.len() >= MAX_ENTITIES {
+        return false;
+    }
+    snapshot.relations.push(Relation {
+        from: origin.clone(),
+        to: id.into(),
+        kind: if target.published {
+            RelationKind::PublishedEndpoint
+        } else {
+            RelationKind::OwnsEndpoint
+        },
+        source: if target.published {
+            "container-api-publication"
+        } else {
+            "socket-map"
+        }
+        .into(),
+    });
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::empty;
+    use std::sync::atomic::Ordering;
+
+    fn serve_fixture(
+        listener: std::net::TcpListener,
+        responds: bool,
+        finished: &std::sync::atomic::AtomicBool,
+    ) {
+        use std::{
+            io::{Read, Write},
+            time::Duration,
+        };
+        listener.set_nonblocking(true).unwrap();
+        let mut pending = vec![];
+        while !finished.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    if !responds {
+                        // Keep the socket open without returning headers or a body.
+                        pending.push(stream);
+                        assert!(pending.len() <= 4);
+                        continue;
+                    }
+                    // Windows accepted sockets inherit the listener's non-blocking mode.
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_millis(500)))
+                        .unwrap();
+                    stream
+                        .set_write_timeout(Some(Duration::from_millis(500)))
+                        .unwrap();
+                    let mut request = [0; 4096];
+                    let mut used = 0;
+                    while used < request.len() {
+                        let count = stream.read(&mut request[used..]).unwrap();
+                        if count == 0 {
+                            break;
+                        }
+                        used += count;
+                        if request[..used].windows(4).any(|v| v == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    assert!(request[..used].starts_with(b"GET /"));
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        )
+                        .unwrap();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("fixture accept: {error}"),
+            }
+        }
+    }
 
     #[test]
     fn stalled_endpoint_does_not_hide_a_later_service_or_split_its_response_group() {
         use std::{
-            io::{Read, Write},
             net::TcpListener,
             sync::{Arc, atomic::AtomicBool},
             time::Duration,
@@ -241,38 +383,7 @@ mod tests {
         std::thread::scope(|scope| {
             for (listener, responds) in [(stalled, false), (healthy, true)] {
                 let finished = finished.clone();
-                scope.spawn(move || {
-                    listener.set_nonblocking(true).unwrap();
-                    let mut pending = vec![];
-                    while !finished.load(Ordering::Acquire) {
-                        match listener.accept() {
-                            Ok((mut stream, _)) => {
-                                if responds {
-                                    stream.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
-                                    stream.set_write_timeout(Some(Duration::from_millis(500))).unwrap();
-                                    let mut request = [0; 4096];
-                                    let mut used = 0;
-                                    while used < request.len() {
-                                        let count = stream.read(&mut request[used..]).unwrap();
-                                        if count == 0 { break; }
-                                        used += count;
-                                        if request[..used].windows(4).any(|v| v == b"\r\n\r\n") { break; }
-                                    }
-                                    assert!(request[..used].starts_with(b"GET /"));
-                                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
-                                } else {
-                                    // Keep the socket open without returning headers or a body.
-                                    pending.push(stream);
-                                    assert!(pending.len() <= 4);
-                                }
-                            }
-                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                std::thread::sleep(Duration::from_millis(2));
-                            }
-                            Err(error) => panic!("fixture accept: {error}"),
-                        }
-                    }
-                });
+                scope.spawn(move || serve_fixture(listener, responds, &finished));
             }
             let stop = AtomicBool::new(false);
             let mut snapshot = empty("endpoint", 1, 100);

@@ -16,13 +16,19 @@ MANAGED = ("usr/lib/mozilla/managed-storage", "usr/lib64/mozilla/managed-storage
 NAME = "app.milvago.browser.json"
 
 
+def _protected(fd, message):
+    """The state of an open directory that only root can change."""
+    info = os.fstat(fd)
+    if info.st_uid != 0 or info.st_mode & 0o022:
+        raise PermissionError(message)
+    return info
+
+
 def _directory(root, relative, *, preserve_existing=False):
     """Retain directory handles throughout; never follow links or writable parents."""
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        info = os.fstat(fd)
-        if info.st_uid != 0 or info.st_mode & 0o022:
-            raise PermissionError("Unprotected native-messaging root")
+        _protected(fd, "Unprotected native-messaging root")
         parts = relative.split("/")
         for index, part in enumerate(parts):
             created = False
@@ -33,9 +39,7 @@ def _directory(root, relative, *, preserve_existing=False):
                 pass
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             try:
-                info = os.fstat(child)
-                if info.st_uid != 0 or info.st_mode & 0o022:
-                    raise PermissionError("Unprotected native-messaging ancestor")
+                info = _protected(child, "Unprotected native-messaging ancestor")
                 if created or (index == len(parts) - 1 and not preserve_existing):
                     os.fchmod(child, 0o755)
                 elif not info.st_mode & 0o001:

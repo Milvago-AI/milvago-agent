@@ -202,20 +202,26 @@ export function detectionRuntime(api,bridge,tool,getPolicy,waitPolicy=async()=>g
   if(!/^[a-z0-9.-]{1,253}$/.test(domain)||!domain.includes('.')||domain.endsWith('.local')||domain.endsWith('.internal')||/^[0-9.]+$/.test(domain)){return;}
   const at=Date.now(),observedRevision=revision,observedState=catalogState;if(authority===undefined){authority=await authorityReader();}return change(()=>{noteAuthority(authority);observe(at,observedRevision,observedState,authority);if(!health.candidates[domain]&&Object.keys(health.candidates).length>=128){return;}const row=health.candidates[domain]||={domain,signals:[],count:0};row.count=Math.min(1e6,row.count+1);row.signals=[...new Set([...row.signals,...signals])];});
  }
+ const captureScripts=tool==='safari'?['adapters.js','safari-capture.js']:['adapters.js','capture.js'];
+ async function registerCatalogScripts(){
+  const ids=(await api.scripting.getRegisteredContentScripts()).filter(s=>s.id.startsWith('milvago-detection-')).map(s=>s.id);
+  if(ids.length){await api.scripting.unregisterContentScripts({ids});}
+  const builtins=new Set(api.runtime.getManifest().content_scripts.flatMap(s=>s.matches));
+  const matches=catalog?.providers.flatMap(p=>[...p.domains,...p.aliases].map(d=>'https://'+d+'/*')).filter(m=>!builtins.has(m))||[];
+  if(matches.length){await api.scripting.registerContentScripts([{id:'milvago-detection-catalog',matches,js:captureScripts,runAt:'document_start',allFrames:false,persistAcrossSessions:false}]);}
+ }
+ async function injectOpenTabs(){
+  for(const tab of await api.tabs.query({})){if(A.resolve(tab.url)){await api.scripting.executeScript({target:{tabId:tab.id},files:captureScripts}).catch(()=>{});}}
+ }
  async function syncContentScripts(){
-  if(api.scripting&&registeredRevision!==revision){
-   // A worker the browser stopped and started again forgets this; executing the scripts again replaced the capture
-   // of every open tab, losing the send it held and its answer (measured 2026-10-17). The session keeps it.
-   let injected;try{injected=(await api.storage.session?.get('detectionScripts'))?.detectionScripts;}catch{/* unavailable: inject */}
-   if(injected===revision){registeredRevision=revision;return;}
-   const ids=(await api.scripting.getRegisteredContentScripts()).filter(s=>s.id.startsWith('milvago-detection-')).map(s=>s.id);
-   if(ids.length){await api.scripting.unregisterContentScripts({ids});}
-   const builtins=new Set(api.runtime.getManifest().content_scripts.flatMap(s=>s.matches));
-   const matches=catalog?.providers.flatMap(p=>[...p.domains,...p.aliases].map(d=>'https://'+d+'/*')).filter(m=>!builtins.has(m))||[];
-   if(matches.length){await api.scripting.registerContentScripts([{id:'milvago-detection-catalog',matches,js:tool==='safari'?['adapters.js','safari-capture.js']:['adapters.js','capture.js'],runAt:'document_start',allFrames:false,persistAcrossSessions:false}]);}
-   registeredRevision=revision;for(const tab of await api.tabs.query({})){if(A.resolve(tab.url)){await api.scripting.executeScript({target:{tabId:tab.id},files:tool==='safari'?['adapters.js','safari-capture.js']:['adapters.js','capture.js']}).catch(()=>{});}}
-   try{await api.storage.session?.set({detectionScripts:revision});}catch{/* unavailable: the next start injects again */}
-  }
+  if(!api.scripting||registeredRevision===revision){return;}
+  // A worker the browser stopped and started again forgets this; executing the scripts again replaced the capture
+  // of every open tab, losing the send it held and its answer (measured 2026-10-17). The session keeps it.
+  let injected;try{injected=(await api.storage.session?.get('detectionScripts'))?.detectionScripts;}catch{/* unavailable: inject */}
+  if(injected===revision){registeredRevision=revision;return;}
+  await registerCatalogScripts();
+  registeredRevision=revision;await injectOpenTabs();
+  try{await api.storage.session?.set({detectionScripts:revision});}catch{/* unavailable: the next start injects again */}
  }
  async function refresh(){
   const ticket={};refreshTicket=ticket;

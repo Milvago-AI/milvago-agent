@@ -360,6 +360,57 @@ fn validate_known_platforms(c: &Content) -> Result<()> {
     Ok(())
 }
 
+fn validate_provider_rules(p: &Provider) -> Result<()> {
+    for s in [&p.dom.editor, &p.dom.send, &p.dom.response] {
+        if s.len() > 512 || s.chars().any(char::is_control) || (!s.is_empty() && s.trim() != s)
+        {
+            return Err("invalid selector".into());
+        }
+    }
+    for n in &p.network {
+        if !matches!(n.method.as_str(), "POST" | "PUT")
+            || !crate::domain_ok(&n.host)
+            // A network rule may only observe a host the provider itself
+            // declared as a domain or alias; it must never reach into another
+            // provider's traffic or an undeclared third-party host.
+            || !(p.domains.contains(&n.host) || p.aliases.contains(&n.host))
+            || !path(&n.path)
+            || n.path.is_empty()
+            || ![&n.text_path, &n.model_path, &n.effort_path, &n.conversation_path]
+                .into_iter()
+                .chain(n.text_paths.iter())
+                .all(|s| json_path(s))
+            // Bounded like every other list in the catalog: a rule naming
+            // candidate paths without end would let one request be scanned
+            // arbitrarily many times. An empty entry is refused rather than
+            // skipped: it would shorten the list without saying so.
+            || n.text_paths.len() > 4
+            || n.text_paths.iter().any(String::is_empty)
+            || n.attachment_paths.len() > 4
+            || n.attachment_paths.iter().any(|a| !n.text_paths.contains(a))
+            || n.conversation_url_segment.is_some_and(|s| s > 16)
+            || !json_path(&n.files_path)
+            || !matches!(n.kind.as_str(), "" | "prompt" | "file" | "paste")
+            || !matches!(n.session.as_str(), "" | "signed_in" | "signed_out")
+            || !matches!(n.body_format.as_str(), "" | "protobuf")
+            // A field name, not a path: unwrapping only ever applies at the root of
+            // the body, where a form puts its fields. The reserved names are refused
+            // here as the engine refuses them.
+            || n.json_fields.len() > 4
+            || n.json_fields.iter().any(|f| {
+                f.is_empty()
+                    || f.len() > 64
+                    || !f.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    || matches!(f.as_str(), "__proto__" | "constructor" | "prototype")
+            })
+            || !model_source_ok(n)
+        {
+            return Err("invalid network rule".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn validate(c: &Content) -> Result<()> {
     if c.proxy_applications.as_ref().is_some_and(|apps|!apps.validate(&c.providers.iter().map(|p|p.id.as_str()).collect())){
         return Err("invalid application proxy qualifications".into());
@@ -407,53 +458,7 @@ pub fn validate(c: &Content) -> Result<()> {
                 return Err("invalid asset host".into());
             }
         }
-        for s in [&p.dom.editor, &p.dom.send, &p.dom.response] {
-            if s.len() > 512 || s.chars().any(char::is_control) || (!s.is_empty() && s.trim() != s)
-            {
-                return Err("invalid selector".into());
-            }
-        }
-        for n in &p.network {
-            if !matches!(n.method.as_str(), "POST" | "PUT")
-                || !crate::domain_ok(&n.host)
-                // A network rule may only observe a host the provider itself
-                // declared as a domain or alias; it must never reach into another
-                // provider's traffic or an undeclared third-party host.
-                || !(p.domains.contains(&n.host) || p.aliases.contains(&n.host))
-                || !path(&n.path)
-                || n.path.is_empty()
-                || ![&n.text_path, &n.model_path, &n.effort_path, &n.conversation_path]
-                    .into_iter()
-                    .chain(n.text_paths.iter())
-                    .all(|s| json_path(s))
-                // Bounded like every other list in the catalog: a rule naming
-                // candidate paths without end would let one request be scanned
-                // arbitrarily many times. An empty entry is refused rather than
-                // skipped: it would shorten the list without saying so.
-                || n.text_paths.len() > 4
-                || n.text_paths.iter().any(String::is_empty)
-                || n.attachment_paths.len() > 4
-                || n.attachment_paths.iter().any(|a| !n.text_paths.contains(a))
-                || n.conversation_url_segment.is_some_and(|s| s > 16)
-                || !json_path(&n.files_path)
-                || !matches!(n.kind.as_str(), "" | "prompt" | "file" | "paste")
-                || !matches!(n.session.as_str(), "" | "signed_in" | "signed_out")
-                || !matches!(n.body_format.as_str(), "" | "protobuf")
-                // A field name, not a path: unwrapping only ever applies at the root of
-                // the body, where a form puts its fields. The reserved names are refused
-                // here as the engine refuses them.
-                || n.json_fields.len() > 4
-                || n.json_fields.iter().any(|f| {
-                    f.is_empty()
-                        || f.len() > 64
-                        || !f.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                        || matches!(f.as_str(), "__proto__" | "constructor" | "prototype")
-                })
-                || !model_source_ok(n)
-            {
-                return Err("invalid network rule".into());
-            }
-        }
+        validate_provider_rules(p)?;
         Timestamp::parse_rfc3339(&p.qualified_at)?;
     }
     if asset_hosts.iter().any(|h| domains.contains(h)) {

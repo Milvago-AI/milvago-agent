@@ -397,14 +397,68 @@ fn applied_properties<'a>(options: &Install<'a>) -> Properties<'a> {
     }
 }
 
-pub fn install(l: &Layout, options: &Install) -> Result<String> {
-    // Properties are validated before anything is written.
+/// Properties are validated before anything is written.
+fn validate_properties(options: &Install) -> Result<()> {
     if !options.proxy.is_empty() && !valid_proxy(options.proxy) {
         return fail("MILVAGO_PROXY must be http(s)://host:port without credentials");
     }
     if !matches!(options.system_store, "" | "0" | "1") || !matches!(options.self_update, "" | "0" | "1") {
         return fail("MILVAGO_SYSTEM_STORE and MILVAGO_SELF_UPDATE accept 0 or 1");
     }
+    Ok(())
+}
+
+/// Created once, then left alone: the administrator's settings survive repairs and
+/// upgrades. The content comes from the agent, so defaults and applied values agree.
+fn create_configuration(l: &Layout, properties: &Properties, config_file: &Path, ca: &Path) -> Result<()> {
+    if config_file.is_file() {
+        return Ok(());
+    }
+    let ca_argument = ca.is_file().then_some("certs/ca.pem");
+    let mut arguments = vec!["default-configuration"];
+    arguments.extend(ca_argument);
+    let mut document = agent("Default agent configuration", &l.agent, &arguments)?;
+    if !document.contains("\n[logging]") || !document.contains("\n[tls]") || !document.contains("\nsystem_store = false") || !document.contains("\nproxy = \"\"") {
+        return fail("Agent produced an unexpected default configuration");
+    }
+    if properties.system_store == "1" {
+        document = document.replacen("\nsystem_store = false", "\nsystem_store = true", 1);
+    }
+    if !properties.proxy.is_empty() {
+        document = document.replacen("\nproxy = \"\"", &format!("\nproxy = \"{}\"", properties.proxy), 1);
+    }
+    let crlf = document.replace("\r\n", "\n").replace('\n', "\r\n") + "\r\n";
+    paths::publish_bytes(crlf.as_bytes(), config_file)?;
+    if !std::fs::read_to_string(config_file).is_ok_and(|t| t.contains("[tls]")) {
+        return fail("Agent configuration could not be read back");
+    }
+    Ok(())
+}
+
+/// Force-installs the extension in every managed browser, then drops the Chrome identity
+/// the store one replaces.
+fn force_install(id: &str, store_id: &str, update_url: &str) -> Result<()> {
+    for vendor in FORCED {
+        let target_id = browser_channel::for_vendor(vendor, id);
+        let url = if vendor == "Google\\Chrome" && !store_id.is_empty() { browser_channel::STORE_UPDATE_URL } else { update_url };
+        set_forced(vendor, target_id, url).and_then(|()| set_extension_settings(vendor, target_id, url))
+            .map_err(|failure| Failure { step: "Extension force-install failed", detail: format!("{vendor}: {}", failure.step) })?;
+    }
+    if !store_id.is_empty() && store_id != id {
+        // Removing the old Chrome entry is part of this transaction: two active
+        // identities would run the same enforcement logic twice.
+        for slot in slots("Google\\Chrome")? {
+            if slot.data.as_str().is_some_and(|data| data.split(';').next() == Some(id)) {
+                reg::remove_value(&forcelist_key("Google\\Chrome"), &slot.name)?;
+            }
+        }
+        reg::delete_tree(&format!(r"Software\Policies\Google\Chrome\ExtensionSettings\{id}"))?;
+    }
+    Ok(())
+}
+
+pub fn install(l: &Layout, options: &Install) -> Result<String> {
+    validate_properties(options)?;
     let properties = applied_properties(options);
     // Before anything can fail and need it, as configure-agent.ps1 did.
     win::register_event_source();
@@ -482,29 +536,7 @@ pub fn install(l: &Layout, options: &Install) -> Result<String> {
         }
         paths::publish_bytes(&pem, &ca)?;
     }
-    // Created once, then left alone: the administrator's settings survive repairs and
-    // upgrades. The content comes from the agent, so defaults and applied values agree.
-    let config_file = config.join("milvago.toml");
-    if !config_file.is_file() {
-        let ca_argument = ca.is_file().then_some("certs/ca.pem");
-        let mut arguments = vec!["default-configuration"];
-        arguments.extend(ca_argument);
-        let mut document = agent("Default agent configuration", &l.agent, &arguments)?;
-        if !document.contains("\n[logging]") || !document.contains("\n[tls]") || !document.contains("\nsystem_store = false") || !document.contains("\nproxy = \"\"") {
-            return fail("Agent produced an unexpected default configuration");
-        }
-        if properties.system_store == "1" {
-            document = document.replacen("\nsystem_store = false", "\nsystem_store = true", 1);
-        }
-        if !properties.proxy.is_empty() {
-            document = document.replacen("\nproxy = \"\"", &format!("\nproxy = \"{}\"", properties.proxy), 1);
-        }
-        let crlf = document.replace("\r\n", "\n").replace('\n', "\r\n") + "\r\n";
-        paths::publish_bytes(crlf.as_bytes(), &config_file)?;
-        if !std::fs::read_to_string(&config_file).is_ok_and(|t| t.contains("[tls]")) {
-            return fail("Agent configuration could not be read back");
-        }
-    }
+    create_configuration(l, &properties, &config.join("milvago.toml"), &ca)?;
     // A2: the installer's own switch; the policy key (GPO/Intune) is read by the agent too.
     let self_update_key = format!(r"SOFTWARE\Milvago\{}", l.edition);
     match properties.self_update {
@@ -576,22 +608,7 @@ pub fn install(l: &Layout, options: &Install) -> Result<String> {
             .map_err(|failure| Failure { step: "Native messaging registration failed", detail: format!("{browser}: {}", failure.step) })?;
     }
     let update_url = format!("{}/ext/update.xml", local["origin"].as_str().unwrap_or_default());
-    for vendor in FORCED {
-        let target_id = browser_channel::for_vendor(vendor, &id);
-        let url = if vendor == "Google\\Chrome" && !store_id.is_empty() { browser_channel::STORE_UPDATE_URL } else { &update_url };
-        set_forced(vendor, target_id, url).and_then(|()| set_extension_settings(vendor, target_id, url))
-            .map_err(|failure| Failure { step: "Extension force-install failed", detail: format!("{vendor}: {}", failure.step) })?;
-    }
-    if !store_id.is_empty() && store_id != id {
-        // Removing the old Chrome entry is part of this transaction: two active
-        // identities would run the same enforcement logic twice.
-        for slot in slots("Google\\Chrome")? {
-            if slot.data.as_str().is_some_and(|data| data.split(';').next() == Some(id.as_str())) {
-                reg::remove_value(&forcelist_key("Google\\Chrome"), &slot.name)?;
-            }
-        }
-        reg::delete_tree(&format!(r"Software\Policies\Google\Chrome\ExtensionSettings\{id}"))?;
-    }
+    force_install(&id, &store_id, &update_url)?;
     // The obsolete Brave policy path of older releases, scoped to our identity.
     remove_forced(&id, &LEGACY_FORCED)?;
     remove_extension_settings(&id, &LEGACY_FORCED)?;

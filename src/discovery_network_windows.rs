@@ -1,5 +1,5 @@
 //! DNS request metadata only. No packet socket, DNS answers or ETL files.
-use super::*;
+use super::{BTreeMap, CoverageStatus, Duration, Instant, Snapshot, State, collector, now};
 
 const SESSION_NAME: &str = "MilvagoDiscoveryDNS";
 const METADATA_REALTIME_MODE: u32 = 0x1000_0100;
@@ -171,7 +171,11 @@ pub(super) fn drain(
 
 #[cfg(windows)]
 mod native {
-    use super::*;
+    use super::{
+        METADATA_REALTIME_MODE, PERSIST_ON_HYBRID, SESSION_NAME, STOP_ON_HYBRID, SessionIdentity, accept, event_time,
+        metadata_mode, recover_existing, request_event,
+        super::{Arc, AtomicBool, CoverageStatus, Duration, Instant, Mutex, Ordering, State, now, thread},
+    };
     use windows_sys::{
         Win32::{
             Foundation::{
@@ -551,6 +555,7 @@ pub(super) use native::{cleanup_stale, observe};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::{Arc, AtomicBool, Authorization, BTreeSet, Catalog, Mutex, Observer, thread};
     #[test]
     fn normalized_metadata_modes_never_allow_files_or_unknown_flags() {
         for mode in [

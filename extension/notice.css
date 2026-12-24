@@ -38,4 +38,4 @@ button:focus-visible,textarea:focus-visible{outline:2px solid var(--mv-accent-te
 .signature{margin:0;padding:0 24px 16px;color:var(--mv-text-2);text-align:right;font-size:11px}
 @keyframes notice-enter{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
 @media(max-width:480px){.shade{padding:12px}.card{max-height:calc(100vh - 24px);max-height:calc(100dvh - 24px)}.notice-header{padding:16px 18px;gap:12px}.notice-body{padding:22px 18px}.actions{padding:16px 18px;gap:8px}button{padding:10px 12px}h2{font-size:21px}.signature{padding:0 18px 14px}}
-@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+@media(prefers-reduced-motion:reduce){.card{animation:none}button{transition:none}}

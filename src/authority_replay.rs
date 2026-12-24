@@ -1,5 +1,5 @@
 //! Adapter kept as a child module of cache_service so private keys never leave Authority.
-use super::*;
+use super::{Authority, Directory, Duration, File, Instant, Journal, Masked, Result, Value, exchange_agent, json, windows};
 use crate::cache_replay::{Reply, Target, Transcript};
 use std::sync::{Arc, Mutex};
 
@@ -127,8 +127,9 @@ impl Target for Authority {
             Reply::Value(value) => Some(value.clone()), Reply::Unreachable => None,
         });
         let boot = match operation { Operation::Browser { boot, .. } => Some(boot.as_str()), _ => None };
-        let effect = self.replay.observation.observe(&mut self.stored.journal, &self.stored.keys,
-            &mut self.stored.queue, input, ticket.ok_or("cache probe ticket absent")?, boot, windows::tick())?;
+        let probe = crate::cache_replay_authority::Probe { input, ticket: ticket.ok_or("cache probe ticket absent")?,
+            interactive_boot: boot, tick: windows::tick() };
+        let effect = self.replay.observation.observe(&mut self.stored.journal, &self.stored.keys, &mut self.stored.queue, probe)?;
         if effect.clear_masked { self.masked.clear(); }
         if effect.save { self.save()?; }
         Ok(())
@@ -166,23 +167,37 @@ pub(crate) fn maintenance_guard(edition: &str) -> Result<File> {
 
 pub(super) use crate::cache_replay_authority::local_work;
 
-pub(crate) fn run(
-    slot: &Mutex<Option<Authority>>, admission: &Arc<crate::cache_replay::Admission>,
-    ownership:&Arc<crate::cache_replay::Ownership>,
-    edition: &str, principal: &str, background: bool, operation: Operation, deadline: Instant,
-) -> Result<Value> {
-    let _permit = admission.enter(principal, background)?;
-    if matches!(&operation,Operation::Browser{parsed,..} if parsed.principal!=principal){return Err("cache caller identity mismatch".into());}
-    let _custody = if matches!(&operation, Operation::Maintenance { .. }) { Some(maintenance_guard(edition)?) } else { None };
-    run_gated(slot,ownership,operation,deadline,||Authority::open(edition),|request, deadline| {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else { return Reply::Unreachable; };
-        if let Some(answer) = local_work(request) {
-            return match answer { Ok(value) => Reply::Value(value), Err(_) => Reply::Unreachable };
-        }
-        match exchange_agent(edition, request, remaining.min(Duration::from_secs(2))) {
-            Ok(value) => Reply::Value(value), Err(_) => Reply::Unreachable,
-        }
-    })
+/// The cache authority with the admission and per-principal ownership gates that every
+/// replayed operation on it passes. Clones share the same three.
+#[derive(Clone)]
+pub(crate) struct Replayed {
+    authority: Arc<Mutex<Option<Authority>>>,
+    admission: Arc<crate::cache_replay::Admission>,
+    ownership: Arc<crate::cache_replay::Ownership>,
+}
+
+impl Replayed {
+    pub(crate) fn open(edition: &str) -> Self {
+        Self { authority: Arc::new(Mutex::new(Authority::open(edition).ok())),
+            admission: Arc::default(), ownership: Arc::default() }
+    }
+
+    pub(crate) fn authority(&self) -> &Mutex<Option<Authority>> { &self.authority }
+
+    pub(crate) fn run(&self, edition: &str, principal: &str, background: bool, operation: Operation, deadline: Instant) -> Result<Value> {
+        let _permit = self.admission.enter(principal, background)?;
+        if matches!(&operation,Operation::Browser{parsed,..} if parsed.principal!=principal){return Err("cache caller identity mismatch".into());}
+        let _custody = if matches!(&operation, Operation::Maintenance { .. }) { Some(maintenance_guard(edition)?) } else { None };
+        run_gated(&self.authority,&self.ownership,operation,deadline,||Authority::open(edition),|request, deadline| {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else { return Reply::Unreachable; };
+            if let Some(answer) = local_work(request) {
+                return match answer { Ok(value) => Reply::Value(value), Err(_) => Reply::Unreachable };
+            }
+            match exchange_agent(edition, request, remaining.min(Duration::from_secs(2))) {
+                Ok(value) => Reply::Value(value), Err(_) => Reply::Unreachable,
+            }
+        })
+    }
 }
 
 pub(super) fn run_gated(

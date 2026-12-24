@@ -46,7 +46,11 @@
  // are not text the person typed: kept, they failed the read-back of a masked draft and were counted.
  // The joiner U+200D stays, it belongs to emoji sequences. The agent drops all of them before inspection.
  const ZERO_WIDTH=/[​‌⁠﻿]/g;
- function read(editor){return (typeof editor.value==='string'?editor.value:typeof editor.innerText==='string'?editor.innerText:editor.textContent||'').replaceAll(ZERO_WIDTH,'');}
+ function rawText(editor){
+  if(typeof editor.value==='string'){return editor.value;}
+  return typeof editor.innerText==='string'?editor.innerText:editor.textContent||'';
+ }
+ function read(editor){return rawText(editor).replaceAll(ZERO_WIDTH,'');}
  // An answer's text without the relative time it shows: claude.ai puts "il y a 35 minutes" in a `<time>`
  // inside the answer (measured 2026-10-16), and the text changing every minute delivered it again.
  // A screen-reader heading the page puts first in the answer (claude.ai: "Claude a répondu : …", measured
@@ -56,7 +60,7 @@
  // by a private-use glyph (claude.ai's action bar, U+E056…). A reasoning block alone is no answer yet: the
  // empty text waits for the answer itself.
  const NOT_ANSWER='.sr-only,.visually-hidden,.cdk-visually-hidden,.thinking-container,.thinking-chain,mat-icon,.material-icons,.material-symbols-outlined,.google-symbols';
- const PRIVATE_USE=new RegExp('['+String.fromCharCode(0xE000)+'-'+String.fromCharCode(0xF8FF)+']','g');
+ const PRIVATE_USE=new RegExp('['+String.fromCodePoint(0xE000)+'-'+String.fromCodePoint(0xF8FF)+']','g');
  // A heading clipped out of view is a screen-reader label whatever its class names: signed-out ChatGPT's
  // "ChatGPT a dit :" is an `h4` with atomic classes (absolute, 1px, `clip-path: inset(50%)`, measured 2026-10-17).
  // Hiding an answer this way only loses its capture: this text is never what a control decides on.

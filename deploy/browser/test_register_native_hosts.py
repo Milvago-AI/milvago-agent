@@ -53,7 +53,9 @@ class NativeHosts(unittest.TestCase):
         for folder in registration.MANAGED:
             path = self.root / folder / (self.firefox + ".json")
             value = json.loads(path.read_text())
-            assert value["name"] == self.firefox and value["type"] == "storage" and value["data"] == {}
+            assert value["name"] == self.firefox
+            assert value["type"] == "storage"
+            assert value["data"] == {}
             try:
                 with path.open("wb"):
                     pass
@@ -252,5 +254,6 @@ class NativeHosts(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    assert os.geteuid() == 0 and Path("/scratch").is_dir()
+    assert os.geteuid() == 0
+    assert Path("/scratch").is_dir()
     unittest.main(verbosity=2)

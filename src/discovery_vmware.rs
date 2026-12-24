@@ -147,7 +147,8 @@ pub fn probe() -> crate::Result<()> {
 
 #[cfg(windows)]
 mod native {
-    use super::*;
+    use super::{Process, Projection, Request, collector, entry, vix_error};
+    use serde::Deserialize;
     use std::{
         ffi::{c_char, c_void},
         io::Read,
@@ -278,155 +279,6 @@ mod native {
         fn drop(&mut self) {
             unsafe {
                 windows_sys::Win32::Foundation::CloseHandle(self.0);
-            }
-        }
-    }
-    #[cfg(test)]
-    mod job_tests {
-        use super::*;
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn QueryInformationJobObject(
-                job: *mut c_void,
-                class: i32,
-                info: *mut c_void,
-                size: u32,
-                returned: *mut u32,
-            ) -> i32;
-        }
-        #[test]
-        #[ignore = "requires an isolated Windows administrator filesystem"]
-        fn protected_leaf_cannot_hide_a_user_writable_ancestor() {
-            let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
-            let tool = windows.join("System32/icacls.exe");
-            let public = PathBuf::from("C:/Users/Public");
-            assert!(public.is_dir());
-            let name = format!("MilvagoGuestGuard-{}", uuid::Uuid::new_v4());
-            let leaf = public.join(&name);
-            std::fs::create_dir(&leaf).unwrap();
-            for arguments in [
-                vec![
-                    "/inheritance:r",
-                    "/grant:r",
-                    "*S-1-5-18:(OI)(CI)F",
-                    "*S-1-5-32-544:(OI)(CI)F",
-                ],
-                vec!["/setowner", "*S-1-5-32-544"],
-            ] {
-                let status = std::process::Command::new(&tool)
-                    .arg(&leaf)
-                    .args(arguments)
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .unwrap();
-                assert!(status.success());
-            }
-            let guard = crate::cache_windows::Directory::installed(&leaf)
-                .expect("the leaf alone is administrator-controlled");
-            assert!(
-                trusted_parents(&leaf).is_err(),
-                "a mutable ancestor cannot redirect a privileged SDK lookup"
-            );
-            drop(guard);
-            assert_eq!(leaf.parent(), Some(public.as_path()));
-            std::fs::remove_dir(&leaf).unwrap();
-            let installed = PathBuf::from(std::env::var_os("ProgramFiles").unwrap()).join(&name);
-            std::fs::create_dir(&installed).unwrap();
-            let guards = trusted_parents(&installed)
-                .expect("protected installed directories remain supported");
-            drop(guards);
-            std::fs::remove_dir(&installed).unwrap();
-        }
-        #[test]
-        #[ignore = "one-shot child; started only by the native job parent test"]
-        fn isolated_job_child() {
-            assert_eq!(
-                std::env::var("MILVAGO_QA_VIX_JOB_CHILD").as_deref(),
-                Ok("1")
-            );
-            let job = Job::constrain().unwrap();
-            if std::env::var("MILVAGO_QA_VIX_JOB_MODE").as_deref() == Ok("cpu") {
-                loop {
-                    std::hint::black_box(1u64.wrapping_mul(3));
-                }
-            }
-            let mut actual = Limits::default();
-            assert_ne!(
-                unsafe {
-                    QueryInformationJobObject(
-                        job.0,
-                        9,
-                        (&mut actual as *mut Limits).cast(),
-                        std::mem::size_of::<Limits>() as u32,
-                        std::ptr::null_mut(),
-                    )
-                },
-                0
-            );
-            assert_eq!(actual.basic.active, 1);
-            assert_eq!(actual.basic.process_time, 30_000_000);
-            assert_eq!(actual.process_memory, 96 * 1024 * 1024);
-            assert_eq!(actual.basic.flags & (0x2 | 0x8 | 0x100), 0x2 | 0x8 | 0x100);
-            let command = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-                .join("System32/cmd.exe");
-            assert!(
-                std::process::Command::new(command)
-                    .args(["/d", "/c", "exit", "0"])
-                    .spawn()
-                    .is_err(),
-                "SDK helper cannot create another process"
-            );
-            let mut allocation = Vec::<u8>::new();
-            assert!(
-                allocation.try_reserve_exact(128 * 1024 * 1024).is_err(),
-                "helper memory ceiling must be enforced by Windows"
-            );
-        }
-        #[test]
-        fn native_vmware_job_enforces_memory_cpu_and_child_process_limits() {
-            for mode in ["probe", "cpu"] {
-                let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args([
-                        "--exact",
-                        "discovery_vmware::native::job_tests::isolated_job_child",
-                        "--ignored",
-                        "--test-threads=1",
-                    ])
-                    .env_clear()
-                    .env("SystemRoot", std::env::var_os("SystemRoot").unwrap())
-                    .env("MILVAGO_QA_VIX_JOB_CHILD", "1")
-                    .env("MILVAGO_QA_VIX_JOB_MODE", mode)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .unwrap();
-                let started = Instant::now();
-                let deadline = started + Duration::from_secs(10);
-                loop {
-                    if let Some(status) = child.try_wait().unwrap() {
-                        if mode == "cpu" {
-                            assert!(
-                                !status.success(),
-                                "CPU exhaustion must terminate the helper"
-                            );
-                            assert!(
-                                started.elapsed() >= Duration::from_secs(2),
-                                "a loader failure is not CPU-limit enforcement"
-                            );
-                        } else {
-                            assert!(status.success(), "isolated job enforcement check failed");
-                        }
-                        break;
-                    }
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        panic!("isolated job enforcement check exceeded its deadline");
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
             }
         }
     }
@@ -879,6 +731,156 @@ mod native {
             processes,
             complete,
         })
+    }
+
+    #[cfg(test)]
+    mod job_tests {
+        use super::*;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn QueryInformationJobObject(
+                job: *mut c_void,
+                class: i32,
+                info: *mut c_void,
+                size: u32,
+                returned: *mut u32,
+            ) -> i32;
+        }
+        #[test]
+        #[ignore = "requires an isolated Windows administrator filesystem"]
+        fn protected_leaf_cannot_hide_a_user_writable_ancestor() {
+            let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+            let tool = windows.join("System32/icacls.exe");
+            let public = PathBuf::from("C:/Users/Public");
+            assert!(public.is_dir());
+            let name = format!("MilvagoGuestGuard-{}", uuid::Uuid::new_v4());
+            let leaf = public.join(&name);
+            std::fs::create_dir(&leaf).unwrap();
+            for arguments in [
+                vec![
+                    "/inheritance:r",
+                    "/grant:r",
+                    "*S-1-5-18:(OI)(CI)F",
+                    "*S-1-5-32-544:(OI)(CI)F",
+                ],
+                vec!["/setowner", "*S-1-5-32-544"],
+            ] {
+                let status = std::process::Command::new(&tool)
+                    .arg(&leaf)
+                    .args(arguments)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            let guard = crate::cache_windows::Directory::installed(&leaf)
+                .expect("the leaf alone is administrator-controlled");
+            assert!(
+                trusted_parents(&leaf).is_err(),
+                "a mutable ancestor cannot redirect a privileged SDK lookup"
+            );
+            drop(guard);
+            assert_eq!(leaf.parent(), Some(public.as_path()));
+            std::fs::remove_dir(&leaf).unwrap();
+            let installed = PathBuf::from(std::env::var_os("ProgramFiles").unwrap()).join(&name);
+            std::fs::create_dir(&installed).unwrap();
+            let guards = trusted_parents(&installed)
+                .expect("protected installed directories remain supported");
+            drop(guards);
+            std::fs::remove_dir(&installed).unwrap();
+        }
+        #[test]
+        #[ignore = "one-shot child; started only by the native job parent test"]
+        fn isolated_job_child() {
+            assert_eq!(
+                std::env::var("MILVAGO_QA_VIX_JOB_CHILD").as_deref(),
+                Ok("1")
+            );
+            let job = Job::constrain().unwrap();
+            if std::env::var("MILVAGO_QA_VIX_JOB_MODE").as_deref() == Ok("cpu") {
+                loop {
+                    std::hint::black_box(1u64.wrapping_mul(3));
+                }
+            }
+            let mut actual = Limits::default();
+            assert_ne!(
+                unsafe {
+                    QueryInformationJobObject(
+                        job.0,
+                        9,
+                        (&mut actual as *mut Limits).cast(),
+                        std::mem::size_of::<Limits>() as u32,
+                        std::ptr::null_mut(),
+                    )
+                },
+                0
+            );
+            assert_eq!(actual.basic.active, 1);
+            assert_eq!(actual.basic.process_time, 30_000_000);
+            assert_eq!(actual.process_memory, 96 * 1024 * 1024);
+            assert_eq!(actual.basic.flags & (0x2 | 0x8 | 0x100), 0x2 | 0x8 | 0x100);
+            let command = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join("System32/cmd.exe");
+            assert!(
+                std::process::Command::new(command)
+                    .args(["/d", "/c", "exit", "0"])
+                    .spawn()
+                    .is_err(),
+                "SDK helper cannot create another process"
+            );
+            let mut allocation = Vec::<u8>::new();
+            assert!(
+                allocation.try_reserve_exact(128 * 1024 * 1024).is_err(),
+                "helper memory ceiling must be enforced by Windows"
+            );
+        }
+        #[test]
+        fn native_vmware_job_enforces_memory_cpu_and_child_process_limits() {
+            for mode in ["probe", "cpu"] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "discovery_vmware::native::job_tests::isolated_job_child",
+                        "--ignored",
+                        "--test-threads=1",
+                    ])
+                    .env_clear()
+                    .env("SystemRoot", std::env::var_os("SystemRoot").unwrap())
+                    .env("MILVAGO_QA_VIX_JOB_CHILD", "1")
+                    .env("MILVAGO_QA_VIX_JOB_MODE", mode)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let started = Instant::now();
+                let deadline = started + Duration::from_secs(10);
+                loop {
+                    if let Some(status) = child.try_wait().unwrap() {
+                        if mode == "cpu" {
+                            assert!(
+                                !status.success(),
+                                "CPU exhaustion must terminate the helper"
+                            );
+                            assert!(
+                                started.elapsed() >= Duration::from_secs(2),
+                                "a loader failure is not CPU-limit enforcement"
+                            );
+                        } else {
+                            assert!(status.success(), "isolated job enforcement check failed");
+                        }
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("isolated job enforcement check exceeded its deadline");
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
     }
 }
 
