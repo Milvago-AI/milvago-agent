@@ -1,6 +1,12 @@
 /// Opt-in native tests run only from the owned offline Windows qualification DVD.
 mod qualification {
-    use super::*;
+    use super::{
+        Arc, AtomicBool, CONTROLTRACE_HANDLE, ControlTraceW, CoverageStatus, Duration, ERROR_SUCCESS,
+        ERROR_WMI_INSTANCE_NOT_FOUND, EVENT_TRACE_CONTROL_QUERY, GUID, Instant, METADATA_REALTIME_MODE, Mutex,
+        NATIVE_LIFETIME_QUALIFIED, Ordering, PROVIDER, Properties, SESSION_GUID, SESSION_NAME, STOP_ON_HYBRID, Session,
+        StartTraceW, State, cleanup_stale, now, observe_inner, same_guid, thread,
+        super::{drain, super::{BTreeMap, Observer, collector}},
+    };
     static RECEIVED_IDS: Mutex<BTreeMap<u16, u32>> = Mutex::new(BTreeMap::new());
     pub(super) fn received(id: u16) {
         *RECEIVED_IDS.lock().unwrap().entry(id).or_default() += 1;
@@ -13,6 +19,9 @@ mod qualification {
     use windows_sys::Win32::{
         NetworkManagement::Dns::{DNS_QUERY_NO_WIRE_QUERY, DnsFree, DnsFreeRecordList, DnsQuery_W},
         Storage::FileSystem::GetDriveTypeW,
+        System::Diagnostics::Etw::{
+            EVENT_DATA_DESCRIPTOR, EVENT_DESCRIPTOR, EventEnabled, EventRegister, EventUnregister, EventWrite, REGHANDLE,
+        },
         System::Threading::{GetCurrentProcess, GetProcessHandleCount},
     };
 

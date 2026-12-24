@@ -61,6 +61,27 @@ pub fn drive<T: Target>(
     drive_with_clock(slot, operation, deadline, open, exchange, Instant::now)
 }
 
+/// The transcript size once `request` is added, within both bounds.
+fn request_total(transcript: &Transcript, request: &Value) -> Result<usize> {
+    let request_bytes=serde_json::to_vec(request)?.len();
+    let request_total=transcript.bytes.checked_add(request_bytes).ok_or("external transcript overflow")?;
+    if request_bytes>2*1024*1024||request_total>8*1024*1024{return Err("external request limit exceeded".into());}
+    Ok(request_total)
+}
+
+/// A bounded transcript cannot retain an oversized reply, but a
+/// legitimate refusal still revokes its original current authority.
+fn observe_oversized_refusal<T: Target>(
+    target: &mut T, operation: &T::Operation, expected: &T::Token,
+    request: &Value, reply: &Reply, ticket: T::Ticket,
+) -> Result<()> {
+    if target.is_refused_reply(request,reply)
+        &&(expected==&target.token()?||target.accept_changed_token(expected,request,reply,&ticket)?){
+        target.observe(operation,request,reply,ticket)?;
+    }
+    Ok(())
+}
+
 fn drive_with_clock<T: Target>(
     slot: &Mutex<Option<T>>, operation: &T::Operation, deadline: Instant,
     mut open: impl FnMut() -> Result<T>,
@@ -94,9 +115,7 @@ fn drive_with_clock<T: Target>(
             // Includes swallowed pending errors: browser() signs a blocked answer
             // for errors and maintenance treats an IO error as no work.
             target.restore(snapshot);
-            let request_bytes=serde_json::to_vec(&request)?.len();
-            let request_total=transcript.bytes.checked_add(request_bytes).ok_or("external transcript overflow")?;
-            if request_bytes>2*1024*1024||request_total>8*1024*1024{return Err("external request limit exceeded".into());}
+            let request_total=request_total(&transcript,&request)?;
             let ticket = target.begin_exchange(operation,&request)?;
             drop(locked);
             if now() >= deadline { return Err("operation deadline exceeded".into()); }
@@ -108,12 +127,7 @@ fn drive_with_clock<T: Target>(
             let target = locked.as_mut().ok_or("cache authority unavailable")?;
             let expected = token.as_ref().ok_or("cache authority token absent")?;
             if !within_limit{
-                // A bounded transcript cannot retain an oversized reply, but a
-                // legitimate refusal still revokes its original current authority.
-                if target.is_refused_reply(&request,&reply)
-                    &&(expected==&target.token()?||target.accept_changed_token(expected,&request,&reply,&ticket)?){
-                    target.observe(operation,&request,&reply,ticket)?;
-                }
+                observe_oversized_refusal(target,operation,expected,&request,&reply,ticket)?;
                 return Err("external reply or transcript limit exceeded".into());
             }
             if let Some(output)=target.reconcile_external(operation,expected,&request,&reply)?{

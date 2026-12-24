@@ -457,7 +457,7 @@ impl Com {
                 std::ptr::null(),
                 env.as_ptr(),
                 2,
-                user.as_ref().map_or(std::ptr::null(), |name| name.as_ptr()),
+                user.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
                 0,
                 0,
                 0,
@@ -497,6 +497,137 @@ fn receive_process(output: &mut Output, budget: &Budget<'_>) -> Result<Vec<u8>> 
     receive_process_with_input(output, budget, &[])
 }
 
+fn would_block() -> bool {
+    unsafe { WSAGetLastError() == 10035 }
+}
+
+/// Sends the next part of the private input and closes the channel after the last one.
+/// Returns whether anything progressed.
+fn feed_input(output: &mut Output, input: &[u8], input_sent: &mut usize) -> Result<bool> {
+    if output.0[2].is_null() {
+        return Ok(false);
+    }
+    let mut progressed = false;
+    if *input_sent < input.len() {
+        let part = &input[*input_sent..input.len().min(*input_sent + 8192)];
+        let count =
+            unsafe { send(output.0[2] as usize, part.as_ptr(), part.len() as i32, 0) };
+        if count <= 0 {
+            if count == 0 || !would_block() {
+                return Err("guest_channel_failed");
+            }
+        } else {
+            *input_sent += count as usize;
+            progressed = true;
+        }
+    }
+    if *input_sent == input.len() {
+        unsafe {
+            closesocket(output.0[2] as usize);
+        }
+        output.0[2] = std::ptr::null_mut();
+        progressed = true;
+    }
+    Ok(progressed)
+}
+
+fn acknowledge(output: &Output, exit: &ExitStatus, budget: &Budget<'_>) -> Result<()> {
+    let ack = exit.acknowledgement()?;
+    let mut sent = 0;
+    while sent < ack.len() {
+        budget.check()?;
+        let count = unsafe {
+            send(
+                output.0[6] as usize,
+                ack[sent..].as_ptr(),
+                (ack.len() - sent) as i32,
+                0,
+            )
+        };
+        if count <= 0 {
+            if count == 0 || !would_block() {
+                return Err("guest_channel_failed");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        } else {
+            sent += count as usize;
+        }
+    }
+    Ok(())
+}
+
+/// What the guest process has sent so far on stdout, stderr and the exit channel.
+#[derive(Default)]
+struct Received {
+    bytes: Vec<u8>,
+    stderr_bytes: usize,
+    exit: ExitStatus,
+    acknowledged: bool,
+    closed: [bool; 3],
+}
+
+impl Received {
+    /// Reads each open channel once. Returns whether anything progressed.
+    fn drain(&mut self, output: &Output, buffer: &mut [u8; 8192], budget: &Budget<'_>) -> Result<bool> {
+        let mut progressed = false;
+        for (channel, index) in [3, 4, 6].into_iter().enumerate() {
+            if self.closed[channel] || channel == 2 && self.acknowledged {
+                continue;
+            }
+            let count = unsafe {
+                recv(
+                    output.0[index] as usize,
+                    buffer.as_mut_ptr(),
+                    buffer.len() as i32,
+                    0,
+                )
+            };
+            if count < 0 {
+                if !would_block() {
+                    return Err("guest_channel_failed");
+                }
+                continue;
+            }
+            progressed = true;
+            if count == 0 {
+                self.closed[channel] = true;
+                if channel == 2 && !self.acknowledged {
+                    return Err("missing_guest_exit_status");
+                }
+                continue;
+            }
+            self.accept(channel, &buffer[..count as usize], output, budget)?;
+            buffer[..count as usize].fill(0);
+        }
+        Ok(progressed)
+    }
+
+    fn accept(&mut self, channel: usize, part: &[u8], output: &Output, budget: &Budget<'_>) -> Result<()> {
+        match channel {
+            0 => {
+                if self.bytes.len() + part.len() > MAX_RESPONSE {
+                    return Err("response_limit");
+                }
+                self.bytes.extend_from_slice(part);
+            }
+            1 => {
+                self.stderr_bytes += part.len();
+                if self.stderr_bytes > 65536 {
+                    return Err("response_limit");
+                }
+            }
+            _ => {
+                if self.exit.push(part)? {
+                    acknowledge(output, &self.exit, budget)?;
+                    self.acknowledged = true;
+                    self.exit.success()?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 fn receive_process_with_input(
     output: &mut Output,
     budget: &Budget<'_>,
@@ -520,115 +651,20 @@ fn receive_process_with_input(
             return Err("unavailable");
         }
     }
-    let mut bytes = vec![];
-    let mut stderr_bytes = 0usize;
-    let mut exit = ExitStatus::default();
-    let mut acknowledged = false;
-    let mut closed = [false; 3];
+    let mut received = Received::default();
     let mut buffer = [0u8; 8192];
     let mut input_sent = 0;
     loop {
         budget.check()?;
-        let mut progressed = false;
-        if !output.0[2].is_null() {
-            if input_sent < input.len() {
-                let part = &input[input_sent..input.len().min(input_sent + 8192)];
-                let count =
-                    unsafe { send(output.0[2] as usize, part.as_ptr(), part.len() as i32, 0) };
-                if count <= 0 {
-                    if count == 0 || unsafe { WSAGetLastError() } != 10035 {
-                        return Err("guest_channel_failed");
-                    }
-                } else {
-                    input_sent += count as usize;
-                    progressed = true;
-                }
-            }
-            if input_sent == input.len() {
-                unsafe {
-                    closesocket(output.0[2] as usize);
-                }
-                output.0[2] = std::ptr::null_mut();
-                progressed = true;
-            }
-        }
+        let mut progressed = feed_input(output, input, &mut input_sent)?;
         // Drain both output streams while waiting for exit status. A guest that
         // fills stderr must not deadlock a valid stdout snapshot indefinitely.
-        for (channel, index) in [3, 4, 6].into_iter().enumerate() {
-            if closed[channel] || channel == 2 && acknowledged {
-                continue;
-            }
-            let count = unsafe {
-                recv(
-                    output.0[index] as usize,
-                    buffer.as_mut_ptr(),
-                    buffer.len() as i32,
-                    0,
-                )
-            };
-            if count < 0 {
-                if unsafe { WSAGetLastError() } != 10035 {
-                    return Err("guest_channel_failed");
-                }
-                continue;
-            }
-            progressed = true;
-            if count == 0 {
-                closed[channel] = true;
-                if channel == 2 && !acknowledged {
-                    return Err("missing_guest_exit_status");
-                }
-                continue;
-            }
-            let part = &buffer[..count as usize];
-            match channel {
-                0 => {
-                    if bytes.len() + part.len() > MAX_RESPONSE {
-                        return Err("response_limit");
-                    }
-                    bytes.extend_from_slice(part);
-                }
-                1 => {
-                    stderr_bytes += part.len();
-                    if stderr_bytes > 65536 {
-                        return Err("response_limit");
-                    }
-                }
-                _ => {
-                    if exit.push(part)? {
-                        let ack = exit.acknowledgement()?;
-                        let mut sent = 0;
-                        while sent < ack.len() {
-                            budget.check()?;
-                            let count = unsafe {
-                                send(
-                                    output.0[6] as usize,
-                                    ack[sent..].as_ptr(),
-                                    (ack.len() - sent) as i32,
-                                    0,
-                                )
-                            };
-                            if count <= 0 {
-                                if count == 0 || unsafe { WSAGetLastError() } != 10035 {
-                                    return Err("guest_channel_failed");
-                                }
-                                std::thread::sleep(Duration::from_millis(10));
-                            } else {
-                                sent += count as usize;
-                            }
-                        }
-                        acknowledged = true;
-                        exit.success()?;
-                    }
-                }
-            }
-            buffer[..count as usize].fill(0);
-        }
-        if closed[0] && closed[1] && acknowledged {
+        progressed |= received.drain(output, &mut buffer, budget)?;
+        if received.closed[0] && received.closed[1] && received.acknowledged {
             if input_sent != input.len() {
                 return Err("guest_input_incomplete");
             }
-            return Ok(bytes);
+            return Ok(received.bytes);
         }
         if !progressed {
             std::thread::sleep(Duration::from_millis(10));

@@ -1,5 +1,5 @@
 //! Runs only against synthetic distributions inside an explicitly owned offline VM.
-use super::*;
+use super::{Budget, Com, Duration, GetCurrentProcess, abi_guard, owner, wide};
 use std::{collections::BTreeSet, sync::atomic::AtomicBool, time::Instant};
 use windows_sys::Win32::{
     Storage::FileSystem::GetDriveTypeW, System::Threading::GetProcessHandleCount,

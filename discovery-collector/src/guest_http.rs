@@ -1,7 +1,11 @@
 //! HTTP responses read inside an explicitly authorized guest channel.
-use crate::*;
+use crate::{FieldBudget, guest, identity};
+use milvago_discovery_engine::{
+    Coverage, CoverageStatus, Entity, EntityDisplay, EntityKind, Field, MAX_ENTITIES, MAX_FACTS,
+    MAX_HTTP_PATHS, Relation, RelationKind, Snapshot, Source, identifier, valid_http_path,
+};
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -156,6 +160,8 @@ pub fn project(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::empty;
+    use milvago_discovery_engine::{Catalog, Engine, State, validate_snapshot};
 
     fn response() -> Responses {
         serde_json::from_str(r#"{"complete":false,"responses":[{"port":32145,"path":"/","status":200,"content_type":"text/plain","body":"Ollama is running"}]}"#).unwrap()

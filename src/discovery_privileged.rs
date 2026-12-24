@@ -8,9 +8,9 @@ pub mod service;
 use crate::{
     Envelope, Result, State,
     discovery::{Cache, Policy},
+    discovery_reservation::Moment,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use milvago_browser_agent::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::{
     os::{fd::AsRawFd, unix::net::UnixStream},
@@ -135,8 +135,7 @@ impl Authority {
         self.authorize_request(
             peer_uid(peer)?,
             envelope,
-            Timestamp::now(),
-            Instant::now(),
+            Moment::now(),
             true,
             persist,
         )
@@ -151,8 +150,7 @@ impl Authority {
         self.authorize_request(
             peer_uid(peer)?,
             envelope,
-            Timestamp::now(),
-            Instant::now(),
+            Moment::now(),
             false,
             persist,
         )
@@ -163,36 +161,36 @@ impl Authority {
         &mut self,
         uid: u32,
         envelope: &Envelope,
-        now: Timestamp,
+        now: milvago_browser_agent::Timestamp,
         clock: Instant,
         persist: impl FnOnce(&Ledger) -> Result<()>,
     ) -> Result<Decision> {
-        self.authorize_request(uid, envelope, now, clock, true, persist)
+        self.authorize_request(uid, envelope, Moment { now, clock }, true, persist)
     }
 
     fn authorize_request(
         &mut self,
         uid: u32,
         envelope: &Envelope,
-        now: Timestamp,
-        clock: Instant,
+        moment: Moment,
         acquire: bool,
         persist: impl FnOnce(&Ledger) -> Result<()>,
     ) -> Result<Decision> {
-        self.authorize_request_with_revocation(uid, envelope, now, clock, acquire, |_| {}, persist)
+        self.authorize_request_with_revocation(uid, envelope, moment, acquire, |_| {}, persist)
     }
 
     pub fn authorize_with_revocation(
         &mut self, peer: &UnixStream, envelope: &Envelope, acquire: bool,
         revoke: impl FnOnce(&Policy), persist: impl FnOnce(&Ledger) -> Result<()>,
     ) -> Result<Decision> {
-        self.authorize_request_with_revocation(peer_uid(peer)?, envelope, Timestamp::now(), Instant::now(), acquire, revoke, persist)
+        self.authorize_request_with_revocation(peer_uid(peer)?, envelope, Moment::now(), acquire, revoke, persist)
     }
 
     fn authorize_request_with_revocation(
-        &mut self, uid: u32, envelope: &Envelope, now: Timestamp, clock: Instant,
+        &mut self, uid: u32, envelope: &Envelope, moment: Moment,
         acquire: bool, revoke: impl FnOnce(&Policy), persist: impl FnOnce(&Ledger) -> Result<()>,
     ) -> Result<Decision> {
+        let Moment { now, clock } = moment;
         if uid != self.anchor.agent_uid {
             return Err("privileged discovery peer rejected".into());
         }
@@ -254,6 +252,7 @@ impl Authority {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+    use milvago_browser_agent::Timestamp;
     fn fixture() -> (
         Anchor,
         serde_json::Value,
@@ -282,7 +281,7 @@ mod tests {
 
         for catalog_only in [false, true] {
             let mut authority = Authority::new(anchor.clone(), Ledger::default()).unwrap();
-            authority.authorize_request_with_revocation(1000, &sign(&policy, &key), now, clock, false, |_| {}, |_| Ok(())).unwrap();
+            authority.authorize_request_with_revocation(1000, &sign(&policy, &key), Moment { now, clock }, false, |_| {}, |_| Ok(())).unwrap();
             let saved = serde_json::to_value(&authority.ledger).unwrap();
             let mut revoked = policy.clone();
             if catalog_only {
@@ -294,14 +293,14 @@ mod tests {
                 revoked["configuration"][field] = serde_json::json!(false);
             }
             let stopped = std::cell::Cell::new(false);
-            assert!(authority.authorize_request_with_revocation(1000, &sign(&revoked, &key), now, clock, false, |_| stopped.set(true), |_| {
+            assert!(authority.authorize_request_with_revocation(1000, &sign(&revoked, &key), Moment { now, clock }, false, |_| stopped.set(true), |_| {
                 assert!(stopped.get()); Err("synthetic durable failure".into())
             }).is_err());
             assert!(stopped.get());
             assert_eq!(serde_json::to_value(&authority.ledger).unwrap(), saved);
-            assert!(authority.authorize_request_with_revocation(1000, &sign(&policy, &key), now, clock, false, |_| panic!("old grant reached revocation callback"),
+            assert!(authority.authorize_request_with_revocation(1000, &sign(&policy, &key), Moment { now, clock }, false, |_| panic!("old grant reached revocation callback"),
                 |_| panic!("old grant reached persistence")).is_err());
-            authority.authorize_request_with_revocation(1000, &sign(&revoked, &key), now, clock, false, |_| {}, |_| Ok(())).unwrap();
+            authority.authorize_request_with_revocation(1000, &sign(&revoked, &key), Moment { now, clock }, false, |_| {}, |_| Ok(())).unwrap();
             assert_eq!(authority.ledger.settings_revision, revoked["revision"].as_u64().unwrap());
             assert_eq!(authority.ledger.catalog_revision, revoked["catalog"]["revision"].as_u64().unwrap());
         }
@@ -463,7 +462,7 @@ mod tests {
         let mut authority = Authority::new(anchor, Ledger::default()).unwrap();
         assert!(matches!(
             authority
-                .authorize_request(1000, &sign(&policy, &key), now, clock, false, |ledger| {
+                .authorize_request(1000, &sign(&policy, &key), Moment { now, clock }, false, |ledger| {
                     assert!(ledger.used_runs.is_empty());
                     Ok(())
                 })

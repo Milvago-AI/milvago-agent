@@ -1,18 +1,22 @@
 //! Separate SYSTEM process; mutable agent state is never an authorization source.
-use super::*;
+use super::{Anchor, Authority, Decision, Peer};
 use crate::{
+    Result,
     cache_windows::Directory,
-    discovery::{Acquisition, Collected},
+    discovery::{Acquisition, Cache, Collected, Policy},
+    discovery_reservation::{Ledger, Moment},
     ipc,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 pub use crate::discovery_system_protocol::{Request, Response};
@@ -286,8 +290,7 @@ impl Collector {
             &peer,
             &request.authorization,
             request.collect,
-            milvago_browser_agent::Timestamp::now(),
-            Instant::now(),
+            Moment::now(),
             |policy| {
                 let keep = policy.configuration.network
                     && active.as_ref().is_some_and(|(expires,deadline)| *expires>milvago_browser_agent::Timestamp::now() && *deadline>Instant::now() && policy.expires_at>=*expires)
@@ -419,10 +422,10 @@ pub(super) fn run(edition: &str, stop: Arc<AtomicBool>) -> Result<()> {
     let watcher_stop = stop.clone();
     let watcher = thread::spawn(move || {
         while !watcher_stop.load(Ordering::Acquire) {
-            watcher.lock().unwrap_or_else(|p| p.into_inner()).maintain();
+            watcher.lock().unwrap_or_else(PoisonError::into_inner).maintain();
             thread::sleep(Duration::from_millis(200));
         }
-        let mut collector = watcher.lock().unwrap_or_else(|p| p.into_inner());
+        let mut collector = watcher.lock().unwrap_or_else(PoisonError::into_inner);
         collector.observer = None;
         collector.active = None;
     });
@@ -441,7 +444,7 @@ pub(super) fn run(edition: &str, stop: Arc<AtomicBool>) -> Result<()> {
         let request: Request = serde_json::from_value(value)?;
         collector
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .handle(peer, request, &handler_stop)
     });
     let result = ipc::serve(

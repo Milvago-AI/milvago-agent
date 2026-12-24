@@ -8,7 +8,10 @@
   };
   try { apply(localStorage.getItem('milvago.theme')); } catch { apply(null); }
   const locale = (navigator.language || 'en').toLowerCase();
-  const language = locale.startsWith('fr') ? 'fr' : locale.startsWith('es') ? 'es' : locale.startsWith('pt') ? 'pt-BR' : 'en';
+  let language = 'en';
+  if (locale.startsWith('fr')) { language = 'fr'; }
+  else if (locale.startsWith('es')) { language = 'es'; }
+  else if (locale.startsWith('pt')) { language = 'pt-BR'; }
   const labels = {
     en: ['Appearance', 'System', 'Dark', 'Light'],
     fr: ['Apparence', 'Système', 'Sombre', 'Clair'],

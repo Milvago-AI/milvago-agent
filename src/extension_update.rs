@@ -292,7 +292,7 @@ type Sessions = Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>;
 struct Share(Sessions, String);
 impl Share {
     fn take(sessions: &Sessions, key: String) -> Option<Self> {
-        let mut map = sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut map = sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let held = map.entry(key.clone()).or_insert(0);
         if *held >= SESSION_LIMIT {
             return None;
@@ -304,7 +304,7 @@ impl Share {
 }
 impl Drop for Share {
     fn drop(&mut self) {
-        let mut map = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut map = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(held) = map.get_mut(&self.1) {
             *held -= 1;
             if *held == 0 {
@@ -480,8 +480,8 @@ impl Channel for StreamOwned<ServerConnection, DeadlineSocket> {
     }
 }
 
-fn respond(stream: &mut impl Channel, firefox: bool) -> Result<()> {
-    stream.deadline(Instant::now() + Duration::from_secs(2));
+/// Reads up to the end of the headers, within the request limit.
+fn read_head(stream: &mut impl Channel) -> Result<Vec<u8>> {
     let mut request = Vec::with_capacity(1024);
     loop {
         let mut chunk = [0u8; 1024];
@@ -494,9 +494,14 @@ fn respond(stream: &mut impl Channel, firefox: bool) -> Result<()> {
             return Err("local request too large".into());
         }
         if request.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
+            return Ok(request);
         }
     }
+}
+
+fn respond(stream: &mut impl Channel, firefox: bool) -> Result<()> {
+    stream.deadline(Instant::now() + Duration::from_secs(2));
+    let request = read_head(stream)?;
     let raw = std::str::from_utf8(&request)?;
     let mut lines = raw.split("\r\n");
     let mut first = lines.next().ok_or("missing request line")?.split(' ');

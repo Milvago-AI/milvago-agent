@@ -110,8 +110,9 @@ export function eventForPolicy(input,senderUrl,tool,policy,dlpSubmission=false){
  // No model here on purpose: it is never supplied by the document. It is read from the
  // outgoing request by the service worker and attached there, so a compromised page
  // cannot name the model its own traffic is attributed to.
- let body=null;if(input.kind==='prompt'){body='prompt';}else if(input.kind==='response'){body='response';}
- if(body&&policy.config.collection.store_content&&typeof input[body]==='string'&&new TextEncoder().encode(input[body]).length<=32768){event[body]=input[body];}
+ // The text travels under its own kind; a navigation carries none.
+ const body=input.kind;
+ if(body!=='navigation'&&policy.config.collection.store_content&&typeof input[body]==='string'&&new TextEncoder().encode(input[body]).length<=32768){event[body]=input[body];}
  // Names of attached files, never their contents, and only while the policy asks
  // for them. A page cannot widen this: the switch comes from the signed policy.
  const files=observedFileNames(input,policy.config.collection);

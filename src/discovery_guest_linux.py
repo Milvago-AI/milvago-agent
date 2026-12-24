@@ -60,19 +60,19 @@ for entry in os.scandir('/proc'):
             after = stream.read(8193)
         if after[after.rfind(b')') + 2:].split()[19].decode('ascii') != start:
             continue
-        rows.append(dict(pid=int(entry.name), start_time=start, executable=executable, argument_tokens=sorted(set(tokens))))
+        rows.append({'pid': int(entry.name), 'start_time': start, 'executable': executable, 'argument_tokens': sorted(set(tokens))})
     except (FileNotFoundError, ProcessLookupError):
         # Kernel threads and processes which exited have no readable executable.
         continue
-    except (OSError, ValueError, IndexError, UnicodeError):
+    except (OSError, ValueError, IndexError):
         complete = False
-payload = dict(boot=boot, processes=rows, complete=complete)
+payload = {'boot': boot, 'processes': rows, 'complete': complete}
 
 
 def emit(payload):
     encoded = json.dumps(payload, separators=(',', ':'))
     if len(encoded.encode('utf-8')) > 1024 * 1024 and 'http' in payload:
-        payload['http'] = dict(complete=False, responses=[])
+        payload['http'] = {'complete': False, 'responses': []}
         encoded = json.dumps(payload, separators=(',', ':'))
     if len(encoded.encode('utf-8')) > 1024 * 1024:
         raise RuntimeError('projection_limit')

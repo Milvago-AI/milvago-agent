@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use std::{fs, io, path::PathBuf};
+use std::{ffi::OsString, fs, io, path::PathBuf};
 
 const SERVICE_NAME: &str = "Milvago Agent Logger Community";
 const CHANNEL: &str = "browser";
@@ -226,7 +226,7 @@ fn run_service(home: &Path, stop: Arc<AtomicBool>) -> Result<()> {
 
 #[cfg(windows)]
 mod service {
-    use super::*;
+    use super::{Arc, AtomicBool, Duration, Ordering, PathBuf, Result, SERVICE_NAME, run_service};
     use std::ffi::OsString;
     use windows_service::{
         define_windows_service,
@@ -282,280 +282,307 @@ mod service {
     }
 }
 
-fn run() -> Result<()> {
-    let mut native_args=std::env::args_os().skip(1);
-    let native_op=native_args.next();
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("launch-macos-service")){
-        let uid=native_args.next().ok_or("macOS service UID required")?;
-        let gid=native_args.next().ok_or("macOS service GID required")?;
-        if native_args.next().is_some(){return Err("unexpected macOS service startup argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        {
-            milvago_browser_agent::proxy::begin_service_startup(&uid,&gid)?;
-            let home=Path::new("/Library/Application Support/Milvago").join(milvago_browser_agent::extension_update::EDITION).join("state");
-            return run_service(&home,Arc::new(AtomicBool::new(false)));
+#[cfg(not(all(target_os="macos",feature="portable-proxy")))]
+const MACOS_BUILD_REQUIRED: &str = "macOS application proxy build required";
+
+/// The refusal of an extra argument for each macOS operation that takes none; `None` for
+/// anything else.
+fn macos_argument_refusal(operation: &str) -> Option<&'static str> {
+    Some(match operation {
+        "coordinate-macos-network" => "unexpected macOS coordinator argument",
+        "reconcile-macos-frozen-quota" => "unexpected macOS quota reconciliation argument",
+        "freeze-macos-network-coordinator" => "unexpected macOS coordinator freeze argument",
+        "migrate-macos-network-coordinator" => "unexpected macOS coordinator migration argument",
+        "repair-macos-service-start" => "unexpected macOS repair argument",
+        "prepare-macos-campaign" => "unexpected macOS campaign argument",
+        "prepare-macos-release-transition" => "unexpected macOS release transition argument",
+        "stage-macos-release-transition" => "unexpected macOS release staging argument",
+        "update-macos-release" => "unexpected macOS release update argument",
+        "exchange-macos-release-successor" => "unexpected macOS successor exchange argument",
+        "prepare-macos-release-executable" => "unexpected macOS release executable preparation argument",
+        "prepare-macos-release-handoff" => "unexpected macOS release handoff preparation argument",
+        "import-macos-release-artifacts" => "unexpected macOS release import argument",
+        "repair-macos-network-selection" => "unexpected macOS selection repair argument",
+        "seal-macos-network-lifecycle" => "unexpected macOS lifecycle seal argument",
+        "check-macos-retired-processes" => "unexpected macOS retired process observation argument",
+        "check-macos-network-coordinator" => "unexpected macOS coordinator probe argument",
+        "--macos-host-discovery-worker" => "unexpected macOS metadata worker argument",
+        "--macos-network-lifecycle-worker" => "unexpected macOS lifecycle worker argument",
+        "export-macos-tls-policy" => "unexpected macOS policy export argument",
+        "--macos-release-successor-worker" => "unexpected macOS successor worker argument",
+        "--macos-retirement-recovery-worker" => "unexpected macOS retirement recovery argument",
+        "--macos-release-mutation-worker" => "unexpected macOS mutation worker argument",
+        "--macos-release-service-preflight-worker" => "unexpected macOS release service check argument",
+        "--macos-release-parent-preflight-worker" => "unexpected macOS historical parent read argument",
+        "--macos-service-preflight-worker" => "unexpected macOS service check argument",
+        "publish-macos-anchor"
+        | "handoff-macos-service-state"
+        | "enroll-macos-root"
+        | "import-macos-provision"
+        | "prepare-macos-runtime"
+        | "prepare-macos-directories"
+        | "prepare-macos-service-account"
+        | "import-macos-tls"
+        | "issue-macos-tls"
+        | "import-macos-upstreams"
+        | "export-macos-tls-profile"
+        | "refresh-macos-tls-policy"
+        | "renew-macos-tls"
+        | "prepare-macos-tls-maintenance"
+        | "maintain-macos-tls"
+        | "prepare-macos-service-layout"
+        | "prepare-macos-service-jobs"
+        | "publish-macos-service-jobs"
+        | "start-macos-services"
+        | "install-macos-service-binaries"
+        | "install-macos-review-bundle"
+        | "install-macos-application-bundle"
+        | "install-macos-components"
+        | "verify-macos-service-installation"
+        | "prepare-macos-installation"
+        | "finish-macos-installation"
+        | "bootstrap-macos-installation"
+        | "install-macos-agent"
+        | "authorize-macos-provider-retirement"
+        | "unpublish-macos-service-jobs"
+        | "retire-macos-service-jobs"
+        | "prepare-macos-review-layout" => "unexpected macOS installation argument",
+        _ => return None,
+    })
+}
+
+#[cfg(all(target_os="macos",feature="portable-proxy"))]
+fn run_macos_operation(operation: &str) -> Result<()> {
+    use milvago_browser_agent::proxy;
+    match operation {
+        "coordinate-macos-network" => proxy::run_network_lifecycle_coordinator(),
+        "reconcile-macos-frozen-quota" => proxy::reconcile_frozen_quota(),
+        "freeze-macos-network-coordinator" => proxy::freeze_network_coordinator(),
+        "migrate-macos-network-coordinator" => proxy::migrate_network_coordinator(),
+        "repair-macos-service-start" => proxy::repair_macos_service_start(),
+        "prepare-macos-campaign" => proxy::prepare_macos_campaign(),
+        "prepare-macos-release-transition" => proxy::prepare_release_transition(),
+        "stage-macos-release-transition" => proxy::stage_release_transition(),
+        "update-macos-release" => proxy::update_release(),
+        "exchange-macos-release-successor" => proxy::exchange_release_successor(),
+        "prepare-macos-release-executable" => proxy::prepare_release_executable(),
+        "prepare-macos-release-handoff" => proxy::prepare_release_handoff(),
+        "import-macos-release-artifacts" => proxy::import_release_artifacts(),
+        "repair-macos-network-selection" => proxy::repair_network_selection(),
+        "seal-macos-network-lifecycle" => proxy::seal_network_lifecycle(),
+        "check-macos-retired-processes" => proxy::check_retired_processes(),
+        "check-macos-network-coordinator" => proxy::check_network_lifecycle_coordinator(),
+        "--macos-host-discovery-worker" => proxy::run_host_discovery_worker(),
+        "--macos-network-lifecycle-worker" => proxy::run_network_lifecycle_worker(),
+        "export-macos-tls-policy" => {
+            use std::io::Write as _;
+            let bytes = proxy::export_installation_tls_policy()?;
+            std::io::stdout().lock().write_all(&bytes)?;
+            Ok(())
         }
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        {let _=(uid,gid);return Err("macOS application proxy build required".into());}
+        "--macos-release-successor-worker" => proxy::run_release_successor_worker(),
+        "--macos-retirement-recovery-worker" => proxy::run_retirement_recovery_worker(),
+        "--macos-release-mutation-worker" => proxy::run_release_mutation_worker(),
+        "--macos-release-service-preflight-worker" => proxy::run_release_service_preflight_worker(),
+        "--macos-release-parent-preflight-worker" => proxy::run_parent_release_service_preflight_worker(),
+        "--macos-service-preflight-worker" => proxy::run_service_preflight_worker(),
+        "prepare-macos-directories" => proxy::prepare_installation_directories(),
+        "prepare-macos-service-account" => proxy::prepare_installation_service_account(),
+        "prepare-macos-review-layout" => proxy::prepare_installation_review_layout(),
+        "authorize-macos-provider-retirement" => proxy::authorize_provider_retirement(),
+        "unpublish-macos-service-jobs" => proxy::unpublish_service_jobs(),
+        "retire-macos-service-jobs" => proxy::retire_service_jobs(),
+        "install-macos-agent" => proxy::complete_installation(),
+        "bootstrap-macos-installation" => proxy::bootstrap_installation(),
+        "finish-macos-installation" => proxy::finish_installation(),
+        "prepare-macos-installation" => proxy::prepare_installation(),
+        "verify-macos-service-installation" => proxy::verify_service_installation(),
+        "install-macos-components" => proxy::install_components(),
+        "install-macos-application-bundle" => proxy::install_application_bundle(),
+        "install-macos-review-bundle" => proxy::install_review_bundle(),
+        "install-macos-service-binaries" => proxy::install_service_binaries(),
+        "publish-macos-service-jobs" => proxy::publish_installation_service_jobs(),
+        "start-macos-services" => proxy::start_installation_services(),
+        "prepare-macos-service-jobs" => proxy::prepare_installation_service_jobs(),
+        "prepare-macos-service-layout" => proxy::prepare_installation_service_layout(),
+        "prepare-macos-tls-maintenance" => proxy::prepare_installation_tls_maintenance(),
+        "maintain-macos-tls" => proxy::maintain_installation_tls(),
+        "renew-macos-tls" => proxy::renew_installation_tls(),
+        "refresh-macos-tls-policy" => proxy::refresh_installation_tls_policy(),
+        "export-macos-tls-profile" => proxy::export_installation_tls_profile(),
+        "import-macos-upstreams" => proxy::import_installation_upstreams(),
+        "issue-macos-tls" => proxy::issue_installation_tls(),
+        "import-macos-tls" => proxy::import_installation_tls(),
+        "prepare-macos-runtime" => proxy::prepare_installation_runtime(),
+        "publish-macos-anchor" => proxy::publish_installation_anchor(),
+        "handoff-macos-service-state" => proxy::handoff_service_state(),
+        "import-macos-provision" => proxy::import_installation_provision(),
+        "enroll-macos-root" => proxy::enroll_installation_root(),
+        _ => Err("unknown macOS operation".into()),
     }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("coordinate-macos-network")){
-        if native_args.next().is_some(){return Err("unexpected macOS coordinator argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::run_network_lifecycle_coordinator();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
+}
+#[cfg(not(all(target_os="macos",feature="portable-proxy")))]
+fn run_macos_operation(_: &str) -> Result<()> {
+    Err(MACOS_BUILD_REQUIRED.into())
+}
+
+fn launch_macos_service(mut args: impl Iterator<Item = OsString>) -> Result<()> {
+    let uid=args.next().ok_or("macOS service UID required")?;
+    let gid=args.next().ok_or("macOS service GID required")?;
+    if args.next().is_some(){return Err("unexpected macOS service startup argument".into());}
+    #[cfg(all(target_os="macos",feature="portable-proxy"))]
+    {
+        milvago_browser_agent::proxy::begin_service_startup(&uid,&gid)?;
+        let home=Path::new("/Library/Application Support/Milvago").join(milvago_browser_agent::extension_update::EDITION).join("state");
+        run_service(&home,Arc::new(AtomicBool::new(false)))
     }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("reconcile-macos-frozen-quota")){
-        if native_args.next().is_some(){return Err("unexpected macOS quota reconciliation argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::reconcile_frozen_quota();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
+    #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
+    {let _=(uid,gid);Err(MACOS_BUILD_REQUIRED.into())}
+}
+
+fn run_macos_root_worker(mut args: impl Iterator<Item = OsString>) -> Result<()> {
+    let operation=args.next().ok_or("missing macOS installation operation")?;
+    if args.next().is_some(){return Err("unexpected macOS installation worker argument".into());}
+    #[cfg(all(target_os="macos",feature="portable-proxy"))]
+    {milvago_browser_agent::proxy::run_installation_worker(&operation)}
+    #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
+    {let _=operation;Err(MACOS_BUILD_REQUIRED.into())}
+}
+
+/// The macOS installation and coordination operations; `None` when the command line names
+/// none of them.
+fn macos_operation() -> Option<Result<()>> {
+    let mut args = std::env::args_os().skip(1);
+    let operation = args.next()?;
+    match operation.to_str()? {
+        "launch-macos-service" => Some(launch_macos_service(args)),
+        "--macos-root-worker" => Some(run_macos_root_worker(args)),
+        operation => {
+            let refusal = macos_argument_refusal(operation)?;
+            Some(if args.next().is_some() { Err(refusal.into()) } else { run_macos_operation(operation) })
+        }
     }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("freeze-macos-network-coordinator")){
-        if native_args.next().is_some(){return Err("unexpected macOS coordinator freeze argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::freeze_network_coordinator();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
+}
+
+#[cfg(windows)]
+fn validate_package(op: &str, args: &[String]) -> Result<()> {
+    let path = Path::new(args.get(1).ok_or("package required")?);
+    let bytes = if op == "validate-msi" {
+        milvago_browser_agent::bootstrap::msi_provision(path)?
+    } else {
+        let file = std::fs::File::open(path)?;
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        file.take(16385).read_to_end(&mut bytes)?;
+        if bytes.len() > 16384 { return Err("provisioning file too large".into()); }
+        bytes
+    };
+    milvago_browser_agent::bootstrap::validate_organization_package(&bytes, "community")?;
+    Ok(())
+}
+
+/// Prepares the updater's TLS material, or serves the embedded
+/// extensions until stopped.
+fn extension_command(op: &str, args: &[String]) -> Result<()> {
+    let directory = Path::new(args.get(1).ok_or("TLS directory required")?);
+    if op == "extension-tls" {
+        println!("{}", milvago_browser_agent::extension_tls::prepare(directory)?);
+    } else {
+        let stop = Arc::new(AtomicBool::new(false));
+        let _server = milvago_browser_agent::extension_update::start(directory, stop.clone())?
+            .ok_or("embedded extensions required")?;
+        println!("{}", milvago_browser_agent::extension_update::info()?);
+        while !stop.load(Ordering::Acquire) { std::thread::sleep(Duration::from_secs(1)); }
     }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("migrate-macos-network-coordinator")){
-        if native_args.next().is_some(){return Err("unexpected macOS coordinator migration argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::migrate_network_coordinator();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
+    Ok(())
+}
+
+fn bootstrap(op: &str, args: &[String], home: &Path) -> Result<()> {
+    let file = PathBuf::from(args.get(2).ok_or("installer configuration required")?);
+    let bytes = if op == "bootstrap-msi" {
+        #[cfg(windows)]
+        {
+            milvago_browser_agent::bootstrap::msi_provision(&file)?
+        }
+        #[cfg(not(windows))]
+        {
+            return Err("MSI requires Windows".into());
+        }
+    } else {
+        if fs::metadata(&file)?.len() > 16384 {
+            return Err("installer configuration too large".into());
+        }
+        fs::read(file)?
+    };
+    milvago_browser_agent::bootstrap::stage(
+        home,
+        &bytes,
+        args.get(3).ok_or("hostname required")?,
+        "community",
+        milvago_browser_agent::bootstrap::replace_foreign_flag(args, 4)?,
+    )?;
+    if milvago_browser_agent::bootstrap::resume(
+        home,
+        "community",
+        &[
+            "browser.navigation",
+            "browser.conversation",
+            "local.inspection",
+        ],
+    )
+    .is_err()
+    {
+        eprintln!("Milvago registration pending; the background agent will retry.");
     }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("repair-macos-service-start")){
-        if native_args.next().is_some(){return Err("unexpected macOS repair argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::repair_macos_service_start();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
+    Ok(())
+}
+
+fn enroll_home(op: &str, args: &[String], home: &Path) -> Result<()> {
+    let file = PathBuf::from(args.get(2).ok_or("provisioning file required")?);
+    if fs::metadata(&file)?.len() > 16384 {
+        return Err("provisioning file too large".into());
     }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("prepare-macos-campaign")){
-        if native_args.next().is_some(){return Err("unexpected macOS campaign argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::prepare_macos_campaign();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
+    let provision: Provision = serde_json::from_slice(&fs::read(&file)?)?;
+    let host = args.get(3).ok_or("explicit hostname required")?;
+    let store = Store::open(home)?;
+    if op == "enroll-v2" {
+        milvago_browser_agent::shadow::enroll(
+            &store,
+            &provision,
+            host,
+            "browser",
+            &[
+                "browser.navigation",
+                "browser.conversation",
+                "local.inspection",
+            ],
+        )?;
+    } else {
+        enroll(&store, &provision, host)?;
     }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("prepare-macos-release-transition")){
-        if native_args.next().is_some(){return Err("unexpected macOS release transition argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::prepare_release_transition();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
+    println!("Enrolled. Administrator approval is required before collection.");
+    Ok(())
+}
+
+/// Answers native-messaging frames read from standard input.
+fn native_session(home: &Path) -> Result<()> {
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    while let Some(mut request) = frame(&mut input)? {
+        // Identity is the IPC server's to state, never a frame's.
+        if let Some(object) = request.as_object_mut() { object.remove("caller"); }
+        let answer = match native_message(home, request) {
+            Ok(v) => v,
+            Err(_) => json!({"ok":false,"error":"operation_refused"}),
+        };
+        write_frame(&mut output, &answer)?;
     }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("stage-macos-release-transition")){
-        if native_args.next().is_some(){return Err("unexpected macOS release staging argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::stage_release_transition();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
-    }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("update-macos-release")){
-        if native_args.next().is_some(){return Err("unexpected macOS release update argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::update_release();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
-    }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("exchange-macos-release-successor")){
-        if native_args.next().is_some(){return Err("unexpected macOS successor exchange argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::exchange_release_successor();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
-    }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("prepare-macos-release-executable")){
-        if native_args.next().is_some(){return Err("unexpected macOS release executable preparation argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::prepare_release_executable();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
-    }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("prepare-macos-release-handoff")){
-        if native_args.next().is_some(){return Err("unexpected macOS release handoff preparation argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::prepare_release_handoff();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
-    }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("import-macos-release-artifacts")){
-        if native_args.next().is_some(){return Err("unexpected macOS release import argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::import_release_artifacts();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
-    }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("repair-macos-network-selection")){
-        if native_args.next().is_some(){return Err("unexpected macOS selection repair argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::repair_network_selection();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
-    }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("seal-macos-network-lifecycle")){
-        if native_args.next().is_some(){return Err("unexpected macOS lifecycle seal argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::seal_network_lifecycle();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
-    }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("check-macos-retired-processes")){
-        if native_args.next().is_some(){return Err("unexpected macOS retired process observation argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::check_retired_processes();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
-    }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("check-macos-network-coordinator")){
-        if native_args.next().is_some(){return Err("unexpected macOS coordinator probe argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::check_network_lifecycle_coordinator();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
-    }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("--macos-host-discovery-worker")){
-        if native_args.next().is_some(){return Err("unexpected macOS metadata worker argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::run_host_discovery_worker();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
-    }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("--macos-network-lifecycle-worker")){
-        if native_args.next().is_some(){return Err("unexpected macOS lifecycle worker argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::run_network_lifecycle_worker();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
-    }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("export-macos-tls-policy")){
-        if native_args.next().is_some(){return Err("unexpected macOS policy export argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        {use std::io::Write as _;let bytes=milvago_browser_agent::proxy::export_installation_tls_policy()?;std::io::stdout().lock().write_all(&bytes)?;return Ok(());}
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
-    }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("--macos-release-successor-worker")){
-        if native_args.next().is_some(){return Err("unexpected macOS successor worker argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::run_release_successor_worker();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
-    }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("--macos-retirement-recovery-worker")){
-        if native_args.next().is_some(){return Err("unexpected macOS retirement recovery argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::run_retirement_recovery_worker();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
-    }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("--macos-release-mutation-worker")){
-        if native_args.next().is_some(){return Err("unexpected macOS mutation worker argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::run_release_mutation_worker();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
-    }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("--macos-release-service-preflight-worker")){
-        if native_args.next().is_some(){return Err("unexpected macOS release service check argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::run_release_service_preflight_worker();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
-    }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("--macos-release-parent-preflight-worker")){
-        if native_args.next().is_some(){return Err("unexpected macOS historical parent read argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::run_parent_release_service_preflight_worker();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
-    }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("--macos-service-preflight-worker")){
-        if native_args.next().is_some(){return Err("unexpected macOS service check argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::run_service_preflight_worker();
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
-    }
-    if native_op.as_deref()==Some(std::ffi::OsStr::new("--macos-root-worker")){
-        let operation=native_args.next().ok_or("missing macOS installation operation")?;
-        if native_args.next().is_some(){return Err("unexpected macOS installation worker argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return milvago_browser_agent::proxy::run_installation_worker(&operation);
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        {let _=operation;return Err("macOS application proxy build required".into());}
-    }
-    if native_op.as_deref().is_some_and(|op|op==std::ffi::OsStr::new("publish-macos-anchor")||op==std::ffi::OsStr::new("handoff-macos-service-state")||op==std::ffi::OsStr::new("enroll-macos-root")||op==std::ffi::OsStr::new("import-macos-provision")||op==std::ffi::OsStr::new("prepare-macos-runtime")||op==std::ffi::OsStr::new("prepare-macos-directories")||op==std::ffi::OsStr::new("prepare-macos-service-account")||op==std::ffi::OsStr::new("import-macos-tls")||op==std::ffi::OsStr::new("issue-macos-tls")||op==std::ffi::OsStr::new("import-macos-upstreams")||op==std::ffi::OsStr::new("export-macos-tls-profile")||op==std::ffi::OsStr::new("refresh-macos-tls-policy")||op==std::ffi::OsStr::new("renew-macos-tls")||op==std::ffi::OsStr::new("prepare-macos-tls-maintenance")||op==std::ffi::OsStr::new("maintain-macos-tls")||op==std::ffi::OsStr::new("prepare-macos-service-layout")||op==std::ffi::OsStr::new("prepare-macos-service-jobs")||op==std::ffi::OsStr::new("publish-macos-service-jobs")||op==std::ffi::OsStr::new("start-macos-services")||op==std::ffi::OsStr::new("install-macos-service-binaries")||op==std::ffi::OsStr::new("install-macos-review-bundle")||op==std::ffi::OsStr::new("install-macos-application-bundle")||op==std::ffi::OsStr::new("install-macos-components")||op==std::ffi::OsStr::new("verify-macos-service-installation")||op==std::ffi::OsStr::new("prepare-macos-installation")||op==std::ffi::OsStr::new("finish-macos-installation")||op==std::ffi::OsStr::new("bootstrap-macos-installation")||op==std::ffi::OsStr::new("install-macos-agent")||op==std::ffi::OsStr::new("authorize-macos-provider-retirement")||op==std::ffi::OsStr::new("unpublish-macos-service-jobs")||op==std::ffi::OsStr::new("retire-macos-service-jobs")||op==std::ffi::OsStr::new("prepare-macos-review-layout")){
-        if native_args.next().is_some(){return Err("unexpected macOS installation argument".into());}
-        #[cfg(all(target_os="macos",feature="portable-proxy"))]
-        return if native_op.as_deref()==Some(std::ffi::OsStr::new("prepare-macos-directories")){
-            milvago_browser_agent::proxy::prepare_installation_directories()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("prepare-macos-service-account")){
-            milvago_browser_agent::proxy::prepare_installation_service_account()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("prepare-macos-review-layout")){
-            milvago_browser_agent::proxy::prepare_installation_review_layout()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("authorize-macos-provider-retirement")){
-            milvago_browser_agent::proxy::authorize_provider_retirement()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("unpublish-macos-service-jobs")){
-            milvago_browser_agent::proxy::unpublish_service_jobs()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("retire-macos-service-jobs")){
-            milvago_browser_agent::proxy::retire_service_jobs()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("install-macos-agent")){
-            milvago_browser_agent::proxy::complete_installation()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("bootstrap-macos-installation")){
-            milvago_browser_agent::proxy::bootstrap_installation()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("finish-macos-installation")){
-            milvago_browser_agent::proxy::finish_installation()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("prepare-macos-installation")){
-            milvago_browser_agent::proxy::prepare_installation()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("verify-macos-service-installation")){
-            milvago_browser_agent::proxy::verify_service_installation()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("install-macos-components")){
-            milvago_browser_agent::proxy::install_components()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("install-macos-application-bundle")){
-            milvago_browser_agent::proxy::install_application_bundle()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("install-macos-review-bundle")){
-            milvago_browser_agent::proxy::install_review_bundle()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("install-macos-service-binaries")){
-            milvago_browser_agent::proxy::install_service_binaries()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("publish-macos-service-jobs")){
-            milvago_browser_agent::proxy::publish_installation_service_jobs()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("start-macos-services")){
-            milvago_browser_agent::proxy::start_installation_services()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("prepare-macos-service-jobs")){
-            milvago_browser_agent::proxy::prepare_installation_service_jobs()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("prepare-macos-service-layout")){
-            milvago_browser_agent::proxy::prepare_installation_service_layout()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("prepare-macos-tls-maintenance")){
-            milvago_browser_agent::proxy::prepare_installation_tls_maintenance()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("maintain-macos-tls")){
-            milvago_browser_agent::proxy::maintain_installation_tls()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("renew-macos-tls")){
-            milvago_browser_agent::proxy::renew_installation_tls()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("refresh-macos-tls-policy")){
-            milvago_browser_agent::proxy::refresh_installation_tls_policy()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("export-macos-tls-profile")){
-            milvago_browser_agent::proxy::export_installation_tls_profile()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("import-macos-upstreams")){
-            milvago_browser_agent::proxy::import_installation_upstreams()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("issue-macos-tls")){
-            milvago_browser_agent::proxy::issue_installation_tls()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("import-macos-tls")){
-            milvago_browser_agent::proxy::import_installation_tls()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("prepare-macos-runtime")){
-            milvago_browser_agent::proxy::prepare_installation_runtime()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("publish-macos-anchor")){
-            milvago_browser_agent::proxy::publish_installation_anchor()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("handoff-macos-service-state")){
-            milvago_browser_agent::proxy::handoff_service_state()
-        }else if native_op.as_deref()==Some(std::ffi::OsStr::new("import-macos-provision")){
-            milvago_browser_agent::proxy::import_installation_provision()
-        }else{milvago_browser_agent::proxy::enroll_installation_root()};
-        #[cfg(not(all(target_os="macos",feature="portable-proxy")))]
-        return Err("macOS application proxy build required".into());
+    Ok(())
+}
+
+fn run() -> Result<()> {
+    if let Some(result) = macos_operation() {
+        return result;
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The browser launches this binary as the native-messaging host in the user
@@ -570,32 +597,10 @@ fn run() -> Result<()> {
     let op = args.first().map(String::as_str).unwrap_or("help");
     #[cfg(windows)]
     if op == "validate-msi" || op == "validate-json" {
-        let path = Path::new(args.get(1).ok_or("package required")?);
-        let bytes = if op == "validate-msi" {
-            milvago_browser_agent::bootstrap::msi_provision(path)?
-        } else {
-            let file = std::fs::File::open(path)?;
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            file.take(16385).read_to_end(&mut bytes)?;
-            if bytes.len() > 16384 { return Err("provisioning file too large".into()); }
-            bytes
-        };
-        milvago_browser_agent::bootstrap::validate_organization_package(&bytes, "community")?;
-        return Ok(());
+        return validate_package(op, &args);
     }
     if matches!(op, "extension-tls" | "extension-serve") {
-        let directory = Path::new(args.get(1).ok_or("TLS directory required")?);
-        if op == "extension-tls" {
-            println!("{}", milvago_browser_agent::extension_tls::prepare(directory)?);
-        } else {
-            let stop = Arc::new(AtomicBool::new(false));
-            let _server = milvago_browser_agent::extension_update::start(directory, stop.clone())?
-                .ok_or("embedded extensions required")?;
-            println!("{}", milvago_browser_agent::extension_update::info()?);
-            while !stop.load(Ordering::Acquire) { std::thread::sleep(Duration::from_secs(1)); }
-        }
-        return Ok(());
+        return extension_command(op, &args);
     }
     if op == "extension-info" {
         println!("{}", milvago_browser_agent::extension_update::info()?);
@@ -683,69 +688,8 @@ fn run() -> Result<()> {
         return Ok(());
     }
     match op {
-        "bootstrap" | "bootstrap-msi" => {
-            let file = PathBuf::from(args.get(2).ok_or("installer configuration required")?);
-            let bytes = if op == "bootstrap-msi" {
-                #[cfg(windows)]
-                {
-                    milvago_browser_agent::bootstrap::msi_provision(&file)?
-                }
-                #[cfg(not(windows))]
-                {
-                    return Err("MSI requires Windows".into());
-                }
-            } else {
-                if fs::metadata(&file)?.len() > 16384 {
-                    return Err("installer configuration too large".into());
-                }
-                fs::read(file)?
-            };
-            milvago_browser_agent::bootstrap::stage(
-                &home,
-                &bytes,
-                args.get(3).ok_or("hostname required")?,
-                "community",
-                milvago_browser_agent::bootstrap::replace_foreign_flag(&args, 4)?,
-            )?;
-            if milvago_browser_agent::bootstrap::resume(
-                &home,
-                "community",
-                &[
-                    "browser.navigation",
-                    "browser.conversation",
-                    "local.inspection",
-                ],
-            )
-            .is_err()
-            {
-                eprintln!("Milvago registration pending; the background agent will retry.");
-            }
-        }
-        "enroll" | "enroll-v2" => {
-            let file = PathBuf::from(args.get(2).ok_or("provisioning file required")?);
-            if fs::metadata(&file)?.len() > 16384 {
-                return Err("provisioning file too large".into());
-            }
-            let provision: Provision = serde_json::from_slice(&fs::read(&file)?)?;
-            let host = args.get(3).ok_or("explicit hostname required")?;
-            let store = Store::open(&home)?;
-            if op == "enroll-v2" {
-                milvago_browser_agent::shadow::enroll(
-                    &store,
-                    &provision,
-                    host,
-                    "browser",
-                    &[
-                        "browser.navigation",
-                        "browser.conversation",
-                        "local.inspection",
-                    ],
-                )?;
-            } else {
-                enroll(&store, &provision, host)?;
-            }
-            println!("Enrolled. Administrator approval is required before collection.");
-        }
+        "bootstrap" | "bootstrap-msi" => bootstrap(op, &args, &home)?,
+        "enroll" | "enroll-v2" => enroll_home(op, &args, &home)?,
         "sync" => {
             let store = Store::open(&home)?;
             let mut state = store.load()?;
@@ -774,19 +718,7 @@ fn run() -> Result<()> {
         }
         "associate" => println!("{}", native_message(&home, json!({"op":"associate"}))?),
         "status" => println!("{}", native_message(&home, json!({"op":"status"}))?),
-        "native" => {
-            let mut input = io::stdin().lock();
-            let mut output = io::stdout().lock();
-            while let Some(mut request) = frame(&mut input)? {
-                // Identity is the IPC server's to state, never a frame's.
-                if let Some(object) = request.as_object_mut() { object.remove("caller"); }
-                let answer = match native_message(&home, request) {
-                    Ok(v) => v,
-                    Err(_) => json!({"ok":false,"error":"operation_refused"}),
-                };
-                write_frame(&mut output, &answer)?;
-            }
-        }
+        "native" => native_session(&home)?,
         _ => return Err("unknown command".into()),
     }
     Ok(())

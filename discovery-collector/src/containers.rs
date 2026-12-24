@@ -1,6 +1,13 @@
-use crate::*;
+use crate::{Budget, FieldBudget, bounded_json, identity};
+use milvago_discovery_engine::{
+    Entity, EntityDisplay, EntityKind, Field, MAX_ENTITIES, MAX_FACTS, Relation, RelationKind,
+    Snapshot, Source, identifier,
+};
 use serde_json::Value;
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, SocketAddr},
+};
 
 #[derive(Clone, Debug)]
 pub struct PublishedPort {
@@ -35,6 +42,87 @@ pub fn repository(image: &str) -> Option<String> {
         format!("{prefix}/{last}")
     };
     Some(result)
+}
+
+fn container_fields(row: &Value) -> BTreeMap<Field, Vec<String>> {
+    let mut fields = BTreeMap::new();
+    if let Some(image) = string(row, "Image", 512).and_then(|i| repository(&i)) {
+        fields.insert(Field::ImageRepository, vec![image]);
+    }
+    if let Some(digest) = string(row, "ImageID", 128) {
+        if digest.starts_with("sha256:")
+            && digest.len() == 71
+            && digest[7..].bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            fields.insert(Field::ImageDigest, vec![digest]);
+        }
+    }
+    if let Some(names) = row.get("Names").and_then(Value::as_array) {
+        let names: Vec<_> = names
+            .iter()
+            .take(16)
+            .filter_map(Value::as_str)
+            .filter(|n| n.len() <= 160 && !n.chars().any(char::is_control))
+            .map(|n| n.trim_start_matches('/').to_string())
+            .collect();
+        fields.insert(Field::ContainerName, names);
+    }
+    if let Some(state) = string(row, "State", 32) {
+        fields.insert(Field::ContainerState, vec![state]);
+    }
+    // Labels may contain secrets; only keys are projected, never arbitrary values.
+    if let Some(labels) = row.get("Labels").and_then(Value::as_object) {
+        let keys: Vec<_> = labels
+            .keys()
+            .take(64)
+            .filter(|k| k.len() <= 160 && !k.chars().any(char::is_control))
+            .cloned()
+            .collect();
+        fields.insert(Field::Label, keys);
+    }
+    fields
+}
+
+// Appends the TCP publications of one listed container, bounded across the whole list.
+fn published_ports(
+    row: &Value,
+    entity: &str,
+    ports: &mut Vec<PublishedPort>,
+) -> Result<(), &'static str> {
+    let Some(published) = row.get("Ports").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    if published.len() > 128 {
+        return Err("port_limit");
+    }
+    for port in published {
+        if port.get("Type").and_then(Value::as_str) != Some("tcp") {
+            continue;
+        }
+        let Some(public) = port
+            .get("PublicPort")
+            .and_then(Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|p| *p > 0)
+        else {
+            continue;
+        };
+        let Some(ip) = port
+            .get("IP")
+            .and_then(Value::as_str)
+            .and_then(|v| v.parse::<IpAddr>().ok())
+        else {
+            continue;
+        };
+        if ports.len() >= 2048 {
+            return Err("port_limit");
+        }
+        ports.push(PublishedPort {
+            entity_id: entity.into(),
+            address: SocketAddr::new(ip, public),
+        });
+    }
+    Ok(())
 }
 
 // Listing APIs exclude environment variables, mounts and authentication material returned by inspect.
@@ -82,41 +170,7 @@ pub fn docker_list(
             .filter(|v| v.len() >= 12 && v.bytes().all(|b| b.is_ascii_hexdigit()))
             .ok_or("invalid_container_id")?;
         let entity = identity("container", &[runtime, &id]);
-        let mut fields = BTreeMap::new();
-        if let Some(image) = string(row, "Image", 512).and_then(|i| repository(&i)) {
-            fields.insert(Field::ImageRepository, vec![image]);
-        }
-        if let Some(digest) = string(row, "ImageID", 128) {
-            if digest.starts_with("sha256:")
-                && digest.len() == 71
-                && digest[7..].bytes().all(|c| c.is_ascii_hexdigit())
-            {
-                fields.insert(Field::ImageDigest, vec![digest]);
-            }
-        }
-        if let Some(names) = row.get("Names").and_then(Value::as_array) {
-            let names: Vec<_> = names
-                .iter()
-                .take(16)
-                .filter_map(Value::as_str)
-                .filter(|n| n.len() <= 160 && !n.chars().any(char::is_control))
-                .map(|n| n.trim_start_matches('/').to_string())
-                .collect();
-            fields.insert(Field::ContainerName, names);
-        }
-        if let Some(state) = string(row, "State", 32) {
-            fields.insert(Field::ContainerState, vec![state]);
-        }
-        // Labels may contain secrets; only keys are projected, never arbitrary values.
-        if let Some(labels) = row.get("Labels").and_then(Value::as_object) {
-            let keys: Vec<_> = labels
-                .keys()
-                .take(64)
-                .filter(|k| k.len() <= 160 && !k.chars().any(char::is_control))
-                .cloned()
-                .collect();
-            fields.insert(Field::Label, keys);
-        }
+        let fields = container_fields(row);
         snapshot.entities.push(Entity {
             display: Some(EntityDisplay {
                 name: fields
@@ -142,38 +196,7 @@ pub fn docker_list(
         if !field_budget.insert(snapshot, &entity, Source::ContainerMetadata, fields) {
             return Err("fact_limit");
         }
-        if let Some(published) = row.get("Ports").and_then(Value::as_array) {
-            if published.len() > 128 {
-                return Err("port_limit");
-            }
-            for port in published {
-                if port.get("Type").and_then(Value::as_str) != Some("tcp") {
-                    continue;
-                }
-                let Some(public) = port
-                    .get("PublicPort")
-                    .and_then(Value::as_u64)
-                    .and_then(|p| u16::try_from(p).ok())
-                    .filter(|p| *p > 0)
-                else {
-                    continue;
-                };
-                let Some(ip) = port
-                    .get("IP")
-                    .and_then(Value::as_str)
-                    .and_then(|v| v.parse::<IpAddr>().ok())
-                else {
-                    continue;
-                };
-                if ports.len() >= 2048 {
-                    return Err("port_limit");
-                }
-                ports.push(PublishedPort {
-                    entity_id: entity.clone(),
-                    address: SocketAddr::new(ip, public),
-                });
-            }
-        }
+        published_ports(row, &entity, &mut ports)?;
     }
     Ok(ports)
 }
@@ -221,6 +244,33 @@ pub(crate) fn docker_top_pids(bytes: &[u8], podman: bool) -> Result<Vec<u32>, &'
     Ok(output.into_iter().collect())
 }
 
+// Indexes of the PID, start time and command columns, whose titles vary between engines.
+fn top_columns(titles: &[Value]) -> Result<(usize, usize, usize), &'static str> {
+    let pid = titles
+        .iter()
+        .position(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("PID")))
+        .ok_or("missing_process_identity")?;
+    let start = titles
+        .iter()
+        .position(|v| {
+            v.as_str().is_some_and(|s| {
+                s.eq_ignore_ascii_case("LSTART") || s.eq_ignore_ascii_case("STARTED")
+            })
+        })
+        .ok_or("missing_process_identity")?;
+    let command = titles
+        .iter()
+        .position(|v| {
+            v.as_str().is_some_and(|s| {
+                s.eq_ignore_ascii_case("COMMAND")
+                    || s.eq_ignore_ascii_case("CMD")
+                    || s.eq_ignore_ascii_case("ARGS")
+            })
+        })
+        .ok_or("invalid_response")?;
+    Ok((pid, start, command))
+}
+
 pub fn docker_top(
     snapshot: &mut Snapshot,
     runtime: &str,
@@ -252,28 +302,7 @@ pub fn docker_top(
     if rows.len() > 1024 || titles.len() > 32 {
         return Err("process_limit");
     }
-    let pid = titles
-        .iter()
-        .position(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("PID")))
-        .ok_or("missing_process_identity")?;
-    let start = titles
-        .iter()
-        .position(|v| {
-            v.as_str().is_some_and(|s| {
-                s.eq_ignore_ascii_case("LSTART") || s.eq_ignore_ascii_case("STARTED")
-            })
-        })
-        .ok_or("missing_process_identity")?;
-    let command = titles
-        .iter()
-        .position(|v| {
-            v.as_str().is_some_and(|s| {
-                s.eq_ignore_ascii_case("COMMAND")
-                    || s.eq_ignore_ascii_case("CMD")
-                    || s.eq_ignore_ascii_case("ARGS")
-            })
-        })
-        .ok_or("invalid_response")?;
+    let (pid, start, command) = top_columns(titles)?;
     let mut projected = vec![];
     let mut seen = std::collections::BTreeSet::new();
     for row in rows {

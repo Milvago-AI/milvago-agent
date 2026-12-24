@@ -228,7 +228,7 @@ fn verify_cached(
         &Signature::from_slice(&STANDARD.decode(&envelope.signature)?)?,
     )?;
     let p: ShadowPolicy = serde_json::from_slice(&bytes)?;
-    if !matches!(p.version, 2 | 3 | 4)
+    if !matches!(p.version, 2..=4)
         || p.revision < minimum
         || (!allow_expired && p.expires_at <= now)
         || p.issued_at > now + time::Duration::seconds(60)
@@ -415,27 +415,97 @@ where
     before.into_iter().filter(|id| !remaining.contains(id)).collect()
 }
 
-fn network_pass(home: &std::path::Path, policy: bool, legacy: bool, cooldown: time::Duration) -> Result<usize> {
-    let mut snapshot = {
-        let store = crate::Store::open(home)?;
-        let mut state = store.load()?;
-        let last = if policy { state.shadow_synced_at } else { state.shadow_flushed_at };
-        let now = Timestamp::now();
-        // A date ahead of the clock (a clock that jumped forward and back) is no reason to wait.
-        if last.is_some_and(|last| last <= now && now - last < cooldown) {
-            if policy && !state.shadow_online {
-                return Err("synchronization deferred after failed network attempt".into());
-            }
-            if policy && !legacy { cached(&state)?; }
-            if policy && legacy { crate::cached_policy(&state)?; }
-            return Ok(0);
+/// The state one network attempt works on, with the attempt already recorded; `None` when
+/// the previous one is recent enough. The store closes here: HTTP runs without its lock.
+fn reserve_attempt(home: &std::path::Path, policy: bool, legacy: bool, cooldown: time::Duration) -> Result<Option<State>> {
+    let store = crate::Store::open(home)?;
+    let mut state = store.load()?;
+    let last = if policy { state.shadow_synced_at } else { state.shadow_flushed_at };
+    let now = Timestamp::now();
+    // A date ahead of the clock (a clock that jumped forward and back) is no reason to wait.
+    if last.is_some_and(|last| last <= now && now - last < cooldown) {
+        if policy && !state.shadow_online {
+            return Err("synchronization deferred after failed network attempt".into());
         }
-        // Reserve the attempt before releasing the lock, including failed calls.
-        if policy { state.shadow_synced_at = Some(now); }
-        else { state.shadow_flushed_at = Some(now); }
-        discard_unpermitted(&mut state);
-        store.save(&state)?;
-        state
+        if policy && !legacy { cached(&state)?; }
+        if policy && legacy { crate::cached_policy(&state)?; }
+        return Ok(None);
+    }
+    // Reserve the attempt before releasing the lock, including failed calls.
+    if policy { state.shadow_synced_at = Some(now); }
+    else { state.shadow_flushed_at = Some(now); }
+    discard_unpermitted(&mut state);
+    store.save(&state)?;
+    Ok(Some(state))
+}
+
+/// A normal successful delivery carries no fresh policy authority. Only a policy
+/// fetch (including a 409 repair fetch) may replace it.
+fn adopt_policy(current: &mut State, snapshot: &mut State, policy: bool, legacy: bool, policy_attempt: Option<Timestamp>) {
+    if (!legacy && policy) || snapshot.shadow_synced_at != policy_attempt {
+        if snapshot.shadow_revision >= current.shadow_revision {
+            current.shadow_revision = snapshot.shadow_revision;
+            current.shadow_policy = snapshot.shadow_policy.take();
+            #[cfg(feature="hybrid-channel")]
+            if let (Some(to),Some(from))=(&mut current.hybrid,&mut snapshot.hybrid) {
+                to.merge_policy(from);
+            }
+        }
+    }
+    if legacy && policy && snapshot.max_revision >= current.max_revision {
+        current.max_revision = snapshot.max_revision;
+        current.policy = snapshot.policy.take();
+        #[cfg(feature="hybrid-channel")]
+        if let (Some(to),Some(from))=(&mut current.hybrid,&mut snapshot.hybrid) {
+            to.legacy_proof=from.legacy_proof.take();
+        }
+    }
+    if policy || snapshot.shadow_synced_at != policy_attempt {
+        current.shadow_online = snapshot.shadow_online;
+        current.shadow_synced_at = snapshot.shadow_synced_at;
+    }
+}
+
+/// Retires what the server acknowledged and carries over what the browser added meanwhile.
+fn settle_deliveries(current: &mut State, snapshot: &State, receipt: &DeliveryReceipt, before: Vec<Uuid>,
+    before_legacy: Vec<Uuid>, generation: u64) -> Result<()> {
+    let removed = removed_ids(before, snapshot.shadow_queue.iter().map(|event| event.id));
+    let rejected: Vec<_> = snapshot
+        .rejected_events
+        .iter()
+        .filter(|event| removed.contains(&event.id))
+        .map(|event| (event.id, event.reason.clone()))
+        .collect();
+    quarantine_reasons(current, &rejected);
+    // A browser may have completed an event in place while HTTP was in flight.
+    // Only acknowledged events can move new metadata to the completion queue.
+    let mut late = Vec::new();
+    current.shadow_queue.retain(|event| {
+        if !removed.contains(&event.id) {
+            return true;
+        }
+        if let Some(fields) = receipt.events.get(&event.id) {
+            late.extend(fields.added(event));
+        }
+        false
+    });
+    crate::browser_queue_quota::prune(current);
+    // A concurrent writer may have filled another field for the same event.
+    // Only retire the exact version sent. A later pass can fill the new field.
+    current.shadow_completions.retain(|c| receipt.completions.get(&c.id) != Some(c));
+    if current.authorization_generation == generation {
+        for completion in late {
+            complete(current, completion)?;
+        }
+    }
+    let removed_legacy = removed_ids(before_legacy, snapshot.queue.iter().map(|event| event.id));
+    current.queue.retain(|event| !removed_legacy.contains(&event.id));
+    Ok(())
+}
+
+fn network_pass(home: &std::path::Path, policy: bool, legacy: bool, cooldown: time::Duration) -> Result<usize> {
+    let Some(mut snapshot) = reserve_attempt(home, policy, legacy, cooldown)? else {
+        return Ok(0);
     };
     let policy_attempt = snapshot.shadow_synced_at;
     let generation = snapshot.authorization_generation;
@@ -464,62 +534,9 @@ fn network_pass(home: &std::path::Path, policy: bool, legacy: bool, cooldown: ti
         revoke_authorization(&mut current);
     } else if current.authorization_generation == generation
         && current.shadow_synced_at == policy_attempt {
-        // A normal successful delivery carries no fresh policy authority.
-        // Only a policy fetch (including a 409 repair fetch) may replace it.
-        if (!legacy && policy) || snapshot.shadow_synced_at != policy_attempt {
-            if snapshot.shadow_revision >= current.shadow_revision {
-                current.shadow_revision = snapshot.shadow_revision;
-                current.shadow_policy = snapshot.shadow_policy.take();
-                #[cfg(feature="hybrid-channel")]
-                if let (Some(to),Some(from))=(&mut current.hybrid,&mut snapshot.hybrid) {
-                    to.merge_policy(from);
-                }
-            }
-        }
-        if legacy && policy && snapshot.max_revision >= current.max_revision {
-            current.max_revision = snapshot.max_revision;
-            current.policy = snapshot.policy.take();
-            #[cfg(feature="hybrid-channel")]
-            if let (Some(to),Some(from))=(&mut current.hybrid,&mut snapshot.hybrid) {
-                to.legacy_proof=from.legacy_proof.take();
-            }
-        }
-        if policy || snapshot.shadow_synced_at != policy_attempt {
-            current.shadow_online = snapshot.shadow_online;
-            current.shadow_synced_at = snapshot.shadow_synced_at;
-        }
+        adopt_policy(&mut current, &mut snapshot, policy, legacy, policy_attempt);
     }
-    let removed = removed_ids(before, snapshot.shadow_queue.iter().map(|event| event.id));
-    let rejected: Vec<_> = snapshot
-        .rejected_events
-        .iter()
-        .filter(|event| removed.contains(&event.id))
-        .map(|event| (event.id, event.reason.clone()))
-        .collect();
-    quarantine_reasons(&mut current, &rejected);
-    // A browser may have completed an event in place while HTTP was in flight.
-    // Only acknowledged events can move new metadata to the completion queue.
-    let mut late = Vec::new();
-    current.shadow_queue.retain(|event| {
-        if !removed.contains(&event.id) {
-            return true;
-        }
-        if let Some(fields) = receipt.events.get(&event.id) {
-            late.extend(fields.added(event));
-        }
-        false
-    });
-    crate::browser_queue_quota::prune(&mut current);
-    // A concurrent writer may have filled another field for the same event.
-    // Only retire the exact version sent. A later pass can fill the new field.
-    current.shadow_completions.retain(|c| receipt.completions.get(&c.id) != Some(c));
-    if current.authorization_generation == generation {
-        for completion in late {
-            complete(&mut current, completion)?;
-        }
-    }
-    let removed_legacy = removed_ids(before_legacy, snapshot.queue.iter().map(|event| event.id));
-    current.queue.retain(|event| !removed_legacy.contains(&event.id));
+    settle_deliveries(&mut current, &snapshot, &receipt, before, before_legacy, generation)?;
     discard_unpermitted(&mut current);
     store.save(&current)?;
     #[cfg(all(feature="portable-proxy",any(windows,target_os="macos",target_os="linux")))]
@@ -905,6 +922,101 @@ fn stored_browser_response(p:&ShadowPolicy,text:&str,provider:&str)->Result<Opti
     }
     inspect(p,text,provider,false).map(Some)
 }
+/// File names travel only while the signed policy asks for them, and only with a
+/// request. The page proposes; the policy decides.
+fn file_names_refused(p: &ShadowPolicy, event: &ShadowEvent) -> bool {
+    !event.files.is_empty()
+        && (event.kind != "prompt"
+            || !p.config["collection"]["store_file_names"]
+                .as_bool()
+                .unwrap_or(false)
+            || event.files.len() > 20
+            || event
+                .files
+                .iter()
+                .any(|name| name.is_empty() || name.len() > 200 || name.chars().any(char::is_control)))
+}
+/// Whether a presence record carries the reached host and nothing else.
+fn bare_presence(event: &ShadowEvent) -> bool {
+    // "blocked": the visit an Enterprise platform block stopped, still reported.
+    !(event.kind != "navigation"
+        || !matches!(event.action.as_str(), "observed" | "blocked")
+        || event.characters != 0
+        || !crate::domain_ok(&event.provider)
+        || event.provider.len() > 253
+        || event.url.as_deref().is_some_and(|u| !u.is_empty())
+        || event.conversation_id.is_some()
+        || event.correlation_id.is_some()
+        || event.model.is_some()
+        || event.effort.is_some()
+        || event.session.is_some()
+        || event.platform_id.is_some()
+        || event.decision_reason.is_some()
+        || event.prompt.is_some()
+        || event.response.is_some()
+        || !event.files.is_empty()
+        || !event.labels.is_empty()
+    )
+}
+/// Whether the decision metadata contradicts the event that carries it.
+fn decision_mismatch(event: &ShadowEvent) -> bool {
+    event.platform_id.as_deref().is_some_and(|platform| crate::model_access::browser_platform(&event.provider) != Some(platform))
+        || event.decision_reason.as_deref().is_some_and(|reason| match reason {
+            "model_denied" | "model_unknown" | "control_unavailable" => event.action != "blocked" || event.kind != "prompt" || event.platform_id.is_none(),
+            // Not a model decision: each reason only on the event it explains.
+            "service_blocked" => event.kind != "navigation" || event.action != "blocked",
+            "service_redirected" => event.kind != "navigation" || event.action != "redirected",
+            "upload_blocked" | "keyword" => event.kind != "prompt" || event.action != "blocked",
+            _ => true,
+        })
+}
+/// The event-label vocabulary, enforced at this edge. The browser extension enforces
+/// the same eleven values in `endpoint/extension/detection-runtime.js`, and the two
+/// must stay in step: a label one side emits and the other refuses is an event lost
+/// on one path and kept on the other.
+///
+/// The server's `classificationTypes` (server/internal/app/shadow_settings.go) is a
+/// DIFFERENT list and is deliberately shorter: it maps a label to a sensitivity, and
+/// "custom" -- the label of an administrator's own rule -- has no fixed sensitivity,
+/// so it belongs here and not there.
+fn event_label(label: &str) -> bool {
+    matches!(
+        label,
+        "email"
+            | "phone"
+            | "iban"
+            | "card"
+            | "social_id"
+            | "ip"
+            | "source_code"
+            | "medical"
+            | "keyword"
+            | "ssn_us"
+            | "custom"
+    )
+}
+/// Masks what the event keeps and records the labels found in it.
+fn inspect_content(p: &ShadowPolicy, event: &mut ShadowEvent) -> Result<()> {
+    if let Some(text) = &mut event.prompt {
+        let checked = inspect(p, text, &event.provider, false)?;
+        text.zeroize();
+        *text = checked.text;
+        event.labels.extend(checked.labels);
+    }
+    if let Some(text) = &mut event.response {
+        if let Some(checked) = stored_browser_response(p, text, &event.provider)? {
+            text.zeroize();
+            *text = checked.text;
+            event.labels.extend(checked.labels);
+        }
+    }
+    event.labels.sort();
+    event.labels.dedup();
+    if event.labels.len() > 16 || event.labels.iter().any(|s| s.len() > 40) {
+        return Err("event labels rejected".into());
+    }
+    Ok(())
+}
 pub(crate) fn browser_event(p: &ShadowPolicy, catalog_revision: u64, mut input: Value) -> Result<ShadowEvent> {
     if !p.config["collection"]["enabled"].as_bool().unwrap_or(false) { return Err("collection is disabled".into()); }
     let object = input.as_object_mut().ok_or("event must be an object")?;
@@ -941,25 +1053,7 @@ pub(crate) fn browser_event(p: &ShadowPolicy, catalog_revision: u64, mut input: 
     // the server's decision, against the signed catalogue it holds -- a record naming
     // anything else is reduced there, not trusted from here.
     if event.detector.as_deref() == Some("presence") {
-        // "blocked": the visit an Enterprise platform block stopped, still reported.
-        if event.kind != "navigation"
-            || !matches!(event.action.as_str(), "observed" | "blocked")
-            || event.characters != 0
-            || !crate::domain_ok(&event.provider)
-            || event.provider.len() > 253
-            || event.url.as_deref().is_some_and(|u| !u.is_empty())
-            || event.conversation_id.is_some()
-            || event.correlation_id.is_some()
-            || event.model.is_some()
-            || event.effort.is_some()
-            || event.session.is_some()
-            || event.platform_id.is_some()
-            || event.decision_reason.is_some()
-            || event.prompt.is_some()
-            || event.response.is_some()
-            || !event.files.is_empty()
-            || !event.labels.is_empty()
-        {
+        if !bare_presence(&event) {
             return Err("invalid presence record".into());
         }
     } else {
@@ -977,15 +1071,7 @@ pub(crate) fn browser_event(p: &ShadowPolicy, catalog_revision: u64, mut input: 
     // it, and refusing the field made every Community record blank. What stays out of
     // Community is the *decision* - `model-rules-community.js` carries no rule code
     // and the server strips `model_access` from its signed policy - not the fact.
-    if event.platform_id.as_deref().is_some_and(|platform| crate::model_access::browser_platform(&event.provider) != Some(platform))
-        || event.decision_reason.as_deref().is_some_and(|reason| match reason {
-            "model_denied" | "model_unknown" | "control_unavailable" => event.action != "blocked" || event.kind != "prompt" || event.platform_id.is_none(),
-            // Not a model decision: each reason only on the event it explains.
-            "service_blocked" => event.kind != "navigation" || event.action != "blocked",
-            "service_redirected" => event.kind != "navigation" || event.action != "redirected",
-            "upload_blocked" | "keyword" => event.kind != "prompt" || event.action != "blocked",
-            _ => true,
-        }) {
+    if decision_mismatch(&event) {
         return Err("invalid model decision metadata".into());
     }
     if [&event.model, &event.effort, &event.conversation_id, &event.correlation_id]
@@ -1004,68 +1090,15 @@ pub(crate) fn browser_event(p: &ShadowPolicy, catalog_revision: u64, mut input: 
     {
         return Err("content does not match event kind".into());
     }
-    // File names travel only while the signed policy asks for them, and only with a
-    // request. The page proposes; the policy decides.
-    if !event.files.is_empty()
-        && (event.kind != "prompt"
-            || !p.config["collection"]["store_file_names"]
-                .as_bool()
-                .unwrap_or(false)
-            || event.files.len() > 20
-            || event
-                .files
-                .iter()
-                .any(|name| name.is_empty() || name.len() > 200 || name.chars().any(|c| c.is_control())))
-    {
+    if file_names_refused(p, &event) {
         return Err("file names rejected".into());
     }
-    // The event-label vocabulary, enforced at this edge. The browser extension enforces
-    // the same eleven values in `endpoint/extension/detection-runtime.js`, and the two
-    // must stay in step: a label one side emits and the other refuses is an event lost
-    // on one path and kept on the other.
-    //
-    // The server's `classificationTypes` (server/internal/app/shadow_settings.go) is a
-    // DIFFERENT list and is deliberately shorter: it maps a label to a sensitivity, and
-    // "custom" -- the label of an administrator's own rule -- has no fixed sensitivity,
-    // so it belongs here and not there.
     if event.labels.len() > 16
-        || event.labels.iter().any(|label| {
-            !matches!(
-                label.as_str(),
-                "email"
-                    | "phone"
-                    | "iban"
-                    | "card"
-                    | "social_id"
-                    | "ip"
-                    | "source_code"
-                    | "medical"
-                    | "keyword"
-                    | "ssn_us"
-                    | "custom"
-            )
-        })
+        || event.labels.iter().any(|label| !event_label(label))
     {
         return Err("event labels rejected".into());
     }
-    if let Some(text) = &mut event.prompt {
-        let checked = inspect(&p, text, &event.provider, false)?;
-        text.zeroize();
-        *text = checked.text;
-        event.labels.extend(checked.labels);
-    }
-    if let Some(text) = &mut event.response {
-        if let Some(checked) = stored_browser_response(&p, text, &event.provider)? {
-            text.zeroize();
-            *text = checked.text;
-            event.labels.extend(checked.labels);
-        }
-    }
-    event.labels.sort();
-    event.labels.dedup();
-    if event.labels.len() > 16 || event.labels.iter().any(|s| s.len() > 40) {
-        return Err("event labels rejected".into());
-    }
+    inspect_content(p, &mut event)?;
     if !p.config["collection"]["store_content"]
         .as_bool()
         .unwrap_or(false)

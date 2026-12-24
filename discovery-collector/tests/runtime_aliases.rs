@@ -4,7 +4,7 @@ use milvago_discovery_collector::{Budget, docker, empty};
 use milvago_discovery_engine::{Catalog, CoverageStatus, Engine, EntityKind, State};
 use std::{
     io::{Read, Write},
-    os::unix::net::UnixListener,
+    os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -13,6 +13,52 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+// One HTTP exchange of the fixture daemon.
+fn answer(
+    mut stream: UnixStream,
+    cancel: Option<&AtomicBool>,
+    requests: &AtomicUsize,
+    top_denied: bool,
+) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let mut input = vec![];
+    while !input.ends_with(b"\r\n\r\n") {
+        assert!(input.len() < 8192);
+        let mut byte = [0];
+        stream.read_exact(&mut byte).unwrap();
+        input.push(byte[0]);
+    }
+    requests.fetch_add(1, Ordering::AcqRel);
+    if let Some(cancel) = cancel {
+        cancel.store(true, Ordering::Release);
+        // Cancellation can close the client before any response is written.
+        // End this fixture connection without racing a write against that close.
+        return;
+    }
+    let line = std::str::from_utf8(&input).unwrap().lines().next().unwrap();
+    let body = if line.starts_with("GET /info ") {
+        if top_denied { serde_json::json!({"ID":"same-claimed-id","BuildahVersion":"fixture","DockerRootDir":"/fixture/rootless","Rootless":true}) }
+        else { serde_json::json!({"ID":"same-claimed-id"}) }
+    } else if line.starts_with("GET /containers/json?all=1 ") {
+        serde_json::json!([{"Id":"0123456789abcdef","Names":["/fixture"],"Image":if top_denied {"ghcr.io/openclaw/openclaw:fixture"}else{"alpine:fixture"},"State":"running","Ports":[]}])
+    } else {
+        assert!(line.starts_with("GET /containers/0123456789abcdef/top?ps_args="));
+        if top_denied {serde_json::json!({"cause":"this container does not have a cgroup","message":"cannot run top on container as it did not create a cgroup","response":500})}
+        else {serde_json::json!({"Titles":["PID","STARTED","COMMAND"],"Processes":[["1","fixture-start","/usr/bin/openclaw PRIVATE_FIXTURE"]]})}
+    }.to_string();
+    let status = if top_denied && line.contains("/top?") {
+        "500 Internal Server Error"
+    } else {
+        "200 OK"
+    };
+    write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+}
 
 struct Fixture {
     root: PathBuf,
@@ -58,7 +104,7 @@ impl Fixture {
         self.servers.push(thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(12);
             while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
-                let (mut stream, _) = match listener.accept() {
+                let (stream, _) = match listener.accept() {
                     Ok(value) => value,
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));
@@ -66,35 +112,7 @@ impl Fixture {
                     }
                     Err(error) => panic!("fixture accept: {error}"),
                 };
-                stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-                stream.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
-                let mut input = vec![];
-                while !input.ends_with(b"\r\n\r\n") {
-                    assert!(input.len() < 8192);
-                    let mut byte = [0];
-                    stream.read_exact(&mut byte).unwrap();
-                    input.push(byte[0]);
-                }
-                requests.fetch_add(1, Ordering::AcqRel);
-                if let Some(cancel) = &cancel {
-                    cancel.store(true, Ordering::Release);
-                    // Cancellation can close the client before any response is written.
-                    // End this fixture connection without racing a write against that close.
-                    continue;
-                }
-                let line = std::str::from_utf8(&input).unwrap().lines().next().unwrap();
-                let body = if line.starts_with("GET /info ") {
-                    if top_denied { serde_json::json!({"ID":"same-claimed-id","BuildahVersion":"fixture","DockerRootDir":"/fixture/rootless","Rootless":true}) }
-                    else { serde_json::json!({"ID":"same-claimed-id"}) }
-                } else if line.starts_with("GET /containers/json?all=1 ") {
-                    serde_json::json!([{"Id":"0123456789abcdef","Names":["/fixture"],"Image":if top_denied {"ghcr.io/openclaw/openclaw:fixture"}else{"alpine:fixture"},"State":"running","Ports":[]}])
-                } else {
-                    assert!(line.starts_with("GET /containers/0123456789abcdef/top?ps_args="));
-                    if top_denied {serde_json::json!({"cause":"this container does not have a cgroup","message":"cannot run top on container as it did not create a cgroup","response":500})}
-                    else {serde_json::json!({"Titles":["PID","STARTED","COMMAND"],"Processes":[["1","fixture-start","/usr/bin/openclaw PRIVATE_FIXTURE"]]})}
-                }.to_string();
-                let status = if top_denied && line.contains("/top?") { "500 Internal Server Error" } else { "200 OK" };
-                write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+                answer(stream, cancel.as_deref(), &requests, top_denied);
             }
         }));
         socket

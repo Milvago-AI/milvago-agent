@@ -234,6 +234,56 @@ fn systemd_roundtrip(tap: &mut std::fs::File) {
     }
 }
 
+/// Answers neighbor discovery and the expected HTTP requests as a guest behind the TAP device.
+fn serve_guest(mut guest: std::fs::File, systemd: bool) {
+    let deadline = Instant::now() + Duration::from_secs(if systemd { 25 } else { 8 });
+    let mut remaining = if systemd { 2 } else { 1 };
+    let mut buffer = [0u8; 4096];
+    while Instant::now() < deadline {
+        let size = match guest.read(&mut buffer) {
+            Ok(size) => size,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            Err(error) => panic!("isolated TAP read: {error}"),
+        };
+        let frame = &buffer[..size];
+        if size < 54 || frame[12..14] != [0x86, 0xdd] {
+            continue;
+        }
+        if frame[20] == 58
+            && size >= 78
+            && frame[54] == 135
+            && frame[62..78] == "fd42:246::2".parse::<Ipv6Addr>().unwrap().octets()
+        {
+            guest.write_all(&advertisement(frame)).unwrap();
+            continue;
+        }
+        if frame[20] != 6 || size < 74 || frame[56..58] != PORT.to_be_bytes() {
+            continue;
+        }
+        let end = 54 + u16::from_be_bytes(frame[18..20].try_into().unwrap()) as usize;
+        let end = end.min(size);
+        let sequence = u32::from_be_bytes(frame[58..62].try_into().unwrap());
+        if frame[67] & 2 != 0 {
+            guest
+                .write_all(&tcp(frame, 0x12, 4000, sequence.wrapping_add(1), &[]))
+                .unwrap();
+            continue;
+        }
+        let start = 54 + (frame[66] >> 4) as usize * 4;
+        if start < end && frame[start..end].starts_with(b"GET / HTTP/1.1") {
+            guest.write_all(&tcp(frame,0x19,4001,sequence.wrapping_add((end-start) as u32),b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\nOllama is running")).unwrap();
+            remaining -= 1;
+            if remaining == 0 {
+                return;
+            }
+        }
+    }
+    panic!("isolated IPv6 guest did not receive HTTP");
+}
+
 #[test]
 #[ignore = "Requires isolated Linux NET_ADMIN/NET_RAW and TUN: --vm-network"]
 fn tap_http_ipv6_requires_current_interface_tuple_and_neighbor() {
@@ -354,55 +404,8 @@ fn tap_http_ipv6_requires_current_interface_tuple_and_neighbor() {
             assert_eq!(only_destination.communications[0].provider, "openai");
             drop(observer);
         }
-        let mut guest = tap.try_clone().unwrap();
-        let server = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(if systemd { 25 } else { 8 });
-            let mut remaining = if systemd { 2 } else { 1 };
-            let mut buffer = [0u8; 4096];
-            while Instant::now() < deadline {
-                let size = match guest.read(&mut buffer) {
-                    Ok(size) => size,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(1));
-                        continue;
-                    }
-                    Err(error) => panic!("isolated TAP read: {error}"),
-                };
-                let frame = &buffer[..size];
-                if size < 54 || frame[12..14] != [0x86, 0xdd] {
-                    continue;
-                }
-                if frame[20] == 58
-                    && size >= 78
-                    && frame[54] == 135
-                    && frame[62..78] == "fd42:246::2".parse::<Ipv6Addr>().unwrap().octets()
-                {
-                    guest.write_all(&advertisement(frame)).unwrap();
-                    continue;
-                }
-                if frame[20] != 6 || size < 74 || frame[56..58] != PORT.to_be_bytes() {
-                    continue;
-                }
-                let end = 54 + u16::from_be_bytes(frame[18..20].try_into().unwrap()) as usize;
-                let end = end.min(size);
-                let sequence = u32::from_be_bytes(frame[58..62].try_into().unwrap());
-                if frame[67] & 2 != 0 {
-                    guest
-                        .write_all(&tcp(frame, 0x12, 4000, sequence.wrapping_add(1), &[]))
-                        .unwrap();
-                    continue;
-                }
-                let start = 54 + (frame[66] >> 4) as usize * 4;
-                if start < end && frame[start..end].starts_with(b"GET / HTTP/1.1") {
-                    guest.write_all(&tcp(frame,0x19,4001,sequence.wrapping_add((end-start) as u32),b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\nOllama is running")).unwrap();
-                    remaining -= 1;
-                    if remaining == 0 {
-                        return;
-                    }
-                }
-            }
-            panic!("isolated IPv6 guest did not receive HTTP");
-        });
+        let guest = tap.try_clone().unwrap();
+        let server = thread::spawn(move || serve_guest(guest, systemd));
         if systemd {
             systemd_roundtrip(&mut tap);
             server.join().unwrap();
