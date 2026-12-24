@@ -9,6 +9,8 @@ ENROLL_TIMER='milvago-discovery-enroll.timer'
 UNITS=(SERVICE,ENROLL_SERVICE,ENROLL_TIMER)
 PROVISION='provision.json'
 LICENSES='licenses/discovery'
+CONFIG='etc/milvago-discovery'
+PROXY_STATE='var/lib/milvago-proxy'
 
 def open_component(parent,name,mode):
  """Open one path component, creating it unless mode is None; tell whether it was created."""
@@ -119,7 +121,7 @@ def endpoint_service(edition,portable):
 
 def publish_assets(root,target,binary,texts,notices,document,profile):
  """Publish the collector and its units; profile is None while no organization is configured."""
- config=root/'etc/milvago-discovery';edition=document['edition']
+ config=root/CONFIG;edition=document['edition']
  publish(target/'milvago-discovery-system',binary,0o755)
  os.close(directory(target/LICENSES,0o755))
  for name,text in notices.items():publish(target/LICENSES/name,text,0o644)
@@ -142,15 +144,15 @@ def publish_assets(root,target,binary,texts,notices,document,profile):
 
 def install(payload,provision,edition,uid,gid,portable=False,root=Path('/'),control=None):
  if os.geteuid()!=0 or edition not in ('community','commercial') or type(uid)is not int or type(gid)is not int or not 0<uid<2**32-1 or not 0<gid<2**32-1:raise ValueError('dedicated service account required')
- config=root/'etc/milvago-discovery';state=root/'var/lib/milvago-discovery';target=root/'opt/milvago-discovery'
+ config=root/CONFIG;state=root/'var/lib/milvago-discovery';target=root/'opt/milvago-discovery'
  profile,value=load_profile(provision,config,edition)
  binary,texts,notices=load_payload(payload,portable)
  for path,mode in [(config,0o700),(state,0o700),(target,0o755)]:os.close(directory(path,mode))
  installation=config/'installation.json'
  previous=read_installation(installation)
  old=existing_provision(config,previous,edition,value)
- os.close(directory(root/'var/lib/milvago-proxy',0o755))
- public=root/'var/lib/milvago-proxy'/edition
+ os.close(directory(root/PROXY_STATE,0o755))
+ public=root/PROXY_STATE/edition
  os.close(directory(public,0o755))
  home=root/('var/lib/milvago-browser' if edition=='community' else 'var/lib/milvago-commercial')
  # A legacy endpoint keeps its identity. An administrator can bind its UUID with
@@ -189,7 +191,7 @@ def enrollment_lock(root):
 
 def remove(edition,root=Path('/'),control=None):
  if os.geteuid()!=0 or edition not in ('community','commercial'):raise ValueError('root and a known edition required')
- config=root/'etc/milvago-discovery'
+ config=root/CONFIG
  try:owner=json.loads(read(config/'owned-files.json',16384,True))
  except FileNotFoundError:return []
  if owner.get('version')!=1 or owner.get('edition')!=edition or not isinstance(owner.get('files'),dict):raise ValueError('invalid discovery ownership record')
@@ -213,7 +215,7 @@ def remove_locked(edition,root,owner,control):
    finally:os.close(parent)
   except FileNotFoundError:pass
   except (OSError,ValueError):retained.append(name)
- public=root/'var/lib/milvago-proxy'/edition/'anchor.json'
+ public=root/PROXY_STATE/edition/'anchor.json'
  try:body=read(public,4096)
  except FileNotFoundError:body=None
  except (OSError,ValueError):body=None;retained.append(str(public.relative_to(root)))
