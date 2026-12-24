@@ -94,7 +94,7 @@ pub(crate) fn browser_policy(policy: &crate::shadow::ShadowPolicy) -> Value {
 /// A stale-message fence, never a peer identity or a transport authorization.
 /// Policy validity is checked separately on every operation; renewals do not
 /// rebind pending observations to another enrollment.
-fn safari_browser_context(state: &crate::State) -> Result<String> {
+pub(crate) fn safari_browser_context(state: &crate::State) -> Result<String> {
     use sha2::{Digest, Sha256};
     crate::shadow::cached(state)?;
     if state.credential.is_empty() || state.server_url.is_empty()
@@ -277,6 +277,13 @@ pub fn native_message(home: &std::path::Path, request: Value) -> Result<Value> {
             let (reply,changed)=crate::browser_broker::receive(&mut state,&request);
             if changed { store.save(&state)?; }
             reply
+        }
+        #[cfg(all(target_os = "macos", feature = "hybrid-channel", feature = "safari-page-control"))]
+        "safari_inspect" | "safari_submit" | "safari_confirm" | "safari_cancelled" if safari_context.is_some() => {
+            // The broker takes its own lock and checks this context again under it.
+            drop(state);
+            drop(store);
+            crate::browser_broker::macos::answer_safari(home, &request)
         }
         "broker_prepare_event" => prepare_event(&store, &mut state, &request),
         "event_complete" | "broker_complete" => complete_exchange(op, &store, &mut state, &request, safari_context.is_some()),
@@ -466,7 +473,13 @@ fn inspect_request_inner(policy: &crate::shadow::ShadowPolicy, request: &Value, 
             if request["check_model"] == true {
                 enterprise::check_model(policy, request, provider, _lease_authorized, &mut inspection)?;
             }
-    Ok(serde_json::to_value(inspection)?)
+    if request["restoration"].is_null() { return Ok(serde_json::to_value(inspection)?); }
+    let restoration = serde_json::from_value(request["restoration"].clone())?;
+    let masked = milvago_browser_engine::restoration::renumber(text, &mut inspection, &restoration, |value| crate::sha256_hex(value))
+        .map_err(std::io::Error::other)?;
+    let mut reply = serde_json::to_value(inspection)?;
+    if !masked.is_empty() { reply["masked"] = serde_json::to_value(masked)?; }
+    Ok(reply)
 }
 
 #[cfg(test)]

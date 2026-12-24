@@ -73,7 +73,10 @@ pub(super) fn safari(policy:&ShadowPolicy)->Result<Value>{
             if need.inspection {inspection_services.push(index);}
         }
     }
-    Ok(json!({"schema":1,"tool":"safari","request_custody":false,
+    let mut projection=json!({"schema":1,"tool":"safari","request_custody":false,
         "content_services":content_services,"dlp_services":dlp_services,
-        "dlp_inspection_services":inspection_services,"target_flags":targets}))
+        "dlp_inspection_services":inspection_services,"target_flags":targets});
+    // Only a build able to inspect for Safari may let the extension open a site.
+    if cfg!(all(feature="safari-page-control",feature="hybrid-channel")){projection["page_control"]=json!(true);}
+    Ok(projection)
 }

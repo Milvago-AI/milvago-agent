@@ -646,8 +646,8 @@ impl Authority {
         };
         let reply = match parsed.request.op.as_str() {
             "browser_policy" => match &grant.response {
-                Some(r) => json!({"ok":true,"policy":r["policy"],"online":r["online"]}),
-                None => json!({"ok":true,"policy":crate::native::browser_policy(&grant.policy),"online":false}),
+                Some(r) => json!({"ok":true,"policy":r["policy"],"online":r["online"],"restoration":true}),
+                None => json!({"ok":true,"policy":crate::native::browser_policy(&grant.policy),"online":false,"restoration":true}),
             },
             // Common policy/clock/revocation checks and queue maintenance above
             // still apply. This lookup itself performs no admission or inspection.

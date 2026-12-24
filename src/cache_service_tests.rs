@@ -630,6 +630,44 @@ fn generated_numbered_masks_are_reused_only_with_exact_privileged_custody() {
 }
 
 #[test]
+fn restoration_returns_values_to_the_draft_alone_and_numbers_the_whole_conversation() {
+    let (mut authority,mut response,mut policy,boot)=memory_dlp_authority();
+    policy.config["dlp"]["detectors"]=json!([{"id":"digits","name":"Digits","definition":{"kind":"regex","pattern":"[0-9]{4}","ignore_case":false}}]);
+    policy.config["dlp"]["rules"][0]["condition"]=json!({"op":"matches","field":"prompt","detector":"digits","minimum":1});
+    policy.config["dlp"]["rules"][0]["consequence"]=json!({"action":"mask","detector":"digits","label":"CODE"});
+    response["policy"]=crate::native::browser_policy(&policy);
+    let mut exchange=|request:&Value|dlp_exchange(&response,&policy,request);
+    let owner="S-1-5-21-1-2-3-1001";
+    let (_,plain)=authority.answer_direct_with(&draft("browser_inspect","code 7731",owner),&mut exchange,&boot,400).unwrap();
+    assert!(plain.get("masked").is_none(),"only a draft that asks receives values");
+    let mut ask=draft("browser_inspect","code 7731 then 8842",owner);
+    ask.request.restoration=Some(json!({"known":[["[CODE]",crate::sha256_hex("7731")]],"from":0}));
+    let (_,checked)=authority.answer_direct_with(&ask,&mut exchange,&boot,401).unwrap();
+    assert_eq!(checked["text"],"code [CODE] then [CODE2]");
+    assert_eq!(checked["masked"],json!([{"token":"[CODE]","value":"7731"},{"token":"[CODE2]","value":"8842"}]));
+    let (_,sent)=authority.answer_direct_with(&draft("browser_submit","code [CODE] then [CODE2]",owner),&mut exchange,&boot,402).unwrap();
+    assert_eq!(sent["action"],"observe");assert!(sent.get("masked").is_none());
+    let kept=serde_json::to_string(&authority.stored.queue.pending[0].event).unwrap();
+    assert!(!kept.contains("7731")&&!kept.contains("8842"),"no value is recorded: {kept}");
+    ask.request.restoration=Some(json!({"known":[["CODE","x"]],"from":0}));
+    assert!(authority.answer_direct_with(&ask,&mut exchange,&boot,403).is_err());
+}
+
+#[test]
+fn restoration_is_refused_outside_a_draft_inspection() {
+    let request=|op:&str,extra:Value|{
+        let mut body=json!({"protocol":broker::PROTOCOL,"op":op,"challenge":STANDARD.encode([13u8;32]),"tool":"chrome","provider":"chatgpt.com",
+            "text":"synthetic","upload":false,"restoration":{"known":[]}});
+        for (key,value) in extra.as_object().unwrap() {body[key]=value.clone();}
+        broker::parse(&json!({"protocol":broker::PROTOCOL,"op":"browser_request","caller":{"user":"synthetic-user","sid":"S-1-5-21-1-2-3-1001"},
+            "body":STANDARD.encode(serde_json::to_vec(&body).unwrap())}))
+    };
+    assert!(request("browser_inspect",json!({})).is_ok());
+    assert!(request("browser_inspect",json!({"observation":true})).is_err());
+    assert!(request("browser_submit",json!({"delivery_id":uuid::Uuid::new_v4().to_string(),"event":{"tool":"chrome"}})).is_err());
+}
+
+#[test]
 fn dlp_confirmation_is_required_single_use_context_bound_and_independent_of_journaling(){
  for journal in [false,true] {
  let (mut authority,mut response,mut policy,boot)=memory_dlp_authority();

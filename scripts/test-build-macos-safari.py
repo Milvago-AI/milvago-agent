@@ -133,7 +133,7 @@ class SafariBuilder(unittest.TestCase):
         self.assertEqual(result.returncode,0,result.stderr);self.assertEqual(json.loads(result.stdout)['status'],'unsigned_safari_extension_phase_built')
         if os.environ.get('SAFARI_EXPORT_ROOT'):
             with b.root_directory(os.environ['SAFARI_EXPORT_ROOT'])as output:carriers={name:b.read_file(output,name,worker.ARTIFACT_LIMIT)for name in ('agent.bin','resources.json')}
-            self.assertEqual(len(json.loads(carriers['resources.json'])['files']),31)
+            self.assertEqual(len(json.loads(carriers['resources.json'])['files']),33)
             print('FIXTURE_CARRIERS:'+json.dumps({'files':{name:{'bytes':len(raw),'sha256':b.sha(raw)}for name,raw in carriers.items()},'candidate_files':32,'source_provenance_verified':False}))
 
 

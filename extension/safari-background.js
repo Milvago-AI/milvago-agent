@@ -1,6 +1,7 @@
 import {safariTransport} from './safari-transport.js';
 import {safariPolicyState} from './safari-policy.js';
 import {safariDocuments} from './safari-documents.js';
+import {safariControl} from './safari-control-background.js';
 import {detectionRuntime} from './detection-runtime.js';
 import {eventForPolicy,networkRules,trustedProvider} from './policy.js';
 import {apiHosts,ruleFor,hostOf,networkPlatform} from './model-access.js';
@@ -12,9 +13,22 @@ const object=value=>!!value&&typeof value==='object'&&!Array.isArray(value);
 const refused=()=>new Error('Safari browser operation unavailable');
 const fields=(value,allowed)=>object(value)&&Object.keys(value).every(key=>allowed.includes(key));
 const domain=value=>typeof value==='string'&&value.length<=253&&value.includes('.')&&value.split('.').every(label=>label.length>=1&&label.length<=63&&!/[^a-z0-9-]/.test(label)&&label[0]!=='-'&&!label.endsWith('-'));
-function guardedDomains(snapshot){
+// Sites kept open under control, their sends held in the page. Only where the Agent was
+// built for it, and never where a rule needs what the page guard cannot establish.
+function pageDomains(snapshot){
+ const config=snapshot.policy.config,open=new Set();if(config.browser_control?.page_control!==true){return open;}
+ for(const target of snapshot.requirements){
+  const service=config.services[target.service],host=service.domains[target.domain];
+  if((target.control||target.legacy)&&target.broker_supported&&!ruleFor(snapshot.policy,service.id)&&!['block','redirect'].includes(service.mode)
+   &&!Object.hasOwn(apiHosts,host)&&globalThis.MilvagoAdapters.resolve('https://'+host+'/')){open.add(host);}
+ }
+ return open;
+}
+function guardedDomains(snapshot,pages=pageDomains(snapshot)){
  const selected=new Set();
- for(const target of snapshot.requirements){if(target.control||target.legacy){selected.add(snapshot.policy.config.services[target.service].domains[target.domain]);}}
+ for(const target of snapshot.requirements){if(target.control||target.legacy){const host=snapshot.policy.config.services[target.service].domains[target.domain];if(!pages.has(host)){selected.add(host);}}}
+ // Another site calling a provider's API directly runs no page guard.
+ if(pages.size){for(const host of Object.keys(apiHosts)){selected.add(host);}}
  for(const service of snapshot.policy.config.services){if(service.enabled&&ruleFor(snapshot.policy,service.id)){for(const host of service.domains){selected.add(host);}}}
  if([...selected].some(host=>!domain(host))){throw refused();}
  return [...selected];
@@ -125,8 +139,9 @@ function safariNetworkRules(api,policy,guarded){
 }
 function contentPolicy(policy){return {version:policy.version,revision:policy.revision,expires_at:policy.expires_at,
  config:{collection:structuredClone(policy.config.collection),services:structuredClone(policy.config.services)}};}
-// This entry uses only the Safari native appex. It cannot create an inspection,
-// broker approval or an applied control report from a DOM observation.
+const PAGE_GUARD='milvago-safari-page-guard';
+// This entry uses only the Safari native appex. Page control never becomes an applied
+// control report: the page's own world is not a request custody.
 export function startSafariBackground(api){
  const native=safariTransport(api),cache=safariPolicyState(native);
  let published=null,refreshing=null,pending=0,detecting=null,statusRunning=null,nextStatus=null;
@@ -169,6 +184,26 @@ export function startSafariBackground(api){
   guard();return native.request(message,guard);
  }
  const detection=detectionRuntime(api,detectionRequest,'safari',policy,async()=>{await ensure();return policy();},undefined,authorityReader);
+ const control=safariControl(api,native,detection);
+ // The guard is registered before the rules that open its sites are installed.
+ let armed='';
+ async function armPages(pages){
+  const key=[...pages].sort((a,b)=>a.localeCompare(b)).join('|');if(key===armed){return new Set();}
+  const ids=(await api.scripting.getRegisteredContentScripts()).filter(script=>script.id===PAGE_GUARD).map(script=>script.id);
+  if(ids.length){await api.scripting.unregisterContentScripts({ids});}
+  if(pages.size){
+   await api.scripting.registerContentScripts([{id:PAGE_GUARD,matches:[...pages].map(host=>'https://'+host+'/*'),js:['safari-page-guard.js'],runAt:'document_start',allFrames:false,world:'MAIN',persistAcrossSessions:false}]);
+  }
+  armed=key;return pages;
+ }
+ // A document opened before its guard existed has unguarded sends: start it again.
+ async function reloadPages(pages){
+  if(!pages.size){return;}
+  for(const tab of await api.tabs.query({})){
+   let host;try{host=hostOf(new URL(tab.url));}catch{continue;}
+   if(pages.has(host)){await api.tabs.reload(tab.id);}
+  }
+ }
  async function install(previous,unique){
   const addRules=[...unique.values()].map((rule,index)=>({...rule,id:index+1}));
   await api.declarativeNetRequest.updateDynamicRules({removeRuleIds:[...new Set([...previous.map(rule=>rule.id),...addRules.map(rule=>rule.id)])],addRules});
@@ -343,15 +378,17 @@ export function startSafariBackground(api){
   const task=(async()=>{
    const candidateDomains=new Set(baseDomains);
    try{
-    const snapshot=await cache.refresh(),domains=guardedDomains(snapshot);
+    const snapshot=await cache.refresh(),pages=pageDomains(snapshot),domains=guardedDomains(snapshot,pages);
     for(const service of snapshot.policy.config.services){if(service.enabled){for(const host of service.domains){if(domain(host)){candidateDomains.add(host);}}}}
     const {rules,routes}=safariNetworkRules(api,snapshot.policy,domains);
     rules.push(...closedRules(domains));
+    const reload=await armPages(pages);
     const receipt=await replace(rules,{snapshot});await cache.requireCurrent(snapshot);
     if(dnrTicket!==receipt){throw refused();}
     knownDomains=candidateDomains;publishedRoutes=routes;published=snapshot;armDeadline(snapshot);
     platformRules=rules.filter(keptWhenSealed);
     void applyTabs(platformRules.length?snapshot.policy.config.blocked_platforms:null).catch(()=>{});
+    void reloadPages(reload).catch(()=>{});
     status(snapshot);observeLater();return snapshot;
    }catch{
     // A late refusal can follow a confirmed local seal. Do not report
@@ -392,15 +429,21 @@ export function startSafariBackground(api){
    if(!fields(message,['type'])||sender?.id!==api.runtime.id||sender.tab||typeof sender.url!=='string'||!sender.url.startsWith(api.runtime.getURL(''))){throw refused();}
    await refresh();return {ok:true};
   }
-  const shapes={'safari-policy':['type','binding'],'safari-catalog':['type','binding'],'safari-event':['type','binding','event','capture_id']};
+  const shapes={'safari-policy':['type','binding'],'safari-catalog':['type','binding'],'safari-event':['type','binding','event','capture_id'],'safari-control':['type','binding','message']};
   if(!Object.hasOwn(shapes,message.type)||!fields(message,shapes[message.type])||!trustedProvider(sender?.url)){throw refused();}
-  const snapshot=await ensure();
+  // A held request is decided on local state: a native round trip each would stall the page.
+  const snapshot=pageRequest(message)&&policy()?published:await ensure();
   if(message.type==='safari-policy'){
    const binding=await documents.bind(sender,snapshot,message.binding);await checkSnapshot(snapshot);
-   return {ok:true,binding,policy:contentPolicy(snapshot.policy),tool:'safari',request_custody:false};
+   const controlled=pageDomains(snapshot).has(hostOf(new URL(sender.url)));
+   return {ok:true,binding,policy:controlled?snapshot.policy:contentPolicy(snapshot.policy),tool:'safari',request_custody:false,...(controlled?{page_control:true}:{})};
   }
   await documents.requireBound(sender,message.binding,snapshot);checkDocumentSnapshot(snapshot);
   if(message.type==='safari-catalog'){await checkSnapshot(snapshot);return {ok:true,catalog:detection.catalog()};}
+  if(message.type==='safari-control'){
+   if(!pageDomains(snapshot).has(hostOf(new URL(sender.url)))){throw refused();}
+   return control.handle(message.message,sender,snapshot,()=>checkDocumentSnapshot(snapshot));
+  }
   if(!uuid(message.capture_id)||!snapshot.policy.config.collection.enabled){throw refused();}
   const input=eventInput(message.event,snapshot.policy);
   if(input.kind==='navigation'){
@@ -412,13 +455,22 @@ export function startSafariBackground(api){
   const result=await detection.dom(event,sender,{capture_id:message.capture_id},snapshot.authority);
   await documents.requireBound(sender,message.binding,snapshot);await checkSnapshot(snapshot);return result;
  }
+ const pageRequest=message=>message?.type==='safari-control'&&message.message?.type==='request';
+ // One at a time: the document fence admits few callers, and a page sends in bursts.
+ let requests=Promise.resolve(),asked=0;
+ function handleRequest(message,sender){
+  if(asked>=64){return Promise.resolve({ok:false,reason:'safari_browser_busy'});}
+  asked++;const task=requests.then(()=>route(message,sender)).catch(()=>({ok:false,reason:'safari_browser_unavailable'})).finally(()=>{asked--;});
+  requests=task;return task;
+ }
  function handle(message,sender){
+  if(pageRequest(message)){return handleRequest(message,sender);}
   if(pending>=8){return Promise.resolve({ok:false,reason:'safari_browser_busy'});}
   pending++;return Promise.resolve().then(()=>route(message,sender)).catch(()=>({ok:false,reason:'safari_browser_unavailable'})).finally(()=>{pending--;});
  }
  api.runtime.onMessage.addListener((message,sender,respond)=>{void handle(message,sender).then(respond).catch(()=>{});return true;});
  api.webNavigation.onCommitted.addListener(details=>{void documents.navigated(details).catch(()=>{});});
- api.tabs.onRemoved.addListener(tab=>{checkingTabs.delete(tab);void documents.removed(tab).catch(()=>{});});
+ api.tabs.onRemoved.addListener(tab=>{checkingTabs.delete(tab);control.removed(tab);void documents.removed(tab).catch(()=>{});});
  api.alarms.onAlarm.addListener(alarm=>{
   if(alarm.name==='safari-policy-deadline'){checkDeadline(published);}
   if(alarm.name==='safari-policy'){checkDeadline(published);void refresh().catch(()=>{});}

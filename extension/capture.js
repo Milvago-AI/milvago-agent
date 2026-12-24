@@ -34,6 +34,11 @@
  // covers it without touching the build script.
  ["Collage en cours de contrôle","Checking pasted text","Comprobando el texto pegado","Verificando o texto colado"],["Le texte collé est contrôlé localement avant d’être inséré.","The pasted text is checked locally before it is inserted.","El texto pegado se comprueba localmente antes de insertarse.","O texto colado é verificado localmente antes de ser inserido."],["Collage refusé","Paste refused","Pegado rechazado","Colagem recusada"],["Le texte collé dépasse la limite du contrôle local. Collez-le en plusieurs fois.","The pasted text exceeds the local inspection limit. Paste it in several parts.","El texto pegado supera el límite del control local. Pégalo en varias partes.","O texto colado excede o limite da verificação local. Cole-o em várias partes."],["Valider et coller","Confirm and paste","Confirmar y pegar","Confirmar e colar"],["Le texte contrôlé n’a pas pu être inséré.","The inspected text could not be inserted.","No se pudo insertar el texto revisado.","Não foi possível inserir o texto verificado."],
  ["Ce presse-papiers ne contient aucun texte que le contrôle local peut lire. Collez le contenu en texte brut.","This clipboard holds no text the local inspection can read. Paste the content as plain text.","Este portapapeles no contiene texto que el control local pueda leer. Pega el contenido como texto sin formato.","Esta área de transferência não contém texto que a verificação local possa ler. Cole o conteúdo como texto simples."],["Un collage est déjà en cours de contrôle. Réessayez quand il sera terminé.","A paste is already being checked. Retry once it is done.","Ya se está comprobando un pegado. Vuelve a intentarlo cuando termine.","Uma colagem já está sendo verificada. Tente novamente quando terminar."],
+ ["Information sécurisée par Milvago.","Information secured by Milvago.","Información protegida por Milvago.","Informação protegida pela Milvago."],
+ ["L’IA a reçu {marker}, pas la valeur d’origine. Vous seul la voyez ici.","The AI received {marker}, not the original value. Only you see it here.","La IA recibió {marker}, no el valor original. Solo usted lo ve aquí.","A IA recebeu {marker}, não o valor original. Só você o vê aqui."],
+ ["Copier la valeur","Copy the value","Copiar el valor","Copiar o valor"],
+ ["Valeur copiée","Value copied","Valor copiado","Valor copiado"],
+ ["Copie impossible","Copy failed","No se pudo copiar","Não foi possível copiar"],
  ["Sécurisé par Milvago Community","Secured by Milvago Community","Protegido por Milvago Community","Protegido pelo Milvago Community"]];
 
  function start(document,location,send){
@@ -49,6 +54,8 @@
   // would then appear as a conversation on its own. The text that follows reuses
   // this correlation, which reunites the attachment with the send it accompanies.
   let draftCorrelation=null;
+  // The conversation as the page shows it, named before its site gives it an identifier.
+  let chat=win.crypto.randomUUID();
   // Names of the files attached to the request being composed. Names only: the
   // contents are never read. They are collected where a file actually enters a
   // composer — a picker selection, a drop, a paste — rather than by guessing at
@@ -77,6 +84,7 @@
   // only one send, so two identical responses under the same correlation cannot occur.
   const DELIVERED_RESPONSES=64;
   let knownResponses=new WeakMap(),responseTimers=new Map(),deliveredResponses=new Set(),responseBatchTimer=null,responseTargets=new Set(),responseRescan=false;const listeners=[];
+  const view=globalThis.MilvagoRestoredView&&(({create,markers})=>({markers,...create({document,response:adapter.response,busy:node=>busy(node),t,theme:()=>appearance})}))(globalThis.MilvagoRestoredView);
   const withinLimit=text=>encoder.encode(text).length<=32768;
   async function message(value,limit=8000){
    let timer;const begin=win.performance.now(),wall=Date.now();
@@ -207,12 +215,20 @@
     return !seen;
    }catch{return true;}
   }
-  function navigation(){if(!policy){return;}const context=A.context(location.href),url=context?.url;if(url===lastUrl){return;}const old=A.context(lastUrl);const newlyAssigned=correlation&&!old?.conversation_id&&context?.conversation_id;if(lastUrl&&!newlyAssigned){receipts.length=0;chipTexts.length=0;}lastUrl=url;if(!newlyAssigned){correlation=null;resetResponses();}draftEpoch++;attached.clear();draftCorrelation=null;if(!context){return;}const id=correlation;void firstNavigation(context).then(first=>first&&!disposed?emit('navigation','','observed',[],id):false).catch(()=>false);}
+  // What the background needs to find the markers of this conversation, and the ones its answers already show.
+  function restoration(){navigation();const answers=[...document.querySelectorAll(adapter.response)];return {url:location.href,chat,fresh:answers.length===0,seen:view?view.markers(answers.map(node=>A.answer(node)).join('\n')):[]};}
+  let restoring=0;
+  async function showRestored(){if(!view||policy?.config.collection.restored_value_hours===0){view?.set([]);return;}const run=++restoring,at=restoration(),answer=await message({type:'restored',restoration:at});if(!disposed&&run===restoring&&at.chat===chat){view.set(answer.ok?answer.values:[]);}}
+  function navigation(){if(!policy){return;}const context=A.context(location.href),url=context?.url;if(url===lastUrl){return;}const old=A.context(lastUrl);const newlyAssigned=correlation&&!old?.conversation_id&&context?.conversation_id;
+   // One exchange at most when the identifier arrives: more is another conversation, opened meanwhile.
+   // shortcut: a click on an old one-exchange conversation within that second is taken for the new one; read the sent prompt back if it is ever seen.
+   if(lastUrl&&!(newlyAssigned&&leads()<=1)){chat=win.crypto.randomUUID();view?.set([]);}win.setTimeout(()=>{if(!disposed){void showRestored();}},0);
+   if(lastUrl&&!newlyAssigned){receipts.length=0;chipTexts.length=0;}lastUrl=url;if(!newlyAssigned){correlation=null;resetResponses();}draftEpoch++;attached.clear();draftCorrelation=null;if(!context){return;}const id=correlation;void firstNavigation(context).then(first=>first&&!disposed?emit('navigation','','observed',[],id):false).catch(()=>false);}
   // A failed poll (slow agent, slow network) is not a policy change: we
   // keep the last known one. Clearing it used to change the pending send's snapshot, which
   // then failed with "Final validation or durable recording failed." The background rejects inspect/submit anyway
   // when the policy is not authorized.
-  async function refresh(){const answer=await message({type:'policy'});if(answer.ok){policy=answer.policy;}if(policy){navigation();}}
+  async function refresh(){const answer=await message({type:'policy'});if(answer.ok){policy=answer.policy;}if(policy){navigation();void showRestored();}}
 
   const policyState=()=>JSON.stringify(policy&&{version:policy.version,revision:policy.revision,config:policy.config});
   const state=()=>({url:location.href,policy:policyState(),epoch:draftEpoch,attempt});
@@ -263,14 +279,14 @@
     if(!hashed){notice('Envoi en attente','Le lien avec le reçu durable est indisponible.');return;}
     const submitDigest=hashed.digest;
     if(!unchanged(snapshot)||A.read(editor)!==text){return;}
-    const final=await message({type:'submit',text,upload:false,event:submitEvent(text,deliveryCorrelation),...(approvalId?{approval_id:approvalId}:{})});
+    const final=await message({type:'submit',text,upload:false,restoration:restoration(),event:submitEvent(text,deliveryCorrelation),...(approvalId?{approval_id:approvalId}:{})});
     if(invalidSubmit(final,text,snapshot,editor,target,control)){notice('Envoi en attente',final.reason||'La validation finale ou l’enregistrement durable a échoué.');return;}
     if(receiptRequired(final)){
      if(!submitDigest){notice('Envoi en attente','Le lien avec le reçu durable est indisponible.');return;}
      // claude.ai's empty composer reads "\n" (ProseMirror's trailing break, real campaign 0.7.10): no text either.
      storeReceipt(final,[submitDigest,hashed.trimmed,hashed.single],await chipDigests(text),deliveryCorrelation);lastEmpty=text.trim()?null:{correlation:deliveryCorrelation,at:Date.now()};
     }
-    correlation=deliveryCorrelation;draftCorrelation=null;resetResponses();attached.clear();close();
+    correlation=deliveryCorrelation;draftCorrelation=null;resetResponses();attached.clear();close();void showRestored();
     replaySend(intent,editor,text);
     // A replayed key the page ignored leaves the draft in place: say so rather than wait in silence.
     if(intent.key){win.setTimeout(()=>{if(!disposed&&!overlay&&editor.isConnected&&A.read(editor)===text){notice('Envoi en attente','L’envoi n’a pas pu être repris automatiquement. Cliquez sur le bouton d’envoi du service.');}},1500);}
@@ -355,7 +371,7 @@
    attempt++;const intent=A.submissionTarget(adapter,event,editor,document);
    if(!intent){notice('Envoi en attente','Ce contrôle ne permet pas de reprendre automatiquement l’envoi.');return;}
    if(!withinLimit(text)){notice('Envoi en attente','Le texte dépasse la limite du contrôle local (32 Kio). Réduisez-le avant de réessayer.');return;}
-   const snapshot=state();pending=true;let answer;try{answer=await message({type:'inspect',text,upload:false});}finally{pending=false;}
+   const place=restoration(),snapshot=state();pending=true;let answer;try{answer=await message({type:'inspect',text,upload:false,restoration:place});}finally{pending=false;}
    if(!unchanged(snapshot)||!editor.isConnected||A.read(editor)!==text){return;}
    if(!answer.ok){notice('Envoi en attente',answer.reason||'Connectez l’agent local puis réessayez.');return;}
    if(!validInspection(answer)){notice('Envoi en attente','Réponse de contrôle non valide.');return;}
@@ -562,7 +578,7 @@
    // A long paste takes several inspections: say so rather than leave the editor silent.
    let waiting=null,answer;pasting=true;
    const timer=win.setTimeout(()=>{if(!overlay){notice('Collage en cours de contrôle','Le texte collé est contrôlé localement avant d’être inséré.');waiting=overlay;}},400);
-   try{answer=await message({type:'paste',text},8000*Math.ceil((bytes+1)/32768));}finally{win.clearTimeout(timer);pasting=false;}
+   try{answer=await message({type:'paste',text,restoration:restoration()},8000*Math.ceil((bytes+1)/32768));}finally{win.clearTimeout(timer);pasting=false;}
    // Closing the waiting notice cancels the paste; another notice replacing it does not.
    if(waiting){if(dismissed===waiting){return;}if(overlay===waiting){close();}}
    const here=()=>!disposed&&location.href===url&&target.isConnected&&target.ownerDocument===document;
@@ -606,6 +622,7 @@
   const turn=(node,rows)=>{const key=node.dataset?.turnKey,list=key&&(rows?rows.get(key):sameTurn(key));return list?.length?list:[node];};
   const answerOf=(node,rows)=>turn(node,rows).map(A.answer).filter(Boolean).join('\n\n');
   // Any row of the turn still streaming holds it: the flag may sit on a later row than the first.
+  const leads=()=>{const rows=turns();return new Set([...document.querySelectorAll(adapter.response)].filter(node=>!node.parentElement?.closest(adapter.response)).map(node=>turn(node,rows)[0])).size;};
   const busy=node=>turn(node).some(row=>A.responseBusy(adapter,row,document));
   // A short text ending in an ellipsis is a thinking placeholder ("Réflexion…", real campaign 0.7.6),
   // whatever the interface language: waited out, up to THINKING_WAITS checks, then taken as it is.
@@ -676,8 +693,9 @@
   }
   const observer=new win.MutationObserver(observeResponses);observer.observe(document,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['data-is-streaming','aria-busy','data-message-streaming']});
   const navTimer=win.setInterval(navigation,1000),policyTimer=win.setInterval(refresh,30000);void refresh();
-  return {handle,upload,paste,refresh,navigation,dispose(){if(noticeFont){document.fonts?.delete(noticeFont);}api?.storage?.onChanged?.removeListener(appearanceChanged);for(const type of PASTE_EVENTS){win.removeEventListener(type,paste,true);}receipts.length=0;chipTexts.length=0;api?.runtime?.onMessage?.removeListener(receipt);api?.runtime?.onMessage?.removeListener(blocked);disposed=true;close();observer.disconnect();win.clearInterval(navTimer);win.clearInterval(policyTimer);for(const [type,fn]of listeners){document.removeEventListener(type,fn,true);}resetResponses();}};
+  return {handle,upload,paste,refresh,navigation,dispose(){if(noticeFont){document.fonts?.delete(noticeFont);}api?.storage?.onChanged?.removeListener(appearanceChanged);for(const type of PASTE_EVENTS){win.removeEventListener(type,paste,true);}receipts.length=0;chipTexts.length=0;api?.runtime?.onMessage?.removeListener(receipt);api?.runtime?.onMessage?.removeListener(blocked);disposed=true;close();view?.dispose();observer.disconnect();win.clearInterval(navTimer);win.clearInterval(policyTimer);for(const [type,fn]of listeners){document.removeEventListener(type,fn,true);}resetResponses();}};
  }
  globalThis.MilvagoCapture={start};
- if(api&&globalThis.document){void (async()=>{globalThis.__milvagoCapture?.dispose?.();globalThis.__milvagoCapture=true;try{const reply=await api.runtime.sendMessage({type:'catalog'});A.applyCatalog(reply?.catalog);}catch{}const running=start(document,location,message=>api.runtime.sendMessage(message));globalThis.__milvagoCapture=running||false;})();}
+ // Safari decides between observing and controlling first: safari-control.js starts this flow.
+ if(api&&globalThis.document&&!/^(?:safari-web|webkit)-extension:/.test(api.runtime?.getURL?.('')||'')){void (async()=>{globalThis.__milvagoCapture?.dispose?.();globalThis.__milvagoCapture=true;try{const reply=await api.runtime.sendMessage({type:'catalog'});A.applyCatalog(reply?.catalog);}catch{}const running=start(document,location,message=>api.runtime.sendMessage(message));globalThis.__milvagoCapture=running||false;})();}
 })();

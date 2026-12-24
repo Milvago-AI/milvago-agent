@@ -201,3 +201,25 @@ test('a closed popup refresh response cannot reject the worker or revoke a live 
  assert.equal(storage.status?.connected,true,'a closed popup is not an authorization failure');
  // node:test also fails this case if the rejected response escapes as unhandledRejection.
 });
+
+test('masked values are asked of an agent that offers them, and stay out of the page’s answer',async t=>{
+ t.after(()=>{delete globalThis.chrome;});
+ const place={url:'https://chatgpt.com/',chat:'00000000-0000-4000-8000-000000000001',fresh:true,seen:[]},from={frameId:0,tab:{id:1},documentId:'d1',url:'https://chatgpt.com/'};
+ for(const offered of [false,true]){
+  const bridge=managedBridge({...policyHandlers,browser_policy:()=>({online:true,policy,...(offered?{restoration:true}:{})}),
+   browser_inspect:req=>({ok:true,action:'review',text:'Pay [CODE]',labels:['custom'],...(req.restoration?{masked:[{token:'[CODE]',value:'synthetic-7731'}]}:{})}),
+   browser_submit:req=>({ok:true,action:'observe',text:req.text,recording_required:true,durable:true,delivery_id:req.delivery_id,id:crypto.randomUUID()})});
+  let listener;const storage={},memory={},api=fakeChrome(bridge,storage,{onMessage:fn=>{listener=fn;}});
+  api.storage.session={async get(key){return {[key]:memory[key]};},async set(value){Object.assign(memory,structuredClone(value));},async remove(key){delete memory[key];}};
+  globalThis.chrome=api;await import('./background.js?case=restored-'+offered);await settled(storage);
+  const send=message=>new Promise(resolve=>listener({...message,restoration:place},from,resolve));
+  const checked=await send({type:'inspect',text:'Pay synthetic-7731',upload:false});
+  assert.equal(checked.ok,true);assert.equal(checked.masked,undefined);
+  const asked=bridge.calls.find(call=>call.op==='browser_inspect').message;assert.equal(Object.hasOwn(asked,'restoration'),offered,'an older agent refuses an unknown field');
+  assert.deepEqual((await send({type:'restored'})).values,[]);
+  const sent=await send({type:'submit',text:'Pay [CODE]',upload:false,event:{kind:'prompt',action:'observed',characters:10,labels:[],url:from.url}});assert.equal(sent.ok,true,JSON.stringify(sent));
+  assert.deepEqual((await send({type:'restored'})).values,offered?[{token:'[CODE]',value:'synthetic-7731'}]:[]);
+  assert.ok(!JSON.stringify(bridge.calls.filter(call=>call.op!=='browser_inspect')).includes('7731'),'no other message carries the value');
+  assert.ok(!JSON.stringify(storage).includes('7731'),'nothing reaches the disk');
+ }
+});

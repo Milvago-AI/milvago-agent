@@ -202,7 +202,7 @@ export function detectionRuntime(api,bridge,tool,getPolicy,waitPolicy=async()=>g
   if(!/^[a-z0-9.-]{1,253}$/.test(domain)||!domain.includes('.')||domain.endsWith('.local')||domain.endsWith('.internal')||/^[0-9.]+$/.test(domain)){return;}
   const at=Date.now(),observedRevision=revision,observedState=catalogState;if(authority===undefined){authority=await authorityReader();}return change(()=>{noteAuthority(authority);observe(at,observedRevision,observedState,authority);if(!health.candidates[domain]&&Object.keys(health.candidates).length>=128){return;}const row=health.candidates[domain]||={domain,signals:[],count:0};row.count=Math.min(1e6,row.count+1);row.signals=[...new Set([...row.signals,...signals])];});
  }
- const captureScripts=tool==='safari'?['adapters.js','safari-capture.js']:['adapters.js','capture.js'];
+ const captureScripts=tool==='safari'?['adapters.js','restored-view.js','capture.js','safari-control.js','safari-capture.js']:['adapters.js','restored-view.js','capture.js'];
  async function registerCatalogScripts(){
   const ids=(await api.scripting.getRegisteredContentScripts()).filter(s=>s.id.startsWith('milvago-detection-')).map(s=>s.id);
   if(ids.length){await api.scripting.unregisterContentScripts({ids});}

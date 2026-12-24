@@ -43,6 +43,8 @@ require = resources.require
 MAX_FILES = 2000
 SOURCE_LIMIT = 128 * 1024 * 1024
 ARTIFACT_LIMIT = 128 * 1024 * 1024
+# The second list keeps Safari sites open under page control: test builds only.
+AGENT_FEATURES = (['portable-proxy', 'safari-browser'], ['portable-proxy', 'safari-browser', 'safari-page-control'])
 ROLES = ('agent', 'code-verifier', 'review', 'network-provider', 'containing-app', 'safari-extension')
 
 
@@ -530,7 +532,7 @@ def source_context(source_root, freeze, resource_freeze):
         commercial = profile['edition'] == 'commercial'
         require(profile['agent_manifest'] == ('commercial/bridge/Cargo.toml' if commercial else 'Cargo.toml')
                 and profile['agent_binary'] == ('milvago-commercial-bridge' if commercial else 'milvago-browser-agent')
-                and profile['agent_features'] == ['portable-proxy', 'safari-browser'])
+                and profile['agent_features'] in AGENT_FEATURES)
     require(profile['resource_root'] == prefix and relative(profile['agent_manifest']) in captured)
     require(type(profile['agent_binary']) is str and re.fullmatch('[a-z][a-z0-9_-]{0,63}', profile['agent_binary']) is not None)
     features = profile['agent_features']
@@ -579,7 +581,7 @@ def select_role_profile(captured, original, freeze, role):
     require(original['resource_root'] == ('endpoint' if commercial else '')
         and original['agent_manifest'] == ('commercial/bridge/Cargo.toml' if commercial else 'Cargo.toml')
         and original['agent_binary'] == ('milvago-commercial-bridge' if commercial else 'milvago-browser-agent')
-        and original['agent_features'] == ['portable-proxy', 'safari-browser'])
+        and original['agent_features'] in AGENT_FEATURES)
     manifest = prefix + 'Cargo.toml'
     require(manifest in captured and resources.cargo_version(captured[manifest]) == freeze['release'])
     if role == 'safari-extension':

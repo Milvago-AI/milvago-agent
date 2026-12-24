@@ -38,6 +38,7 @@
       ],
       "js": [
         "adapters.js",
+        "restored-view.js",
         "capture.js"
       ],
       "run_at": "document_start",

@@ -55,6 +55,8 @@
      if(reply?.ok!==true||reply.request_custody!==false||reply.tool!=='safari'||!uuid(reply.binding)||![2,3,4,5].includes(p?.version)
       ||!Number.isSafeInteger(p.revision)||!Array.isArray(p.config?.services)||p.config.services.length>128||typeof p.config.collection?.enabled!=='boolean'
       ||!Number.isFinite(duration)||duration<=0||duration>90000){throw new Error('Invalid Safari policy');}
+     // A controlled document records its own sends: observing them too would count them twice.
+     if(globalThis.MilvagoSafariControl?.accept(reply)){dispose();return null;}
      const target=context();if(!target||!p.config.services.some(s=>s?.enabled===true&&Array.isArray(s.domains)&&s.domains.includes(target.provider))){throw new Error('Safari provider unavailable');}
      const previous=active?.policy.config.collection;
      if(binding&&(binding!==reply.binding||previous&&(previous.store_content!==p.config.collection.store_content
@@ -63,7 +65,7 @@
      if(!p.config.collection.enabled){clearPending();}
      else{void reportVisit(active).catch(()=>{});}
      return active;
-    }catch{if(!disposed&&epoch===own){stop('policy_unavailable');}return null;}
+    }catch{globalThis.MilvagoSafariControl?.refuse();if(!disposed&&epoch===own){stop('policy_unavailable');}return null;}
    })();refreshing=task;void task.finally(()=>{if(refreshing===task){refreshing=null;}}).catch(()=>{});return task;
   }
   function navigation(){

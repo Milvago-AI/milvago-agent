@@ -1,4 +1,5 @@
 pub use milvago_dlp_engine as dlp;
+pub mod restoration;
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,6 +23,9 @@ pub struct InspectionInput {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Inspection {
+    /// Marker positions in `text`, for `restoration::renumber` alone.
+    #[serde(skip)]
+    pub masks: Vec<restoration::Mask>,
     pub ok: bool,
     pub action: String,
     pub text: String,
@@ -100,10 +104,11 @@ fn apply_dlp(input: &InspectionInput, output: &dlp::Output, result: &mut Inspect
         result.action="block".into();
         result.reason=if output.reason.is_empty(){"This submission is restricted by a DLP rule.".into()}else{output.reason.clone()};
         result.decision_reason=Some(if result.reason=="control_unavailable"{"control_unavailable"}else{"dlp"}.into());
-        result.text=input.text.clone();
+        result.text=input.text.clone();result.masks.clear();
     } else if result.action != "block" && result.action != "redirect" {
         if let Some(text)=output.texts.get("prompt").and_then(|values|values.first()) {
             result.text=text.clone();
+            result.masks=output.masked.iter().filter(|m|m.field=="prompt"&&m.index==0).map(|m|restoration::Mask{start:m.start,end:m.end,source_start:m.source_start,source_end:m.source_end,label:m.label.clone()}).collect();
             if output.action=="review" { result.action="review".into(); result.confirmation=output.confirmation;result.reason=if output.confirmation{output.reason.clone()}else{"Review the transformed text before sending.".into()}; }
         }
     }
@@ -123,7 +128,7 @@ fn inspect_legacy(input: &InspectionInput) -> Result<Inspection> {
     if input.provider.len() > 100 || input.scope.len() > 32 { return Err("invalid inspection input".into()); }
     let protection = &input.config["protection"];
     let message = protection["message"].as_str().unwrap_or("La politique de votre organisation empêche cet envoi.");
-    let mut out = Inspection { ok: true, action: "observe".into(), text: input.text.clone(), labels: vec![], reason: String::new(), confirmation:false, redirect_url: None, decision_reason: None, evidence: None, dlp: vec![], dlp_fingerprint: None };
+    let mut out = Inspection { masks: vec![], ok: true, action: "observe".into(), text: input.text.clone(), labels: vec![], reason: String::new(), confirmation:false, redirect_url: None, decision_reason: None, evidence: None, dlp: vec![], dlp_fingerprint: None };
     if input.service["mode"] == "block" || (input.upload && protection["block_uploads"].as_bool().unwrap_or(false)) { out.action = "block".into(); out.reason = message.into(); }
     if input.service["mode"] == "redirect" {
         let target = input.service["redirect_url"].as_str().ok_or("missing redirect destination")?;
@@ -326,7 +331,7 @@ fn merge_sensitive_spans(mut spans: Vec<SensitiveSpan>) -> Vec<SensitiveSpan> {
     merged
 }
 
-fn redact_sensitive_spans(text: &str, spans: Vec<SensitiveSpan>) -> String {
+fn redact_sensitive_spans(text: &str, spans: Vec<SensitiveSpan>) -> (String, Vec<restoration::Mask>) {
     let merged = merge_sensitive_spans(spans);
     let mut values: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
     for (start, end, label) in &merged {
@@ -337,9 +342,11 @@ fn redact_sensitive_spans(text: &str, spans: Vec<SensitiveSpan>) -> String {
         }
     }
     let mut result = String::new();
+    let mut masks = Vec::new();
     let mut cursor = 0;
     for (start, end, label) in &merged {
         result.push_str(&text[cursor..*start]);
+        let at = result.len();
         let list = &values[label.as_str()];
         if list.len() > 1 {
             let index = list.iter().position(|value| *value == &text[*start..*end]).map_or(1, |index| index + 1);
@@ -347,10 +354,11 @@ fn redact_sensitive_spans(text: &str, spans: Vec<SensitiveSpan>) -> String {
         } else {
             result.push_str(&format!("[{label}]"));
         }
+        masks.push(restoration::Mask { start: at, end: result.len(), source_start: *start, source_end: *end, label: label.clone() });
         cursor = *end;
     }
     result.push_str(&text[cursor..]);
-    result
+    (result, masks)
 }
 
 fn inspect_custom_rules(config:&Value,view:&Skeleton,redact:bool,spans:&mut Vec<SensitiveSpan>,labels:&mut BTreeSet<String>)->Result<()>{
@@ -376,7 +384,7 @@ fn inspect_sensitive(config:&Value,text:&str,scope:&str,lower:&str,out:&mut Insp
  if wanted("source_code")&&looks_like_source(text){labels.insert("source_code".into());}
  if wanted("medical")&&medical_terms(config).iter().filter(|term|lower.contains(term.as_str())).take(2).count()>=2{labels.insert("medical".into());}
  if !spans.is_empty() {
-     out.text = redact_sensitive_spans(text, spans);
+     (out.text, out.masks) = redact_sensitive_spans(text, spans);
      if out.action == "observe" && config["privacy"]["review"].as_bool().unwrap_or(false) {
          out.action = "review".into();
          out.reason = "Vérifiez le texte masqué avant l’envoi.".into();

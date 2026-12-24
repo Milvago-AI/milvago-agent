@@ -10,7 +10,7 @@ The private output contains 51 files. Inside the fixed edition app are:
 
 - the app executable, its byte-exact Info and eight files for four locales;
 - `Contents/PlugIns/Milvago Safari.appex`, with its executable, Info, manifest
-  and 27 frozen extension assets;
+  and 33 frozen extension assets;
 - `Contents/Library/SystemExtensions/ai.milvago.<edition>.network-proxy.systemextension`,
   with its executable, Info, four locales and `milvago-agent-pins.json`.
 

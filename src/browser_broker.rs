@@ -51,6 +51,8 @@ pub struct Request {
     #[serde(default)]
     pub observation: Option<bool>,
     #[serde(default)]
+    pub restoration: Option<Value>,
+    #[serde(default)]
     pub platform_id: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
@@ -197,6 +199,10 @@ fn decode(value: &Value) -> Result<(Request, String, Value)> {
         // A completion names the send it enriches, and says nothing else: it carries
         // no event, no text and no decision.
         delivery_identity(&request)?;
+    }
+    // Values go back to a draft being checked, never with an answer or a submission.
+    if request.restoration.is_some() && (op != "browser_inspect" || request.observation == Some(true)) {
+        return Err("browser restoration refused".into());
     }
     if matches!(op, "browser_inspect" | "browser_submit") {
         check_inspection(&request)?;
@@ -856,19 +862,51 @@ pub mod macos {
         let write = matches!(parsed.request.op.as_str(),
             "browser_event" | "browser_submit" | "browser_complete" | "browser_health"
             | "browser_confirm" | "browser_cancelled");
-        answer_locked(home, parsed, write)
+        answer_locked(home, parsed, write, None)
     }
 
-    fn answer_locked(home: &Path, parsed: Parsed, write: bool) -> Result<Value> {
+    /// Safari's page control. The XPC adapter has already authenticated the extension's
+    /// signature and written the peer's uid; the reply returns through that same channel,
+    /// so it is not signed again. Decisions, reviews and receipts stay those of `answer`.
+    #[cfg(feature = "safari-page-control")]
+    pub(crate) fn answer_safari(home: &Path, request: &Value) -> Result<Value> {
+        let op = match request["op"].as_str() {
+            Some("safari_inspect") => "browser_inspect",
+            Some("safari_submit") => "browser_submit",
+            Some("safari_confirm") => "browser_confirm",
+            Some("safari_cancelled") => "browser_cancelled",
+            _ => return Err("Safari operation refused".into()),
+        };
+        let uid = request["caller"]["uid"].as_u64().filter(|uid| *uid != 0).ok_or("Safari account unavailable")?;
+        let user = crate::session_user::sanitize(request["caller"]["user"].as_str().unwrap_or(""));
+        let context = request["browser_authority"].as_str().ok_or("Safari context required")?;
+        if user.is_empty() { return Err("Safari account unavailable".into()); }
+        // A fresh challenge keeps two identical refused drafts two distinct attempts.
+        let challenge = [uuid::Uuid::new_v4().into_bytes(), uuid::Uuid::new_v4().into_bytes()].concat();
+        let mut body = json!({"protocol":PROTOCOL,"op":op,"tool":"safari","challenge":STANDARD.encode(challenge)});
+        for key in ["provider", "text", "upload", "observation", "restoration", "event", "delivery_id", "approval_id"] {
+            if let Some(value) = request.get(key) { body[key] = value.clone(); }
+        }
+        let raw = zeroize::Zeroizing::new(serde_json::to_vec(&body)?);
+        let (request, hash, _) = decode(&json!({"protocol":PROTOCOL,"op":"browser_request","body":STANDARD.encode(&*raw)}))?;
+        let parsed = Parsed { request, hash, user, principal: format!("uid:{uid}") };
+        answer_locked(home, parsed, op != "browser_inspect", Some(context))
+    }
+
+    fn answer_locked(home: &Path, parsed: Parsed, write: bool, safari: Option<&str>) -> Result<Value> {
         let store = crate::Store::lock_existing(home, write)?;
         let mut state = store.load()?;
         let identity = state.managed_browser.as_ref().ok_or("managed browser not provisioned")?;
         let pin = identity.pin(&state)?;
-        check_macos_pin(&parsed, &pin)?;
+        match safari {
+            Some(context) if crate::native::safari_browser_context(&state)? == context => {}
+            Some(_) => return Err("Safari browser context changed".into()),
+            None => check_macos_pin(&parsed, &pin)?,
+        }
         let policy = policy(&state)?;
         let (reply, changed) = match parsed.request.op.as_str() {
             "browser_policy" => (json!({"ok":true, "policy":crate::native::browser_policy(&policy),
-                                      "online":state.shadow_online}), false),
+                                      "online":state.shadow_online,"restoration":true}), false),
             "browser_catalog" => (crate::detection::browser(&state), false),
             "browser_inspect" => {
                 let reply = inspect(&parsed, &pin, &policy)?;
@@ -878,7 +916,7 @@ pub mod macos {
                     // Recheck identity, policy and the decision under the writer
                     // lock. Never upgrade a shared lock or save a stale snapshot.
                     drop(store);
-                    return answer_locked(home, parsed, true);
+                    return answer_locked(home, parsed, true, safari);
                 } else {
                     record_block(&mut state, &parsed, &pin, &policy, reply)?
                 }
@@ -894,6 +932,7 @@ pub mod macos {
         if policy.expires_at <= milvago_browser_agent::Timestamp::now() {
             return Err("managed browser policy expired".into());
         }
+        if safari.is_some() { return Ok(reply); }
         let identity = state.managed_browser.as_ref().ok_or("missing browser identity")?;
         let mut journal = Journal::new(pin)?;
         journal.generation = policy.revision;
@@ -953,7 +992,7 @@ impl Parsed {
 impl Request {
     pub fn inspection(&self) -> Value {
         json!({"op":"inspect","tool":self.tool,"provider":self.provider,"text":self.text,"upload":self.upload,
-        "observation":self.observation.unwrap_or(false),"check_model":self.check_model.unwrap_or(false),"platform_id":self.platform_id,"model":self.model})
+        "observation":self.observation.unwrap_or(false),"check_model":self.check_model.unwrap_or(false),"platform_id":self.platform_id,"model":self.model,"restoration":self.restoration})
     }
 }
 pub fn signed(

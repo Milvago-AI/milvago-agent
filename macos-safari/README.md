@@ -375,3 +375,25 @@ Node manifest factory and the descriptor-based assembler inside the offline
 sandbox. Fault injection covers late receipt writes, syncs, link/interrupt and
 close errors. Darwin ACL tests mock the API contract; they do not qualify APFS,
 App Sandbox, signing, browser loading or any native Safari behavior.
+
+## Page control (test builds only)
+
+The Cargo feature `safari-page-control` keeps a site open under DLP control instead of
+closing it. It is off by default and is an explicit choice in
+`packaging/macos/native-build-profile.json`:
+`"agent_features":["portable-proxy","safari-browser","safari-page-control"]`.
+Without it, or without `hybrid-channel`, a controlled site stays closed as before.
+
+- `capture.js` holds, masks, asks for confirmation and controls pastes, as elsewhere.
+- `safari-page-guard.js` runs in the page's own world. It holds `fetch`, `XMLHttpRequest`
+  and beacons until `safari-control-background.js` has compared them with the approved text,
+  using the decision shared with the other browsers.
+- The Agent decides through the managed browser broker (`answer_safari`), under the uid
+  written by the authenticated native channel.
+
+This is weaker than `webRequestBlocking`, and `request_custody` stays `false`. Workers,
+service workers, embedded frames, form navigations and WebSocket messages escape the
+guard, and a hostile page can defeat it. A site with a model rule stays closed.
+In this build the Agent accepts a blocked send reported by the Safari extension, as it
+does for the other browsers: it is that extension's statement, not a network proof.
+A crash between a recorded send and its acknowledgement may record it twice.
