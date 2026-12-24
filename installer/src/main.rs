@@ -13,6 +13,12 @@
 //! types becomes code. A failure writes its fixed phrase and the installer's own detail
 //! (a path, a Win32 code; never a child process's output) to the Application log (event
 //! 1001, as the PowerShell actions did), and the full detail to standard error.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod browser_channel;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../chrome-webstore-build.rs"]
+mod webstore_build_tests;
 #[cfg(windows)]
 mod browser;
 #[cfg(windows)]
@@ -55,6 +61,10 @@ fn usage() -> ! {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if args.as_slice() == ["--capabilities"] {
+        println!("{}", serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"edition":"community","chrome_webstore_id":browser_channel::STORE_ID}));
+        return;
+    }
     let (label, edition, request): (&str, &str, Request) = match args.as_slice() {
         ["health", edition] => ("health", *edition, Request::Health),
         ["configure", "install", edition, package, fresh, ca, proxy, store, update] => ("install", *edition, Request::Install(configure::Install {

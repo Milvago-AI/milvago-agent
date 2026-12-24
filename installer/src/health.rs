@@ -8,6 +8,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::configure::{FORCED, NATIVE_HOSTS, layout};
+use crate::browser_channel;
 
 /// The service, when installed, must run exactly this release's executable (which also
 /// satisfies the path-shape rule of `Test-InstallerServiceImage`).
@@ -139,6 +140,12 @@ pub fn run(edition: &str) -> Result<String> {
     }
     let id = text(&l.install.join("extension-id.txt"))?;
     let gecko = text(&l.install.join("extension-firefox-id.txt"))?;
+    let manifest = json("Native messaging manifest mismatch", &text(&l.install.join("native-chromium.json"))?)?;
+    if manifest["allowed_origins"] != serde_json::json!(browser_channel::origins(&id))
+        || manifest["path"].as_str() != Some(l.relay.to_string_lossy().as_ref())
+        || manifest["type"] != "stdio" || manifest["name"] != "app.milvago.browser" {
+        return fail("Native messaging manifest mismatch");
+    }
     let state = l.state.to_string_lossy().into_owned();
     let origin = json("Registered deployment origin missing",
         &win::run("Registered deployment origin", &agent, &["installation-info", &state], remaining(deadline)?)?)?;
@@ -146,18 +153,26 @@ pub fn run(edition: &str) -> Result<String> {
         return fail("Registered deployment origin missing");
     }
     let local = json("Embedded extension mismatch", &win::run("Embedded extension channel", &agent, &["extension-info"], remaining(deadline)?)?)?;
-    if local["embedded"] != true || local["chromium_id"] != id.as_str() {
+    let store_id = browser_channel::installed_id(&l.install).map_err(|step| Failure { step, detail: String::new() })?;
+    if store_id != browser_channel::STORE_ID || local["chrome_webstore_id"].as_str() != Some(browser_channel::STORE_ID)
+        || local["embedded"] != true || local["chromium_id"] != id.as_str() {
         return fail("Embedded extension mismatch");
     }
     let url = format!("{}/ext/update.xml", local["origin"].as_str().unwrap_or_default());
-    let entry = format!("{id};{url}");
     for vendor in FORCED {
+        let target_id = browser_channel::for_vendor(vendor, &id);
+        let url = if vendor == "Google\\Chrome" && !store_id.is_empty() { browser_channel::STORE_UPDATE_URL } else { &url };
+        let entry = format!("{target_id};{url}");
+        if vendor == "Google\\Chrome" && !store_id.is_empty() && store_id != id
+            && forcelist(vendor).iter().any(|value| value.split(';').next() == Some(id.as_str())) {
+            return fail("Obsolete Chrome force-install policy remains");
+        }
         if forcelist(vendor).iter().filter(|value| **value == entry).count() != 1 {
             return fail("Extension force-install policy missing or duplicated");
         }
-        let settings = format!(r"SOFTWARE\Policies\{vendor}\ExtensionSettings\{id}");
+        let settings = format!(r"SOFTWARE\Policies\{vendor}\ExtensionSettings\{target_id}");
         if win::reg_string(&settings, "installation_mode").as_deref() != Some("force_installed")
-            || win::reg_string(&settings, "update_url").as_deref() != Some(url.as_str())
+            || win::reg_string(&settings, "update_url").as_deref() != Some(url)
             || win::reg_dword(&settings, "override_update_url") != Some(1)
         {
             return fail("Extension update policy mismatch");

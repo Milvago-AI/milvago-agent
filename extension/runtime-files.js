@@ -1,0 +1,2 @@
+// Runtime assets only: build tools, tests, credentials and identity sidecars stay out.
+export const runtimeFiles = ['milvago-symbol-256.png', 'managed-schema.json', 'adapters.js', 'detection.js', 'detection-factory.js', 'detection-runtime.js', 'model-access.js', 'background.js', 'broker.js', 'capture.js', 'policy.js', 'popup.html', 'popup.css', 'popup.js', 'blocked.html', 'blocked.js', 'brand.css', 'appearance.js', 'milvago-logo-horizontal-inverse.svg', 'milvago-logo-horizontal-mono-black.svg', 'Inter-latin.woff2', 'Inter-OFL.txt'];

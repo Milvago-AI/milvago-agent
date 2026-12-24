@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 pub const PROTOCOL: u32 = 2;
 pub fn capabilities() -> Value {
     json!({"version":env!("CARGO_PKG_VERSION"),"edition":crate::extension_update::EDITION,
-    "browser_protocol":PROTOCOL,"model_control":cfg!(feature="model-control")})
+    "browser_protocol":PROTOCOL,"model_control":cfg!(feature="model-control"),
+    "browser_identity":crate::native::browser_identity()})
 }
 pub const MAX_EVENTS: usize = 1000;
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;

@@ -1,0 +1,13 @@
+{
+  "format": 1,
+  "edition": "community",
+  "expected_email": "",
+  "publisher_id": "",
+  "item_id": "",
+  "version": "",
+  "client_file": "oauth-client.json",
+  "token_file": "oauth-tokens.json",
+  "archive_file": "package.zip",
+  "receipt_file": "package.zip.json",
+  "identity_file": "chrome-identity.json"
+}

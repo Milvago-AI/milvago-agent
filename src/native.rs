@@ -413,10 +413,15 @@ pub(crate) fn matches_embedded_browser_ids(chromium: &str, firefox: &str) -> boo
     !chromium.is_empty() && chromium == EXTENSION_ID.trim() && firefox == FIREFOX_ID
 }
 
+pub(crate) fn browser_identity() -> Value {
+    json!({"chromium_id":EXTENSION_ID.trim(),"firefox_id":FIREFOX_ID,"chrome_webstore_id":crate::extension_update::CHROME_WEBSTORE_ID})
+}
+
 pub fn browser_caller(args: &[String]) -> bool {
     let id = EXTENSION_ID.trim();
+    let store = crate::extension_update::CHROME_WEBSTORE_ID;
     args.first()
-        .is_some_and(|s| s == &format!("chrome-extension://{id}/"))
+        .is_some_and(|s| s == &format!("chrome-extension://{id}/") || (!store.is_empty() && s == &format!("chrome-extension://{store}/")))
         || args.get(1).is_some_and(|s| s == FIREFOX_ID)
 }
 
@@ -424,6 +429,25 @@ pub fn browser_caller(args: &[String]) -> bool {
 mod tests {
     use super::{browser_policy, require_system_broker};
     use serde_json::json;
+
+    #[test]
+    fn release_browser_identity_accepts_only_its_exact_origins() {
+        let identity = super::browser_identity();
+        let local = identity["chromium_id"].as_str().unwrap();
+        let store = identity["chrome_webstore_id"].as_str().unwrap();
+        let firefox = identity["firefox_id"].as_str().unwrap();
+        assert_eq!(crate::browser_broker::capabilities()["browser_identity"], identity);
+        assert!(super::browser_caller(&[format!("chrome-extension://{local}/")]));
+        assert!(super::browser_caller(&["manifest.json".into(), firefox.into()]));
+        if !store.is_empty() { assert!(super::browser_caller(&[format!("chrome-extension://{store}/")])); }
+        for id in [local, store] {
+            assert!(!super::browser_caller(&[format!("chrome-extension://{id}.invalid/")]));
+            assert!(!super::browser_caller(&[format!("chrome-extension://{id}/other")]));
+            assert!(!super::browser_caller(&[format!("https://{id}/")]));
+        }
+        assert!(!super::browser_caller(&["chrome-extension:///".into()]));
+        assert!(!super::browser_caller(&["chrome-extension://cccccccccccccccccccccccccccccccc/".into()]));
+    }
 
     #[test]
     fn embedded_browser_ids_must_match_both_native_callers() {
