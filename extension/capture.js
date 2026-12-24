@@ -195,7 +195,7 @@
    }catch{return true;}
   }
   // What the background needs to find the markers of this conversation, and the ones its answers already show.
-  function restoration(){navigation();const answers=[...document.querySelectorAll(adapter.response)];return {url:location.href,chat,fresh:answers.length===0,seen:view?view.markers(answers.map(A.answer).join('\n')):[]};}
+  function restoration(){navigation();const answers=[...document.querySelectorAll(adapter.response)];return {url:location.href,chat,fresh:answers.length===0,seen:view?view.markers(answers.map(node=>A.answer(node)).join('\n')):[]};}
   let restoring=0;
   async function showRestored(){if(!view||policy?.config.collection.restored_value_hours===0){view?.set([]);return;}const run=++restoring,at=restoration(),answer=await message({type:'restored',restoration:at});if(!disposed&&run===restoring&&at.chat===chat){view.set(answer.ok?answer.values:[]);}}
   function navigation(){if(!policy){return;}const context=A.context(location.href),url=context?.url;if(url===lastUrl){return;}const old=A.context(lastUrl);const newlyAssigned=correlation&&!old?.conversation_id&&context?.conversation_id;

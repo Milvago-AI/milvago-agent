@@ -188,7 +188,7 @@ export function startSafariBackground(api){
  // The guard is registered before the rules that open its sites are installed.
  let armed='';
  async function armPages(pages){
-  const key=[...pages].sort().join('|');if(key===armed){return new Set();}
+  const key=[...pages].sort((a,b)=>a.localeCompare(b)).join('|');if(key===armed){return new Set();}
   const ids=(await api.scripting.getRegisteredContentScripts()).filter(script=>script.id===PAGE_GUARD).map(script=>script.id);
   if(ids.length){await api.scripting.unregisterContentScripts({ids});}
   if(pages.size){
