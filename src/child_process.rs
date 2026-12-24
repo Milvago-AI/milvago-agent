@@ -156,10 +156,21 @@ mod confined{
                 },
                 #[cfg(not(target_os="macos"))]
                 "limit-high"=>{
-                    assert!(limits().unwrap().rlim_max>FD_LIMIT as libc::rlim_t);
+                    let before=limits().unwrap();
+                    assert!(before.rlim_max>FD_LIMIT as libc::rlim_t);
+                    // CI may inherit a soft limit below the descriptor being tested.
+                    // Raise it only while creating the fixture, preserving the hard limit.
+                    let required=FD_LIMIT as libc::rlim_t+1;
+                    if before.rlim_cur<required{
+                        let setup=libc::rlimit{rlim_cur:required,rlim_max:before.rlim_max};
+                        assert_eq!(unsafe{libc::setrlimit(libc::RLIMIT_NOFILE,&setup)},0);
+                    }
                     let source=File::open("/dev/null").unwrap();
                     let raw=unsafe{libc::fcntl(source.as_raw_fd(),libc::F_DUPFD,FD_LIMIT)};assert!(raw>=FD_LIMIT);
                     let high=unsafe{File::from_raw_fd(raw)};
+                    if before.rlim_cur<required{
+                        assert_eq!(unsafe{libc::setrlimit(libc::RLIMIT_NOFILE,&before)},0);
+                    }
                     assert_eq!(policy().err().unwrap().kind(),io::ErrorKind::PermissionDenied);
                     assert_eq!(limits().unwrap().rlim_max,FD_LIMIT as libc::rlim_t);
                     assert!(unsafe{libc::fcntl(high.as_raw_fd(),libc::F_GETFD)}>=0);
