@@ -88,7 +88,7 @@ export function unwrapFields(body,fields){
  }
  return out;
 }
-const RESERVED=['__proto__','constructor','prototype'];
+const RESERVED=new Set(['__proto__','constructor','prototype']);
 // The text of a raw body, or null: bounded, uncompressed, strict UTF-8.
 function rawText(raw){
  let bytes=0;
@@ -105,7 +105,7 @@ function rawText(raw){
 // the rule rather than a path. Exactly one value, or nothing: two would be ambiguous.
 export function decodeFormField(details,field){
  const none={body:null,body_bytes:null};
- if(typeof field!=='string'||!/^[A-Za-z0-9._-]{1,64}$/.test(field)||RESERVED.includes(field)){return none;}
+ if(typeof field!=='string'||!/^[A-Za-z0-9._-]{1,64}$/.test(field)||RESERVED.has(field)){return none;}
  const request=details?.requestBody;
  if(!request||typeof request!=='object'||request.error){return none;}
  let values,body_bytes=null;
@@ -177,39 +177,54 @@ function looseText(bytes){const loose=new TextDecoder().decode(bytes),kept=loose
 // A varint's value as little-endian bytes, from its 7-bit groups (exact past 2^53).
 function varintBytes(u8,from,to){const out=[];let acc=0,bits=0;for(let i=from;i<to;i++){acc|=(u8[i]&127)<<bits;bits+=7;if(bits>=8){out.push(acc&255);acc>>>=8;bits-=8;}}if(acc){out.push(acc);}return out;}
 const CONTROLS=/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\uFFFD]/g;
+// One field read from `at`: its value, where the next one starts and, for a number wide enough to carry text,
+// its `bytes`. Null when it is truncated.
+function protoNumber(u8,at,end,wire){
+ if(wire===0){const v=protoVarint(u8,at,end);return v&&{value:v[0],at:v[1],bytes:v[1]-at>=5?varintBytes(u8,at,v[1]):null};}
+ const size=wire===1?8:4;
+ return end-at<size?null:{value:null,at:at+size,bytes:u8.subarray(at,at+size)};
+}
+function protoDelimited(u8,at,end,depth,budget){
+ const length=protoVarint(u8,at,end);if(!length||length[0]>end-length[1]){return null;}
+ const from=length[1],to=from+length[0];
+ return {value:protoValue(u8,from,to,depth,budget),at:to,bytes:null};
+}
+function protoValue(u8,from,to,depth,budget){
+ const bytes=u8.subarray(from,to),text=protoUTF8(bytes);
+ if(text!==null&&!UNPRINTABLE.test(text)){return text;}
+ const message=protoTrial(u8,from,to,depth+1,budget);
+ if(message!==null){return message;}
+ if(text!==null){return text;}
+ if(to-from>PROTO_OPAQUE){throw new ProtoLimit('opaque');}
+ const kept=looseText(bytes);if(kept!==null){budget.opaque?.push(kept);}
+ return null;
+}
+function protoField(u8,at,end,wire,depth,budget){
+ if(wire===2){return protoDelimited(u8,at,end,depth,budget);}
+ return [0,1,5].includes(wire)?protoNumber(u8,at,end,wire):null;
+}
+// The numbers of a message read back together for the prose check. False when the bytes are no message after all.
+function protoNumbersRead(numbers,count,out,budget){
+ const kept=looseText(Uint8Array.from(numbers));if(kept!==null){budget.opaque.push(kept);return true;}
+ if(count<PROTO_NUMBERS||numbers.length<32){return true;}
+ // Numbers alone are no message: a random value (a key) parses as one now and then, and keeps its opaque reading.
+ if(Object.values(out).flat().some(v=>v!==null&&typeof v!=='number')){throw new ProtoLimit('numbers');}
+ return false;
+}
 function protoMessage(u8,start,end,depth,budget){
  if(depth>PROTO_DEPTH){throw new ProtoLimit('depth');}
  const out=Object.create(null),numbers=[];let at=start,count=0;
  while(at<end){
   if(--budget.fields<0){throw new ProtoLimit('fields');}
-  const tag=protoVarint(u8,at,end);if(!tag){return null;}at=tag[1];
+  const tag=protoVarint(u8,at,end);if(!tag){return null;}
   const field=Math.floor(tag[0]/8),wire=tag[0]%8;
   if(field<1||field>536870911){return null;}
-  let value;
-  if(wire===0){const v=protoVarint(u8,at,end);if(!v){return null;}if(v[1]-at>=5){numbers.push(...varintBytes(u8,at,v[1]));count++;}[value,at]=v;}
-  else if(wire===1||wire===5){const size=wire===1?8:4;if(end-at<size){return null;}numbers.push(...u8.subarray(at,at+size));count++;value=null;at+=size;}
-  else if(wire===2){
-   const length=protoVarint(u8,at,end);if(!length||length[0]>end-length[1]){return null;}
-   const from=length[1],to=from+length[0];at=to;
-   const bytes=u8.subarray(from,to),text=protoUTF8(bytes);
-   if(text!==null&&!UNPRINTABLE.test(text)){value=text;}
-   else{
-    value=protoTrial(u8,from,to,depth+1,budget);
-    if(value===null&&text!==null){value=text;}
-    else if(value===null){
-     if(to-from>PROTO_OPAQUE){throw new ProtoLimit('opaque');}
-     const kept=looseText(bytes);if(kept!==null){budget.opaque?.push(kept);}
-    }
-   }
-  }else{return null;}
-  (out[field]||=[]).push(value);
+  const read=protoField(u8,tag[1],end,wire,depth,budget);if(!read){return null;}
+  if(read.bytes){numbers.push(...read.bytes);count++;}
+  at=read.at;
+  out[field]||=[];out[field].push(read.value);
  }
- if(budget.opaque&&count){const kept=looseText(Uint8Array.from(numbers));if(kept!==null){budget.opaque.push(kept);}else if(count>=PROTO_NUMBERS&&numbers.length>=32){
-  // Numbers alone are no message: a random value (a key) parses as one now and then, and keeps its opaque reading.
-  if(Object.values(out).flat().some(v=>v!==null&&typeof v!=='number')){throw new ProtoLimit('numbers');}
-  return null;
- }}
- return out;
+ return budget.opaque&&count&&!protoNumbersRead(numbers,count,out,budget)?null:out;
 }
 // A value tried as a message keeps the opaque readings of that trial only when it is one: a failed trial
 // over a text (a length cutting an accent in two) must not leave pieces of it to be read as prose.
@@ -262,35 +277,48 @@ export function decodeProtobuf(u8,opaque){
   return payload?protoMessage(payload,0,payload.length,0,{fields:PROTO_FIELDS,opaque}):null;
  }catch{return null;}
 }
+// The fields of a form body and the size of the bytes they were read from; `form` is null when it cannot be read.
+function formFields(request){
+ if(!request||request.error){return {form:null,body_bytes:null};}
+ if(request.formData&&typeof request.formData==='object'&&!Array.isArray(request.formData)){return {form:request.formData,body_bytes:null};}
+ if(!Array.isArray(request.raw)){return {form:null,body_bytes:null};}
+ const {text,body_bytes}=rawText(request.raw);if(text===null){return {form:null,body_bytes};}
+ const form={};
+ try{for(const [key,value] of new URLSearchParams(text)){form[key]||=[];form[key].push(value);}}catch{return {form:null,body_bytes};}
+ return {form,body_bytes};
+}
+// Takes the message fields of a batch out of `rest`, decoded; null when one is not base64 or together they are too large.
+function batchMessages(rest,name){
+ const parts=[];let total=0;
+ for(const key of Object.keys(rest)){
+  if(!key.endsWith(name)){continue;}
+  const value=rest[key];delete rest[key];
+  if(typeof value!=='string'||!/^[A-Za-z0-9+/_-]*={0,2}$/.test(value)){return null;}
+  let bytes;try{bytes=Uint8Array.from(atob(value.replaceAll('-','+').replaceAll('_','/')),c=>c.codePointAt(0));}catch{return null;}
+  total+=bytes.length;if(total>BODY_LIMIT){return null;}
+  parts.push(bytes);
+ }
+ return parts;
+}
+function mergeMessages(parts,budget){
+ const body=Object.create(null);
+ try{for(const part of parts){const message=protoMessage(part,0,part.length,0,budget);if(!message){return null;}for(const [field,values] of Object.entries(message)){body[field]||=[];body[field].push(...values);}}}
+ catch{return null;}
+ return body;
+}
 // A protobuf route with a `form_field` reads a WebChannel batch: a form whose fields ending with that
 // name (`req0___data__`, `req1___data__`) each hold one base64 message. Each is read on its own, as the
 // server reads it (joined, a length left open at the end of one swallowed the next, text and all), and
 // their fields merged in order; the other fields come back in `rest`, which the guard reads as prose. A
 // field that is not base64 or not a whole message, or a batch past BODY_LIMIT, cannot be read.
 function protoFormBody(request,rule,opaque){
- let form=null,body_bytes=null;
- if(!request||request.error){return {body:null,body_bytes};}
- if(request.formData&&typeof request.formData==='object'&&!Array.isArray(request.formData)){form=request.formData;}
- else if(Array.isArray(request.raw)){
-  const read=rawText(request.raw);body_bytes=read.body_bytes;if(read.text===null){return {body:null,body_bytes};}
-  form={};try{for(const [key,value] of new URLSearchParams(read.text)){(form[key]||=[]).push(value);}}catch{return {body:null,body_bytes};}
- }else{return {body:null,body_bytes};}
- const rest=decodeForm(form,true);if(!rest){return {body:null,body_bytes};}
- const parts=[],suffix=rule.form_field.toLowerCase();let total=0;
- for(const key of Object.keys(rest)){
-  if(!key.endsWith(rule.form_field)){continue;}
-  const value=rest[key];delete rest[key];
-  if(typeof value!=='string'||!/^[A-Za-z0-9+/_-]*={0,2}$/.test(value)){return {body:null,body_bytes};}
-  let bytes;try{bytes=Uint8Array.from(atob(value.replaceAll('-','+').replaceAll('_','/')),c=>c.charCodeAt(0));}catch{return {body:null,body_bytes};}
-  total+=bytes.length;if(total>BODY_LIMIT){return {body:null,body_bytes};}
-  parts.push(bytes);
- }
+ const {form,body_bytes}=formFields(request),none={body:null,body_bytes};
+ const rest=decodeForm(form,true);if(!rest){return none;}
+ const parts=batchMessages(rest,rule.form_field);if(!parts){return none;}
  // The field's name left anywhere else, in any case (`REQ0___DATA__`, `ofs=0;req0___data__=…` for a
  // parser splitting on `;`), may still be read by the server: as in the query (`queryBatch`), not readable.
- if(JSON.stringify(rest).toLowerCase().includes(suffix)){return {body:null,body_bytes};}
- const body=Object.create(null),budget={fields:PROTO_FIELDS,opaque};
- try{for(const part of parts){const message=protoMessage(part,0,part.length,0,budget);if(!message){return {body:null,body_bytes};}for(const [field,values] of Object.entries(message)){(body[field]||=[]).push(...values);}}}
- catch{return {body:null,body_bytes};}
+ if(JSON.stringify(rest).toLowerCase().includes(rule.form_field.toLowerCase())){return none;}
+ const body=mergeMessages(parts,{fields:PROTO_FIELDS,opaque});if(!body){return none;}
  return {body:protoPaths(body,rule,opaque),rest,body_bytes};
 }
 // A batch field in the request's query: the server may read it there as in the body, where the guard
@@ -424,6 +452,36 @@ export function bodyTextSync(details,rule){
  const body=unwrapFields(decoded,rule?.json_fields);
  return {readable:true,texts:rule?textsAt(body,rule):[],groups:rule?textGroups(body,rule):[],body,...(rule&&untextual(body,rule)?{malformed:true}:{})};
 }
+// Text under the field name the route keeps its text in, anywhere in a readable body, is a draft
+// leaving by another call: compared to the approvals like a sub-route's, sealed with a notice if not
+// approved (`loud`: an unmeasured call, which must not fail silently). Null when there is none.
+function siblingDraft(page,rule){
+ if(rule.form_field||!page.readable||!page.body||typeof page.body!=='object'){return null;}
+ const texts=fieldStrings(page.body,leafKeys(rule));
+ if(texts!==null&&!texts.length){return null;}
+ return {...page,draft:true,loud:true,readable:texts!==null,groups:texts?.length?[texts]:[],prose:false};
+}
+// A sibling RPC of the route's directory that carries no text where the route does.
+function siblingFacts(details,match,facts,url){
+ // A protobuf sibling without text at the send's paths is page traffic (a timeline stream), unless
+ // the guard cannot read it or finds something other than text at those paths.
+ // An empty body reaches `webRequest` as `error`, like a Blob: claude.ai loads
+ // `GetNewConversationDefaults` that way on every `/new` (real campaign 0.7.4). A sibling named as a
+ // read (`Get…`, `List…`) passes on it. Risk accepted: a Blob holding text sent to such a read.
+ const empty=details.requestBody?.error&&/\/(?:Get|List)[A-Z][A-Za-z0-9]*$/.test(routedPath(url.pathname));
+ // A form sibling of a batch route with prose in a plain field (not in a message) is a send in clear: sealed.
+ if(match.rule.body_format==='protobuf'){return facts.malformed&&!empty||facts.formProse?facts:{file:false,route:false,readable:true,texts:[],groups:[],body:null};}
+ // A sibling of a form route is sealed as the route would be when it carries the route's field
+ // or a body the guard cannot read (compressed, a Blob, not UTF-8). A JSON route keeps the
+ // page's compressed calls passing (claude.ai's retry_completion): accepted and recorded.
+ const page=routeFacts(details,null),field=match.rule.form_field;
+ const carries=!!details.requestBody&&(!page.readable||[details.requestBody.formData,page.body].some(b=>b&&typeof b==='object'&&Object.hasOwn(b,field)));
+ const draft=siblingDraft(page,match.rule);if(draft){return draft;}
+ if(!(field&&carries)){return page;}
+ // A sibling's field has its own shape (an upload's ids where the send keeps its text): not
+ // malformed for that. A field the guard cannot decode, or given twice, still is.
+ return textless(facts.readable?{...facts,malformed:false}:facts,match);
+}
 // What the catalogue can say about a request without awaiting anything: file route,
 // readable body, carried text. `model-access.js` decides from this and therefore does not
 // import this module — an import cycle in the blocking path would cost dearly at the
@@ -443,30 +501,7 @@ export function wireFacts(details,catalog,url){
  // route does: the provider's other calls there (a regeneration, a title) carry none, and
  // sealing them would break the page under masking.
  if(!match?.sibling||facts.groups.length){return textless(facts,match);}
- // A protobuf sibling without text at the send's paths is page traffic (a timeline stream), unless
- // the guard cannot read it or finds something other than text at those paths.
- // An empty body reaches `webRequest` as `error`, like a Blob: claude.ai loads
- // `GetNewConversationDefaults` that way on every `/new` (real campaign 0.7.4). A sibling named as a
- // read (`Get…`, `List…`) passes on it. Risk accepted: a Blob holding text sent to such a read.
- const empty=details.requestBody?.error&&/\/(?:Get|List)[A-Z][A-Za-z0-9]*$/.test(routedPath(url.pathname));
- // A form sibling of a batch route with prose in a plain field (not in a message) is a send in clear: sealed.
- if(match.rule.body_format==='protobuf'){return facts.malformed&&!empty||facts.formProse?facts:{file:false,route:false,readable:true,texts:[],groups:[],body:null};}
- // A sibling of a form route is sealed as the route would be when it carries the route's field
- // or a body the guard cannot read (compressed, a Blob, not UTF-8). A JSON route keeps the
- // page's compressed calls passing (claude.ai's retry_completion): accepted and recorded.
- const page=routeFacts(details,null),field=match.rule.form_field;
- const carries=!!details.requestBody&&(!page.readable||[details.requestBody.formData,page.body].some(b=>b&&typeof b==='object'&&Object.hasOwn(b,field)));
- // Text under the field name the route keeps its text in, anywhere in a readable body, is a draft
- // leaving by another call: compared to the approvals like a sub-route's, sealed with a notice if not
- // approved (`loud`: an unmeasured call, which must not fail silently).
- if(!field&&page.readable&&page.body&&typeof page.body==='object'){
-  const texts=fieldStrings(page.body,leafKeys(match.rule));
-  if(texts===null||texts.length){return {...page,draft:true,loud:true,readable:texts!==null,groups:texts?.length?[texts]:[],prose:false};}
- }
- if(!(field&&carries)){return page;}
- // A sibling's field has its own shape (an upload's ids where the send keeps its text): not
- // malformed for that. A field the guard cannot decode, or given twice, still is.
- return textless(facts.readable?{...facts,malformed:false}:facts,match);
+ return siblingFacts(details,match,facts,url);
 }
 // A paste route (`kind:"paste"`): the upload a provider makes at paste time when it turns a long
 // paste into a file. The guard reads the files the body names, whether each is text, its declared
@@ -492,6 +527,22 @@ function declaredUploads(body){
  };
  walk(body,0);return uploads;
 }
+// The file a part names, `extra` being what the guard read of it.
+const fileUpload=(name,type,extra)=>({text:TEXT_FILE.test(name)||TEXT_TYPE.test(type),name,type,...extra});
+// `filename*` would name the file otherwise for the server (RFC 6266): not read. A POSIX path only
+// splits on `/`: `evil\notes.txt` is a whole file name there, not `notes.txt`.
+function namesPicked(head,name,path){
+ return name!==undefined&&!/filename\*/i.test(head)&&typeof path==='string'&&path.split(path.startsWith('/')?'/':/[\\/]/).pop()===name;
+}
+// What one part uploads: undefined for nothing, null when it cannot be read.
+function partUpload(part,mark,nextFile){
+ const at=part.indexOf('\r\n\r\n');if(at<0){return mark&&part.includes(mark)?null:undefined;}
+ const head=part.slice(0,at),value=part.slice(at+4).replace(/\r\n$/,''),name=/filename="([^"]*)"/i.exec(head)?.[1],type=/content-type:\s*([^\s;]+)/i.exec(head)?.[1]||'';
+ if(mark&&value===mark){return namesPicked(head,name,nextFile())?fileUpload(name,type):null;}
+ if(mark&&part.includes(mark)){return null;}
+ if(name!==undefined){return fileUpload(name,type,value?{content:value}:undefined);}
+ return prose(value)?{text:true,content:value}:undefined;
+}
 // A file part names its file; a text part holding prose is pasted text riding as a field.
 // A file picked from disk reaches `webRequest` as its own element, `{file:<path>}`, never its bytes
 // (measured 2026-10-17 on a provider's upload): `files` holds those paths, each standing as `mark` in the
@@ -501,18 +552,9 @@ function multipartUploads(text,mark='',files=[]){
  const boundary=/^--([^\r\n]{1,200})\r\n/.exec(text)?.[1];if(!boundary){return null;}
  const uploads=[];let used=0;
  for(const part of text.split('--'+boundary)){
-  const at=part.indexOf('\r\n\r\n');if(at<0){if(mark&&part.includes(mark)){return null;}continue;}
-  const head=part.slice(0,at),value=part.slice(at+4).replace(/\r\n$/,''),name=/filename="([^"]*)"/i.exec(head)?.[1],type=/content-type:\s*([^\s;]+)/i.exec(head)?.[1]||'';
-  if(mark&&value===mark){
-   const path=files[used++];
-   // `filename*` would name the file otherwise for the server (RFC 6266): not read. A POSIX path only
-   // splits on `/`: `evil\notes.txt` is a whole file name there, not `notes.txt`.
-   if(name===undefined||/filename\*/i.test(head)||typeof path!=='string'||path.split(path.startsWith('/')?'/':/[\\/]/).pop()!==name){return null;}
-   uploads.push({text:TEXT_FILE.test(name)||TEXT_TYPE.test(type),name,type});
-  }
-  else if(mark&&part.includes(mark)){return null;}
-  else if(name!==undefined){uploads.push({text:TEXT_FILE.test(name)||TEXT_TYPE.test(type),name,type,...(value?{content:value}:{})});}
-  else if(prose(value)){uploads.push({text:true,content:value});}
+  const upload=partUpload(part,mark,()=>files[used++]);
+  if(upload===null){return null;}
+  if(upload){uploads.push(upload);}
  }
  return used===files.length?uploads:null;
 }
@@ -598,11 +640,12 @@ function leafKeys(rule){return new Set(textCandidates(rule).map(p=>typeof p==='s
 // it is too large or deep to walk.
 function fieldStrings(body,keys){
  const out=[];let budget=10000;
+ const keep=inner=>{out.found=true;for(const s of [inner].flat()){if(typeof s==='string'&&s!==''){out.push(s);}}};
  const walk=(value,depth)=>{
   if(--budget<0||depth>40){return false;}
   if(!value||typeof value!=='object'){return true;}
   for(const [key,inner] of Object.entries(value)){
-   if(keys.has(key)&&!Array.isArray(value)){out.found=true;for(const s of [inner].flat()){if(typeof s==='string'&&s!==''){out.push(s);}}}
+   if(keys.has(key)&&!Array.isArray(value)){keep(inner);}
    if(!walk(inner,depth+1)){return false;}
   }
   return true;
@@ -620,8 +663,9 @@ function fieldStrings(body,keys){
 // outside the path is not seen; the approval stays the guard for any text at the path.
 // Two characters on each side, not `{2,}`: the same test, and linear (`{2,}` backtracked over a long
 // run of letters, 24 s for 128 KiB of hex in the blocking handler).
-const WORDS=/[\p{L}\p{N}]{2}\s+[\p{L}\p{N}]{2}/u,FILE_NAME=/^[^\n\/@]{1,120}\.[A-Za-z0-9]{2,5}$/,FILE_KEYS=['name','file_name','filename'];
-const SENSITIVE=/@|(?<![\p{L}\p{N}])\d(?:[ \t.-]?\d){8,}(?![\p{L}\p{N}])|(?<![\p{L}\p{N}])[A-Z]{2}\d{2}[A-Z0-9]{8,}/u;
+const WORDS=/[\p{L}\p{N}]{2}\s+[\p{L}\p{N}]{2}/u,FILE_NAME=/^[^\n/@]{1,120}\.[A-Za-z0-9]{2,5}$/,FILE_KEYS=new Set(['name','file_name','filename']);
+const DIGIT_RUN=/(?<![\p{L}\p{N}])\d(?:[ \t.-]?\d){8,}(?![\p{L}\p{N}])/u,IBAN_SHAPE=/(?<![\p{L}\p{N}])[A-Z]{2}\d{2}[A-Z0-9]{8,}/u;
+const sensitive=value=>value.includes('@')||DIGIT_RUN.test(value)||IBAN_SHAPE.test(value);
 const SPACELESS=/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]{2,}/u;
 const UUID=/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi,IGNORABLE=/\p{Default_Ignorable_Code_Point}/gu;
 // A lower-case kebab-case token is a page's flag (`features`: `beta-imagegen`, real campaign 0.7.7), not a word.
@@ -635,7 +679,9 @@ function decoded(value){
  // shortcut: text interleaved with controls (one in eight characters or more) is not read; upgrade if a capture shows it.
  // Text in UTF-16 (every other byte zero) is half controls as UTF-8: it is read as UTF-16 instead.
  if(/^[A-Za-z0-9+/_-]{16,}={0,2}$/.test(value)){try{
-  const bytes=Uint8Array.from(atob(value.replaceAll('-','+').replaceAll('_','/').replace(/=+$/,'').padEnd(Math.ceil(value.replace(/=+$/,'').length/4)*4,'=')),c=>c.charCodeAt(0));
+  // Two `=` at most here, all at the end.
+  const bare=value.replaceAll('=','').replaceAll('-','+').replaceAll('_','/');
+  const bytes=Uint8Array.from(atob(bare.padEnd(Math.ceil(bare.length/4)*4,'=')),c=>c.codePointAt(0));
   const wide=bytes.length%2===0?['le','be'].find((_,odd)=>bytes.every((b,i)=>i%2!==odd||b===0)):undefined;
   const text=new TextDecoder(wide?'utf-16'+wide:'utf-8',{fatal:true}).decode(bytes),kept=text.replaceAll(CONTROLS,'');
   if(kept.length*8>=text.length*7){out.push(text.replaceAll(CONTROLS,' '));}
@@ -649,7 +695,7 @@ function prose(body,rule,skip=new Set()){
  const text=(value,key,depth)=>{
   if(names.has(value)){return false;}
   if(/^\s*[[{]/.test(value)){try{return walk(strictJSON(value,BODY_LIMIT),key,depth+1);}catch{/* not JSON: read as text */}}
-  if(FILE_NAME.test(value)&&(FILE_KEYS.includes(key)||value.trim().split(/\s+/).length<=4)){return false;}
+  if(FILE_NAME.test(value)&&(FILE_KEYS.has(key)||value.trim().split(/\s+/).length<=4)){return false;}
   const flat=value.replace(UUID,' ').replace(IGNORABLE,' ');
   // `_` joins words only between three letter runs, and only when the value is not a lower-case
   // identifier of eight parts or fewer: a page's own field names and constants are written that way
@@ -658,7 +704,7 @@ function prose(body,rule,skip=new Set()){
   // connector (`＿`, `‿`) joins words the same way: otherwise any prose written with one passed.
   const parts=flat.split(/\p{Pc}+/u),snake=/(?:^|\p{Pc})\p{L}{2,}\p{Pc}+\p{L}{2,}\p{Pc}+\p{L}{2,}(?:\p{Pc}|$)/u.test(flat)&&(/[^a-z0-9_]/.test(flat)||parts.length>=9);
   // `_` between the groups of a value is a separator too (`4970_1012_3456_7894`, `IBAN_FR76_3000_…`).
-  if(WORDS.test(snake?parts.join(' '):flat)||SPACELESS.test(flat)||SENSITIVE.test(flat)||parts.length>1&&SENSITIVE.test(parts.join(' '))){return true;}
+  if(WORDS.test(snake?parts.join(' '):flat)||SPACELESS.test(flat)||sensitive(flat)||parts.length>1&&sensitive(parts.join(' '))){return true;}
   return depth<40&&decoded(value).some(next=>text(next,key,depth+1));
  };
  const walk=(value,key,depth)=>{
@@ -668,7 +714,7 @@ function prose(body,rule,skip=new Set()){
   if(!value||typeof value!=='object'){return false;}
   if(Array.isArray(value)){
    const strings=value.filter(v=>typeof v==='string'&&!names.has(v));
-   if(strings.filter(v=>LIST_WORD.test(v)).length>=3||SENSITIVE.test(strings.join(' ').replace(UUID,' '))){return true;}
+   if(strings.filter(v=>LIST_WORD.test(v)).length>=3||sensitive(strings.join(' ').replace(UUID,' '))){return true;}
    return value.some(v=>walk(v,key,depth+1));
   }
   return Object.entries(value).some(([k,v])=>text(k,'',depth)||walk(v,k,depth+1));
@@ -775,6 +821,8 @@ function bodyModel(match,details){
  const model=canonicalModel(raw,match.rule,match.provider.id),map=match.rule.model_map;
  return {model,known:model!==undefined&&(!map||typeof map!=='object'||Object.hasOwn(map,raw))};
 }
+// Every path of the directory a route sits in.
+function directoryGlob(path){return path.slice(0,path.lastIndexOf('/')+1)+'*';}
 // A send the server may still route to a prompt route although the glob misses it: trailing
 // slash, other letter case, another method, or a sibling RPC of the same service directory
 // (`sibling`). It is decided on that route's header like the route itself, so a refused or
@@ -785,7 +833,8 @@ function bodyModel(match,details){
 // never is. `near`: not the route itself, so it never takes the DOM record of a send.
 function nearRoute(provider,details,url){
  if(details.method==='OPTIONS'){return null;}
- const host=hostOf(url),path=routedPath(url.pathname).toLowerCase().replace(/\/+$/,''),read=['GET','HEAD'].includes(details.method);
+ // routedPath leaves no run of slashes: one at most to drop.
+ const host=hostOf(url),path=routedPath(url.pathname).toLowerCase().replace(/\/$/,''),read=['GET','HEAD'].includes(details.method);
  if(read&&!details.requestBody&&!url.search){return null;}
  const prompts=(provider.network||[]).filter(n=>(n.kind||'prompt')==='prompt'&&n.host===host);
  const same=prompts.find(n=>glob(n.path.toLowerCase(),path));
@@ -794,7 +843,7 @@ function nearRoute(provider,details,url){
  // A sub-route of the send itself (`<route>/prepare`) is a sibling read for drafts (`subFacts`).
  const sub=prompts.find(n=>glob(n.path.toLowerCase()+'/*',path));
  if(sub){return {provider,rule:sub,near:true,sibling:true,sub:true};}
- const rule=prompts.find(n=>glob(n.path.toLowerCase().replace(/[^/]*$/,'*'),path));
+ const rule=prompts.find(n=>glob(directoryGlob(n.path.toLowerCase()),path));
  return rule?{provider,rule,near:true,sibling:true}:null;
 }
 // The candidate text paths, tried in order, the first one to yield text winning.
@@ -843,6 +892,27 @@ function siblingNames(body,candidate){
  const parent=candidate.split('.').slice(0,-1).join('.');
  return parent?valuesAt(body,parent).flatMap(item=>item&&typeof item==='object'?Object.values(item).flat():[]).filter(v=>typeof v==='string'&&FILE_NAME.test(v)).slice(0,64):[];
 }
+function readRouteBody(details,rule){
+ if(rule.body_format==='protobuf'){return protobufBody(details.requestBody,undefined,rule);}
+ return rule.form_field?decodeFormField(details,rule.form_field):decodeBody(details);
+}
+// A provider may state its model only in a request header holding JSON
+// (`model_header`); `model_path` then walks that
+// document instead of the body.
+async function observedModel(match,body,headers){
+ const {provider,rule}=match;
+ if(!rule.model_header){return canonicalModel(only(body,rule.model_path,MODEL_SHAPE),rule,provider.id);}
+ let list=null;try{list=await headers;}catch{/* no header: model unknown */}
+ return headerModel(match,list).model;
+}
+// Attached file names, when the request states them — this is the only path
+// where interception of the file picker does not exist. Several values are
+// legitimate here, as with text: it is not an ambiguity. Never their
+// content, and the policy decides afterward whether they are kept.
+function attachedNames(body,rule){
+ if(!rule.files_path){return [];}
+ return valuesAt(body,rule.files_path).filter(name=>typeof name==='string'&&name.length>0&&name.length<=200&&![...name].some(c=>c.codePointAt(0)<32||c.codePointAt(0)===127)).slice(0,20);
+}
 // `headers`: the request headers, or a promise of them. `webRequest` only states them in
 // `onBeforeSendHeaders`, after the body; it is awaited only by a rule that reads one.
 export async function observeRequest(details,catalog,modelEnabled=false,headers=null){
@@ -851,7 +921,7 @@ export async function observeRequest(details,catalog,modelEnabled=false,headers=
  if(!match){return null;}
  // A session's terminate beacon carries no message: no prompt, not even an empty one (real campaign 0.7.8).
  if(match.rule.form_field&&emptyBeacon(details)){return null;}
- const {provider,rule}=match,{body:decoded,body_bytes}=rule.body_format==='protobuf'?protobufBody(details.requestBody,undefined,rule):rule.form_field?decodeFormField(details,rule.form_field):await decodeBody(details);
+ const {provider,rule}=match,{body:decoded,body_bytes}=await readRouteBody(details,rule);
  const body=unwrapFields(decoded,rule.json_fields);
  // One route can carry two body shapes: a provider may name the text `content[*].text` when
  // it opens a thread and `messageInput[*].text` afterwards. Two rules cannot settle
@@ -861,14 +931,7 @@ export async function observeRequest(details,catalog,modelEnabled=false,headers=
  // versions of its interface.
  const texts=textsAt(body,rule);
  const text=texts.join('');
- // A provider may state its model only in a request header holding JSON
- // (`model_header`); `model_path` then walks that
- // document instead of the body.
- let model;
- if(modelEnabled){
-  if(rule.model_header){let list=null;try{list=await headers;}catch{/* no header: model unknown */}model=headerModel(match,list).model;}
-  else{model=canonicalModel(only(body,rule.model_path,MODEL_SHAPE),rule,provider.id);}
- }
+ const model=modelEnabled?await observedModel(match,body,headers):undefined;
  // The reasoning effort the request asked for. Providers name it differently
  // (`effort`, `thinking_effort`), hence its own path in the rule; the page only ever
  // shows it fused into a translated model label.
@@ -880,11 +943,7 @@ export async function observeRequest(details,catalog,modelEnabled=false,headers=
  // only source left -- which on a provider that changes conversation without reloading
  // is exactly the source that fails.
  const conversation=only(body,rule.conversation_path,/^[A-Za-z0-9_-]{1,200}$/)??segmentOf(url,rule.conversation_url_segment);
- // Attached file names, when the request states them — this is the only path
- // where interception of the file picker does not exist. Several values are
- // legitimate here, as with text: it is not an ambiguity. Never their
- // content, and the policy decides afterward whether they are kept.
- const files=(rule.files_path?valuesAt(body,rule.files_path):[]).filter(name=>typeof name==='string'&&name.length>0&&name.length<=200&&![...name].some(c=>c.codePointAt(0)<32||c.codePointAt(0)===127)).slice(0,20);
+ const files=attachedNames(body,rule);
  // The account state is a property of the measured route, stated by the signed rule,
  // never read from the body: signed-out ChatGPT sends through `/unauth-mweb/` and names
  // no model, and this is what tells that exchange apart from an unknown model.

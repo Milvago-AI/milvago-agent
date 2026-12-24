@@ -74,6 +74,90 @@ pub struct Parsed {
     pub user: String,
     pub principal: String,
 }
+/// Whether an operation is unknown, carries a field of another one or lacks its own.
+fn operation_fields_refused(request: &Request) -> bool {
+    let inspect = matches!(request.op.as_str(), "browser_inspect" | "browser_submit");
+    let event = matches!(request.op.as_str(), "browser_event" | "browser_submit");
+    let health = request.op == "browser_health";
+    let receipt = request.op == "browser_receipt";
+    let complete = request.op == "browser_complete";
+    let cancelled=matches!(request.op.as_str(),"browser_cancelled"|"browser_confirm");
+    !matches!(
+        request.op.as_str(),
+        "browser_policy"
+            | "browser_inspect"
+            | "browser_event"
+            | "browser_catalog"
+            | "browser_health"
+            | "browser_submit"
+            | "browser_receipt"
+            | "browser_complete"
+            | "browser_cancelled"
+            | "browser_confirm"
+    ) || (complete != request.completion.is_some())
+        || (!inspect
+        && (request.provider.is_some()
+            || request.text.is_some()
+            || request.upload.is_some()
+            || request.check_model.is_some()
+            || request.observation.is_some()
+            || request.model.is_some()
+            || request.platform_id.is_some()))
+        || ((!event && request.event.is_some())
+            || (!event && !receipt && !complete && !cancelled && request.delivery_id.is_some()))
+        || (health != request.batch.is_some())
+}
+fn delivery_identity(request: &Request) -> Result<()> {
+    uuid::Uuid::parse_str(
+        request
+            .delivery_id
+            .as_deref()
+            .ok_or("delivery identity missing")?,
+    )?;
+    Ok(())
+}
+fn check_receipt(request: &Request, fields: &Value) -> Result<()> {
+    if fields
+        .as_object()
+        .ok_or("browser receipt fields refused")?
+        .keys()
+        .any(|k| {
+            !matches!(
+                k.as_str(),
+                "protocol" | "op" | "challenge" | "tool" | "delivery_id" | "expected_authority"
+            )
+        })
+    {
+        return Err("browser receipt fields refused".into());
+    }
+    delivery_identity(request)
+}
+fn check_inspection(request: &Request) -> Result<()> {
+    if !request.provider.as_deref().is_some_and(crate::domain_ok)
+        || request.text.as_ref().is_none_or(|s| s.len() > 32 * 1024)
+        || request.upload.is_none()
+        || request.model.as_ref().is_some_and(|s| s.len() > 200)
+        || request.platform_id.as_ref().is_some_and(|s| s.len() > 80)
+    {
+        return Err("browser inspection fields refused".into());
+    }
+    #[cfg(not(feature = "model-control"))]
+    if request.check_model == Some(true) || request.model.is_some() {
+        return Err("model control unavailable".into());
+    }
+    Ok(())
+}
+fn check_event(request: &Request) -> Result<()> {
+    delivery_identity(request)?;
+    if request
+        .event
+        .as_ref()
+        .is_none_or(|e| !e.is_object() || e["tool"] != request.tool)
+    {
+        return Err("browser event fields refused".into());
+    }
+    Ok(())
+}
 fn decode(value: &Value) -> Result<(Request, String, Value)> {
     let wrapper: Wrapper = serde_json::from_value(value.clone())?;
     if wrapper.protocol != PROTOCOL
@@ -101,105 +185,30 @@ fn decode(value: &Value) -> Result<(Request, String, Value)> {
     {
         return Err("browser request identity refused".into());
     }
-    let inspect = matches!(request.op.as_str(), "browser_inspect" | "browser_submit");
-    let event = matches!(request.op.as_str(), "browser_event" | "browser_submit");
-    let health = request.op == "browser_health";
-    let receipt = request.op == "browser_receipt";
-    let complete = request.op == "browser_complete";
-    let cancelled=matches!(request.op.as_str(),"browser_cancelled"|"browser_confirm");
-    if !matches!(
-        request.op.as_str(),
-        "browser_policy"
-            | "browser_inspect"
-            | "browser_event"
-            | "browser_catalog"
-            | "browser_health"
-            | "browser_submit"
-            | "browser_receipt"
-            | "browser_complete"
-            | "browser_cancelled"
-            | "browser_confirm"
-    ) || (complete != request.completion.is_some())
-        || (!inspect
-        && (request.provider.is_some()
-            || request.text.is_some()
-            || request.upload.is_some()
-            || request.check_model.is_some()
-            || request.observation.is_some()
-            || request.model.is_some()
-            || request.platform_id.is_some()))
-        || ((!event && request.event.is_some())
-            || (!event && !receipt && !complete && !cancelled && request.delivery_id.is_some()))
-        || (health != request.batch.is_some())
-    {
+    if operation_fields_refused(&request) {
         return Err("browser operation fields refused".into());
     }
-    if receipt || cancelled {
-        if fields
-            .as_object()
-            .ok_or("browser receipt fields refused")?
-            .keys()
-            .any(|k| {
-                !matches!(
-                    k.as_str(),
-                    "protocol" | "op" | "challenge" | "tool" | "delivery_id" | "expected_authority"
-                )
-            })
-        {
-            return Err("browser receipt fields refused".into());
-        }
-        uuid::Uuid::parse_str(
-            request
-                .delivery_id
-                .as_deref()
-                .ok_or("delivery identity missing")?,
-        )?;
+    let op = request.op.as_str();
+    if matches!(op, "browser_receipt" | "browser_cancelled" | "browser_confirm") {
+        check_receipt(&request, &fields)?;
     }
     if let Some(id)=&request.approval_id {
         if request.op!="browser_submit"||uuid::Uuid::parse_str(id).is_err(){return Err("confirmation identity refused".into());}
     }
-    if complete {
+    if op == "browser_complete" {
         // A completion names the send it enriches, and says nothing else: it carries
         // no event, no text and no decision.
-        uuid::Uuid::parse_str(
-            request
-                .delivery_id
-                .as_deref()
-                .ok_or("delivery identity missing")?,
-        )?;
+        delivery_identity(&request)?;
     }
     // Values go back to a draft being checked, never with an answer or a submission.
-    if request.restoration.is_some() && (request.op != "browser_inspect" || request.observation == Some(true)) {
+    if request.restoration.is_some() && (op != "browser_inspect" || request.observation == Some(true)) {
         return Err("browser restoration refused".into());
     }
-    if inspect {
-        if !request.provider.as_deref().is_some_and(crate::domain_ok)
-            || request.text.as_ref().is_none_or(|s| s.len() > 32 * 1024)
-            || request.upload.is_none()
-            || request.model.as_ref().is_some_and(|s| s.len() > 200)
-            || request.platform_id.as_ref().is_some_and(|s| s.len() > 80)
-        {
-            return Err("browser inspection fields refused".into());
-        }
-        #[cfg(not(feature = "model-control"))]
-        if request.check_model == Some(true) || request.model.is_some() {
-            return Err("model control unavailable".into());
-        }
+    if matches!(op, "browser_inspect" | "browser_submit") {
+        check_inspection(&request)?;
     }
-    if event {
-        uuid::Uuid::parse_str(
-            request
-                .delivery_id
-                .as_deref()
-                .ok_or("delivery identity missing")?,
-        )?;
-        if request
-            .event
-            .as_ref()
-            .is_none_or(|e| !e.is_object() || e["tool"] != request.tool)
-        {
-            return Err("browser event fields refused".into());
-        }
+    if matches!(op, "browser_event" | "browser_submit") {
+        check_event(&request)?;
     }
     Ok((request, cache::hash(&raw), wrapper.caller))
 }
@@ -1387,6 +1396,110 @@ pub fn receive(state: &mut crate::State, request: &Value) -> (Result<Value>, boo
     (reply, changed)
 }
 
+fn receive_health(state: &mut crate::State, request: &Value, batch: &Value,
+    installation: &str, sequence: u64, changed: &mut bool) -> Result<Value> {
+    *changed |= crate::detection::restrict_health_queue(state);
+    let id = uuid::Uuid::parse_str(batch["id"].as_str().ok_or("health identity absent")?)?;
+    if let Some(receipt) = &state.browser_broker_receipt {
+        if receipt.installation != installation || sequence < receipt.sequence {
+            return Err("old health authority".into());
+        }
+        if sequence == receipt.sequence {
+            if receipt.id != id {
+                return Err("health sequence collision".into());
+            }
+            return Ok(json!({"ok":true,"durable":true,"id":id}));
+        }
+    }
+    let policy = crate::shadow::cached(state)?;
+    let mut batch = batch.clone();
+    // Narrows the local copy, not `state`: nothing to report to `changed` here.
+    // The success path below sets it unconditionally; the error paths must not,
+    // or the caller re-encrypts a store that did not move.
+    crate::detection::restrict_health(&mut batch, Some(&policy));
+    let start = milvago_browser_agent::Timestamp::parse_rfc3339(
+        batch["window_start"]
+            .as_str()
+            .ok_or("health window absent")?,
+    )?;
+    if start >= milvago_browser_agent::Timestamp::now() - time::Duration::days(30) {
+        *changed |= crate::detection::enqueue_health(
+            state,
+            &batch,
+            request["tool"].as_str().ok_or("health tool absent")?,
+        )?;
+    }
+    *changed = true;
+    state.browser_broker_receipt = Some(AgentReceipt {
+        installation: installation.into(),
+        sequence,
+        id,
+    });
+    Ok(json!({"ok":true,"durable":true,"id":id}))
+}
+
+/// Queues one event the current policy still collects.
+fn queue_event(state: &mut crate::State, policy: &ShadowPolicy, event: &mut ShadowEvent, owner: String, changed: &mut bool) -> Result<()> {
+    let id = event.id;
+    let occurred = event.occurred_at;
+    let user = event.user.clone();
+    let revision = event.policy_revision;
+    if !policy.config["collection"]["store_file_names"]
+        .as_bool()
+        .unwrap_or(false)
+        || event.policy_revision != policy.revision
+        || crate::shadow::content_expired(policy, event)
+    {
+        event.files.clear()
+    }
+    if !policy.config["collection"]["store_content"]
+        .as_bool()
+        .unwrap_or(false)
+        || event.policy_revision != policy.revision
+        || crate::shadow::content_expired(policy, event)
+    {
+        event.discard_content()
+    }
+    let mut input = serde_json::to_value(&*event)?;
+    let obj = input.as_object_mut().ok_or("invalid broker event")?;
+    for key in ["id", "occurred_at", "user", "dlp"] {
+        obj.remove(key);
+    }
+    *changed = true;
+    // An event the current policy refuses for good (its service was disabled since
+    // SYSTEM admitted it) is acknowledged and dropped, as when collection is off:
+    // refused forever, it would wedge the head of the machine-wide SYSTEM queue.
+    let mut narrow=policy.clone();
+    if event.dlp.is_some() {narrow.config["collection"]["enabled"]=json!(true);}
+    if crate::shadow::browser_event(&narrow, state.detection.revision, input.clone()).is_err() {
+        return Ok(());
+    }
+    let mut prepared=crate::shadow::browser_event(&narrow,state.detection.revision,input)?;
+    prepared.dlp=event.dlp.clone();
+    let size=crate::shadow::fit_event(&mut prepared)?;
+    crate::config::current().queue.check(state,1,size)?;
+    if state.shadow_queue.iter().any(|queued| queued.id == id) {
+        return Err("browser queue identity collision".into());
+    }
+    let generated=prepared.id;
+    state.shadow_queue.push(prepared);
+    let received = state
+        .shadow_queue
+        .iter_mut()
+        .find(|e| e.id == generated)
+        .ok_or("broker event not queued")?;
+    received.id = id;
+    received.occurred_at = occurred;
+    received.user = user;
+    received.policy_revision = revision;
+    // OS attribution is added after parsing; include it in the admission budget.
+    if let Err(error) = crate::browser_queue_quota::claim(state, id, owner) {
+        crate::browser_queue_quota::rollback(state, id);
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn receive_into(state: &mut crate::State, request: &Value, changed: &mut bool) -> Result<Value> {
     if request["caller"]["system"] != true {
         return Err("browser broker requires SYSTEM".into());
@@ -1400,44 +1513,7 @@ fn receive_into(state: &mut crate::State, request: &Value, changed: &mut bool) -
         .filter(|s| *s > 0)
         .ok_or("broker sequence missing")?;
     if let Some(batch) = request.get("batch") {
-        *changed |= crate::detection::restrict_health_queue(state);
-        let id = uuid::Uuid::parse_str(batch["id"].as_str().ok_or("health identity absent")?)?;
-        if let Some(receipt) = &state.browser_broker_receipt {
-            if receipt.installation != installation || sequence < receipt.sequence {
-                return Err("old health authority".into());
-            }
-            if sequence == receipt.sequence {
-                if receipt.id != id {
-                    return Err("health sequence collision".into());
-                }
-                return Ok(json!({"ok":true,"durable":true,"id":id}));
-            }
-        }
-        let policy = crate::shadow::cached(state)?;
-        let mut batch = batch.clone();
-        // Narrows the local copy, not `state`: nothing to report to `changed` here.
-        // The success path below sets it unconditionally; the error paths must not,
-        // or the caller re-encrypts a store that did not move.
-        crate::detection::restrict_health(&mut batch, Some(&policy));
-        let start = milvago_browser_agent::Timestamp::parse_rfc3339(
-            batch["window_start"]
-                .as_str()
-                .ok_or("health window absent")?,
-        )?;
-        if start >= milvago_browser_agent::Timestamp::now() - time::Duration::days(30) {
-            *changed |= crate::detection::enqueue_health(
-                state,
-                &batch,
-                request["tool"].as_str().ok_or("health tool absent")?,
-            )?;
-        }
-        *changed = true;
-        state.browser_broker_receipt = Some(AgentReceipt {
-            installation: installation.into(),
-            sequence,
-            id,
-        });
-        return Ok(json!({"ok":true,"durable":true,"id":id}));
+        return receive_health(state, request, batch, installation, sequence, changed);
     }
     let owner = crate::browser_queue_quota::broker_owner(request)?;
     let mut event: ShadowEvent = serde_json::from_value(request["event"].clone())?;
@@ -1462,64 +1538,7 @@ fn receive_into(state: &mut crate::State, request: &Value, changed: &mut bool) -
     let collect = policy.config["collection"]["enabled"]==true ||
         (event.dlp.as_ref().is_some_and(|t|t.valid()) && crate::shadow::dlp_transport::journal(&policy));
     if collect {
-        let id = event.id;
-        let occurred = event.occurred_at;
-        let user = event.user.clone();
-        let revision = event.policy_revision;
-        if !policy.config["collection"]["store_file_names"]
-            .as_bool()
-            .unwrap_or(false)
-            || event.policy_revision != policy.revision
-            || crate::shadow::content_expired(&policy, &event)
-        {
-            event.files.clear()
-        }
-        if !policy.config["collection"]["store_content"]
-            .as_bool()
-            .unwrap_or(false)
-            || event.policy_revision != policy.revision
-            || crate::shadow::content_expired(&policy, &event)
-        {
-            event.discard_content()
-        }
-        let mut input = serde_json::to_value(&event)?;
-        let obj = input.as_object_mut().ok_or("invalid broker event")?;
-        for key in ["id", "occurred_at", "user", "dlp"] {
-            obj.remove(key);
-        }
-        *changed = true;
-        // An event the current policy refuses for good (its service was disabled since
-        // SYSTEM admitted it) is acknowledged and dropped, as when collection is off:
-        // refused forever, it would wedge the head of the machine-wide SYSTEM queue.
-        let mut narrow=policy.clone();
-        if event.dlp.is_some() {narrow.config["collection"]["enabled"]=json!(true);}
-        if crate::shadow::browser_event(&narrow, state.detection.revision, input.clone()).is_err() {
-            state.browser_broker_receipt = Some(AgentReceipt { installation: installation.into(), sequence, id });
-            return Ok(json!({"ok":true,"durable":true,"id":id}));
-        }
-        let mut prepared=crate::shadow::browser_event(&narrow,state.detection.revision,input)?;
-        prepared.dlp=event.dlp.clone();
-        let size=crate::shadow::fit_event(&mut prepared)?;
-        crate::config::current().queue.check(state,1,size)?;
-        if state.shadow_queue.iter().any(|queued| queued.id == id) {
-            return Err("browser queue identity collision".into());
-        }
-        let generated=prepared.id;
-        state.shadow_queue.push(prepared);
-        let received = state
-            .shadow_queue
-            .iter_mut()
-            .find(|e| e.id == generated)
-            .ok_or("broker event not queued")?;
-        received.id = id;
-        received.occurred_at = occurred;
-        received.user = user;
-        received.policy_revision = revision;
-        // OS attribution is added after parsing; include it in the admission budget.
-        if let Err(error) = crate::browser_queue_quota::claim(state, id, owner) {
-            crate::browser_queue_quota::rollback(state, id);
-            return Err(error);
-        }
+        queue_event(state, &policy, &mut event, owner, changed)?;
     }
     *changed = true;
     state.browser_broker_receipt = Some(AgentReceipt {

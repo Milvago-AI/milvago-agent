@@ -46,6 +46,8 @@ pub(crate) struct Observation {
     last_positive: u64,
 }
 pub(crate) struct Effect { pub save: bool, pub clear_masked: bool }
+/// One policy probe's answer, with the clock and boot of the caller that sent it.
+pub(crate) struct Probe<'a> { pub input: Input, pub ticket: u64, pub interactive_boot: Option<&'a str>, pub tick: u64 }
 impl Observation {
     #[cfg(test)]
     pub fn epoch(&self) -> u64 { self.epoch }
@@ -74,8 +76,8 @@ impl Observation {
     fn advance(&mut self) -> Result<()> {
         self.epoch = self.epoch.checked_add(1).ok_or("cache authority epoch exhausted")?; Ok(())
     }
-    pub fn observe(&mut self, journal: &mut Journal, keys: &Keys, queue: &mut Queue,
-        input: Input, ticket: u64, interactive_boot: Option<&str>, tick: u64) -> Result<Effect> {
+    pub fn observe(&mut self, journal: &mut Journal, keys: &Keys, queue: &mut Queue, probe: Probe) -> Result<Effect> {
+        let Probe { input, ticket, interactive_boot, tick } = probe;
         let authorized = if let Input::Authorized { response, policy } = &input {
             Some(authorized_state(response, policy)?)
         } else { None };
@@ -121,23 +123,27 @@ impl Observation {
                 Ok(Effect { save: true, clear_masked: true })
             }
             Input::Authorized { response, policy } => {
-                let (stamp, (generation, revision, catalog)) = authorized.ok_or("agent normalized state absent")?;
-                if policy.revision < journal.policy_revision || catalog < journal.catalog_revision
-                    || self.live_floor.is_some_and(|old| generation < old.0 || policy.revision < old.1 || catalog < old.2) {
-                    return Err("older live authority response refused".into());
-                }
-                let changed = self.live_stamp.as_ref().map_or_else(|| !matches(&response, journal), |old| old != &stamp);
-                if changed || self.presence.is_some_and(|presence| presence != Presence::Valid) { self.advance()?; }
-                self.presence = Some(Presence::Valid); self.live_stamp = Some(stamp);
-                self.live_floor = Some((generation, revision, catalog));
-                self.last_positive = self.last_positive.max(ticket);
-                if changed {
-                    queue.restrict(Some(&policy), journal.generation);
-                    if !matches(&response, journal) { journal.armed = false; journal.deadline = None; }
-                }
-                Ok(Effect { save: changed, clear_masked: changed })
+                let state = authorized.ok_or("agent normalized state absent")?;
+                self.authorize(journal, queue, &response, &policy, state, ticket)
             }
         }
+    }
+    fn authorize(&mut self, journal: &mut Journal, queue: &mut Queue, response: &Value, policy: &ShadowPolicy,
+        (stamp, (generation, revision, catalog)): (String, (u64, u64, u64)), ticket: u64) -> Result<Effect> {
+        if policy.revision < journal.policy_revision || catalog < journal.catalog_revision
+            || self.live_floor.is_some_and(|old| generation < old.0 || policy.revision < old.1 || catalog < old.2) {
+            return Err("older live authority response refused".into());
+        }
+        let changed = self.live_stamp.as_ref().map_or_else(|| !matches(response, journal), |old| old != &stamp);
+        if changed || self.presence.is_some_and(|presence| presence != Presence::Valid) { self.advance()?; }
+        self.presence = Some(Presence::Valid); self.live_stamp = Some(stamp);
+        self.live_floor = Some((generation, revision, catalog));
+        self.last_positive = self.last_positive.max(ticket);
+        if changed {
+            queue.restrict(Some(policy), journal.generation);
+            if !matches(response, journal) { journal.armed = false; journal.deadline = None; }
+        }
+        Ok(Effect { save: changed, clear_masked: changed })
     }
 }
 

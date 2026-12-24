@@ -1,5 +1,14 @@
-use crate::*;
+#[cfg(windows)]
+use crate::FieldBudget;
+use crate::{Budget, MAX_RESPONSE, coverage, identity, vm};
+#[cfg(windows)]
+use milvago_discovery_engine::MAX_ENTITIES;
+use milvago_discovery_engine::{CoverageStatus, Snapshot, identifier};
+#[cfg(any(windows, test))]
+use milvago_discovery_engine::{EntityKind, Field, Source};
 use serde::Deserialize;
+#[cfg(windows)]
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug)]
 pub enum Query {
@@ -412,6 +421,90 @@ fn vmware_label(path: &str) -> Option<String> {
     inventory_label(file.get(..file.len() - 4)?)
 }
 
+fn virtualbox_rows(text: &str) -> Result<Vec<u8>, &'static str> {
+    let mut rows = vec![];
+    let mut id = None;
+    let mut running = false;
+    let mut display_name = None;
+    let mut pending_name = None;
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("Name:") {
+            pending_name = inventory_label(value);
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("UUID:") {
+            if let Some(id) = id.take() {
+                rows.push(serde_json::json!({"uuid":id,"running":running,"tools_available":false,"display_name":display_name.take()}));
+            }
+            let value = value.trim();
+            if !uuid(value) {
+                return Err("invalid_vm_identity");
+            }
+            id = Some(value.to_ascii_lowercase());
+            display_name = pending_name.take();
+            running = false;
+        }
+        if let Some(value) = line.strip_prefix("State:") {
+            running = value.trim().starts_with("running");
+        }
+        if rows.len() > 100 {
+            return Err("vm_limit");
+        }
+    }
+    if let Some(id) = id {
+        rows.push(serde_json::json!({"uuid":id,"running":running,"tools_available":false,"display_name":display_name.take()}));
+    }
+    serde_json::to_vec(&rows).map_err(|_| "invalid_inventory")
+}
+
+fn vmware_rows(text: &str) -> Result<Vec<u8>, &'static str> {
+    // vmrun lists only running guests. A missing entry is not proof that a VM does not exist.
+    let mut rows = vec![];
+    for line in text.lines().skip(1).filter(|l| !l.trim().is_empty()) {
+        if rows.len() >= 100 || line.len() > 4096 {
+            return Err("vm_limit");
+        }
+        rows.push(serde_json::json!({"uuid":identity("vmx",&[line.trim()]),"running":true,"tools_available":false,"display_name":vmware_label(line.trim())}));
+    }
+    serde_json::to_vec(&rows).map_err(|_| "invalid_inventory")
+}
+
+fn libvirt_rows(
+    text: &str,
+    reader: &impl Reader,
+    budget: &Budget<'_>,
+) -> Result<Vec<u8>, &'static str> {
+    let ids: Vec<_> = text
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(101)
+        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    if ids.len() > 100
+        || ids
+            .iter()
+            .any(|id| !uuid(id) || !seen.insert(id.to_ascii_lowercase()))
+    {
+        return Err("invalid_vm_identity");
+    }
+    let mut rows = vec![];
+    for value in ids {
+        budget.check()?;
+        let state = reader.read(Query::LibvirtState(value.into()), budget);
+        budget.check()?;
+        // The system list already proves registration. A vanished or
+        // denied state must not erase siblings or authorize guest access.
+        // Libvirt inventory coverage remains partial for every run.
+        let running = state.as_deref().is_ok_and(|bytes| {
+            bytes.len() <= 80
+                && std::str::from_utf8(bytes).is_ok_and(|text| text.trim() == "running")
+        });
+        rows.push(serde_json::json!({"uuid":value.to_ascii_lowercase(),"running":running,"tools_available":false}));
+    }
+    serde_json::to_vec(&rows).map_err(|_| "invalid_inventory")
+}
+
 pub fn normalize(
     query: Query,
     bytes: &[u8],
@@ -437,89 +530,18 @@ pub fn normalize(
             crate::user_vm::validate(bytes, None, desktop)?;
             Ok(bytes.to_vec())
         }
-        Query::VirtualBox => {
-            let mut rows = vec![];
-            let mut id = None;
-            let mut running = false;
-            let mut display_name = None;
-            let mut pending_name = None;
-            for line in text.lines() {
-                if let Some(value) = line.strip_prefix("Name:") {
-                    pending_name = inventory_label(value);
-                    continue;
-                }
-                if let Some(value) = line.strip_prefix("UUID:") {
-                    if let Some(id) = id.take() {
-                        rows.push(serde_json::json!({"uuid":id,"running":running,"tools_available":false,"display_name":display_name.take()}));
-                    }
-                    let value = value.trim();
-                    if !uuid(value) {
-                        return Err("invalid_vm_identity");
-                    }
-                    id = Some(value.to_ascii_lowercase());
-                    display_name = pending_name.take();
-                    running = false;
-                }
-                if let Some(value) = line.strip_prefix("State:") {
-                    running = value.trim().starts_with("running");
-                }
-                if rows.len() > 100 {
-                    return Err("vm_limit");
-                }
-            }
-            if let Some(id) = id {
-                rows.push(serde_json::json!({"uuid":id,"running":running,"tools_available":false,"display_name":display_name.take()}));
-            }
-            serde_json::to_vec(&rows).map_err(|_| "invalid_inventory")
-        }
-        Query::VMware => {
-            // vmrun lists only running guests. A missing entry is not proof that a VM does not exist.
-            let mut rows = vec![];
-            for line in text.lines().skip(1).filter(|l| !l.trim().is_empty()) {
-                if rows.len() >= 100 || line.len() > 4096 {
-                    return Err("vm_limit");
-                }
-                rows.push(serde_json::json!({"uuid":identity("vmx",&[line.trim()]),"running":true,"tools_available":false,"display_name":vmware_label(line.trim())}));
-            }
-            serde_json::to_vec(&rows).map_err(|_| "invalid_inventory")
-        }
-        Query::Libvirt => {
-            let ids: Vec<_> = text
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .take(101)
-                .collect();
-            let mut seen = std::collections::BTreeSet::new();
-            if ids.len() > 100
-                || ids
-                    .iter()
-                    .any(|id| !uuid(id) || !seen.insert(id.to_ascii_lowercase()))
-            {
-                return Err("invalid_vm_identity");
-            }
-            let mut rows = vec![];
-            for value in ids {
-                budget.check()?;
-                let state = reader.read(Query::LibvirtState(value.into()), budget);
-                budget.check()?;
-                // The system list already proves registration. A vanished or
-                // denied state must not erase siblings or authorize guest access.
-                // Libvirt inventory coverage remains partial for every run.
-                let running = state.as_deref().is_ok_and(|bytes| {
-                    bytes.len() <= 80
-                        && std::str::from_utf8(bytes).is_ok_and(|text| text.trim() == "running")
-                });
-                rows.push(serde_json::json!({"uuid":value.to_ascii_lowercase(),"running":running,"tools_available":false}));
-            }
-            serde_json::to_vec(&rows).map_err(|_| "invalid_inventory")
-        }
+        Query::VirtualBox => virtualbox_rows(text),
+        Query::VMware => vmware_rows(text),
+        Query::Libvirt => libvirt_rows(text, reader, budget),
         _ => Err("unsupported_query"),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::{empty, fact};
+    use milvago_discovery_engine::{Engine, Entity, validate_snapshot};
+    use std::collections::BTreeMap;
     #[test]
     fn owner_inventory_supplements_legacy_identity_without_guest_authority() {
         use super::*;

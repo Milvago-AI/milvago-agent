@@ -1,8 +1,10 @@
 //! Hypervisor-owned live interface mappings, never names inferred from a VM process.
 use crate::{
+    Budget,
     system::{Machine, Query, Reader},
-    *,
+    vm,
 };
+use milvago_discovery_engine::identifier;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Interface {
@@ -124,6 +126,7 @@ pub fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{sync::atomic::AtomicBool, time::Duration};
     const HEADER: &str = " Interface   Type     Source   Model    MAC\n-------------------------------------------------------\n";
     #[test]
     fn live_interfaces_reject_ambiguity_paths_and_injected_rows_atomically() {
@@ -176,8 +179,11 @@ mod tests {
 pub use native::Guard;
 #[cfg(target_os = "linux")]
 mod native {
-    use super::*;
-    use std::os::unix::fs::MetadataExt;
+    use super::Interface;
+    use std::{
+        os::unix::fs::MetadataExt,
+        time::{Duration, Instant},
+    };
     pub struct Guard {
         pub interface: Interface,
         directory: std::fs::File,

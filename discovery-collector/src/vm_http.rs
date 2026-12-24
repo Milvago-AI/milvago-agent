@@ -1,14 +1,25 @@
 //! Bounded VM endpoint candidates. DHCP alone never establishes response origin.
-#[cfg(target_os = "linux")]
-use crate::system::Query;
+#[cfg(any(target_os = "linux", test))]
+use crate::identity;
 use crate::{
+    Budget, coverage, http,
     system::{Machine, Reader},
     vm_network::Interface,
-    *,
 };
 #[cfg(target_os = "linux")]
-use std::net::SocketAddr;
+use crate::{host, system::Query, vm, vm_network};
+#[cfg(any(target_os = "linux", test))]
+use milvago_discovery_engine::EntityKind;
+use milvago_discovery_engine::{CoverageStatus, Snapshot};
+#[cfg(target_os = "linux")]
+use milvago_discovery_engine::{MAX_ENTITIES, Relation, RelationKind};
 use std::net::{IpAddr, Ipv4Addr};
+#[cfg(target_os = "linux")]
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
 
 pub fn addresses(
     bytes: &[u8],
@@ -316,7 +327,11 @@ pub fn attribute(
                     .join("master"),
             )
             .ok()
-            .and_then(|p| p.file_name().and_then(|v| v.to_str()).map(str::to_owned))
+            .and_then(|p| {
+                p.file_name()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .map(str::to_owned)
+            })
             .unwrap_or_else(|| probe.guard.interface.name.clone());
             let neighbor = match ip {
                 IpAddr::V4(ip) => {
@@ -375,7 +390,7 @@ pub fn attribute(
 
 #[cfg(target_os = "linux")]
 mod native {
-    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
     pub(super) fn is_local(ip: IpAddr) -> bool {
         let mut addresses = std::ptr::null_mut();
         if unsafe { libc::getifaddrs(&mut addresses) } != 0 {
@@ -422,6 +437,11 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::empty;
+    use milvago_discovery_engine::{
+        Catalog, Coverage, Engine, Entity, Fact, Field, Relation, RelationKind, Source,
+    };
+    use std::collections::BTreeMap;
     #[test]
     fn vm_endpoint_identity_keeps_history_separate_and_rewrites_graph_references() {
         let address: std::net::SocketAddr = "[fd42::2]:32145".parse().unwrap();

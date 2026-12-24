@@ -75,13 +75,13 @@ export async function exchangeCode(client, authorization, expectedEmail, request
 
 export function publicIdentity(publicKey, itemId) {
   requireValue(typeof publicKey === 'string' && publicKey.length > 0 && publicKey.length <= 16384, 'Missing or oversized store public key');
-  const base64 = publicKey.trim().replace(/^-----BEGIN PUBLIC KEY-----\s*/, '').replace(/\s*-----END PUBLIC KEY-----$/, '').replace(/\s/g, '');
+  const base64 = publicKey.trim().replace(/^-----BEGIN PUBLIC KEY-----/, '').replace(/-----END PUBLIC KEY-----$/, '').replace(/\s/g, '');
   requireValue(/^[A-Za-z0-9+/]+={0,2}$/.test(base64), 'Invalid store public key');
   let key;
   try {key = createPublicKey({key:Buffer.from(base64, 'base64'), format:'der', type:'spki'});} catch {throw new Error('Invalid store public key');}
   requireValue(key.asymmetricKeyType === 'rsa' && key.asymmetricKeyDetails.modulusLength >= 2048 && key.asymmetricKeyDetails.modulusLength <= 8192, 'Invalid store RSA public key');
   const der = key.export({format:'der', type:'spki'});
-  const id = [...createHash('sha256').update(der).digest().subarray(0,16)].map(b => String.fromCharCode(97 + (b >> 4), 97 + (b & 15))).join('');
+  const id = [...createHash('sha256').update(der).digest().subarray(0,16)].map(b => String.fromCodePoint(97 + (b >> 4), 97 + (b & 15))).join('');
   requireValue(id === itemId, 'Store public key does not match the configured extension ID');
   return der.toString('base64');
 }

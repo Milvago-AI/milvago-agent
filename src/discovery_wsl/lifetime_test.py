@@ -41,7 +41,8 @@ os._exit(0)
     pidfd = None
     try:
         value = relay.stdout.readline(64).strip()
-        assert value.isdecimal() and 1 < int(value) < 2**31
+        assert value.isdecimal()
+        assert 1 < int(value) < 2**31
         pid = int(value)
         pidfd = os.pidfd_open(pid)
         watcher = select.poll()

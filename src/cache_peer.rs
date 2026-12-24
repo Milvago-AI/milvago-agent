@@ -61,7 +61,7 @@ pub fn browser_session()->Result<()> {
 pub fn relay(pid:u32,edition:&str)->Result<()> {
     if !matches!(edition,"community"|"commercial"){return Err("invalid relay edition".into())}
     let executable=image(pid)?;let folder=if edition=="commercial"{"Commercial"}else{"Browser"};
-    let version=executable.parent().and_then(|p|p.file_name()).and_then(|p|p.to_str()).ok_or("relay version absent")?;
+    let version=executable.parent().and_then(std::path::Path::file_name).and_then(std::ffi::OsStr::to_str).ok_or("relay version absent")?;
     let pieces:Vec<_>=version.split('.').collect();
     if pieces.len()!=3||pieces.iter().any(|p|p.is_empty()||p.len()>5||!p.bytes().all(|b|b.is_ascii_digit())){return Err("relay version invalid".into())}
     if !program_roots().iter().any(|root|same_path(&executable,&root.join("Milvago").join(folder).join("runtime").join(version).join("milvago-relay.exe"))){return Err("relay image refused".into())}

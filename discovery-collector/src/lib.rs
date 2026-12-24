@@ -23,7 +23,9 @@ pub mod vm_http;
 mod vm_http_ndp;
 pub mod vm_network;
 
-use milvago_discovery_engine::*;
+use milvago_discovery_engine::{
+    Coverage, CoverageStatus, Fact, Field, MAX_FACTS, MAX_INPUT, Snapshot, Source, VERSION,
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,

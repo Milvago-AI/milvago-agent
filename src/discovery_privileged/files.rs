@@ -57,7 +57,7 @@ impl Directory {
             return Err("invalid system discovery directory mode".into());
         }
         let parent = Self::open(path.parent().ok_or("missing system discovery parent")?)?;
-        let name = path.file_name().and_then(|s| s.to_str()).ok_or("invalid system discovery directory")?;
+        let name = path.file_name().and_then(std::ffi::OsStr::to_str).ok_or("invalid system discovery directory")?;
         let leaf = Self::leaf(name)?;
         parent.current()?;
         if unsafe { libc::mkdirat(parent.0.as_raw_fd(), leaf.as_ptr(), mode) } != 0

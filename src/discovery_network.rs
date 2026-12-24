@@ -353,7 +353,10 @@ mod host_witness;
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::*;
+    use super::{
+        Arc, AtomicBool, Authorization, BTreeMap, CoverageStatus, Duration, Instant, Mutex, Ordering, Origin, State,
+        collector, now, thread,
+    };
     pub(super) use collector::vm_network::Guard as Binding;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     pub(super) fn origin(
@@ -535,6 +538,164 @@ mod linux {
         }
         Ok(socket)
     }
+    fn set_status(state: &Mutex<State>, status: CoverageStatus) {
+        if let Ok(mut state) = state.lock() {
+            state.status = status;
+        }
+    }
+    fn mark_saturated(state: &Mutex<State>) {
+        if let Ok(mut state) = state.lock() {
+            state.saturated = true;
+        }
+    }
+    /// An expired authorization first drops what it allowed, the capture socket included.
+    fn current_authorization(state: &Mutex<State>, socket: &mut Option<OwnedFd>) -> Option<Authorization> {
+        let mut state = state.lock().ok()?;
+        if state.authorization.expires <= now()
+            || Instant::now() >= state.authorization.deadline
+        {
+            state.observations.clear();
+            state.bindings.clear();
+            *socket = None;
+            state.status = CoverageStatus::Denied;
+        }
+        Some(state.authorization.clone())
+    }
+    /// Opens the capture socket once its retry delay has passed.
+    fn reopen(state: &Mutex<State>, socket: &mut Option<OwnedFd>, retry: &mut Instant) -> bool {
+        if Instant::now() < *retry {
+            thread::sleep(Duration::from_millis(50));
+            return false;
+        }
+        match self::socket() {
+            Ok(fd) => {
+                *socket = Some(fd);
+                set_status(state, CoverageStatus::Partial);
+                true
+            }
+            Err(status) => {
+                set_status(state, status);
+                *retry = Instant::now() + Duration::from_secs(60);
+                false
+            }
+        }
+    }
+    /// Once a second: kernel drops are reported and stale interface bindings released.
+    fn review_window(state: &Mutex<State>, socket: Option<&OwnedFd>) {
+        if let Some(fd) = socket {
+            let mut statistics: libc::tpacket_stats = unsafe { std::mem::zeroed() };
+            let mut length = std::mem::size_of_val(&statistics) as libc::socklen_t;
+            if unsafe {
+                libc::getsockopt(
+                    fd.as_raw_fd(),
+                    libc::SOL_PACKET,
+                    libc::PACKET_STATISTICS,
+                    (&mut statistics as *mut libc::tpacket_stats).cast(),
+                    &mut length,
+                )
+            } == 0
+                && statistics.tp_drops != 0
+            {
+                mark_saturated(state);
+            }
+        }
+        if let Ok(mut state) = state.lock() {
+            state
+                .bindings
+                .retain(|_, binding| Instant::now() < binding.deadline);
+        }
+    }
+    /// Whether a packet is waiting. A broken socket is closed and reopened later.
+    fn readable(state: &Mutex<State>, socket: &mut Option<OwnedFd>, retry: &mut Instant) -> bool {
+        let Some(fd) = socket.as_ref() else {
+            return false;
+        };
+        let mut poll = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut poll, 1, 50) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                *socket = None;
+                *retry = Instant::now() + Duration::from_secs(1);
+            }
+            return false;
+        }
+        if ready == 0 {
+            return false;
+        }
+        if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            *socket = None;
+            *retry = Instant::now() + Duration::from_secs(1);
+            set_status(state, CoverageStatus::Unavailable);
+            return false;
+        }
+        true
+    }
+    fn receive(socket: &mut Option<OwnedFd>, retry: &mut Instant, buffer: &mut [u8]) -> Option<(usize, libc::sockaddr_ll)> {
+        let fd = socket.as_ref()?;
+        let mut address: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+        let mut length = std::mem::size_of_val(&address) as libc::socklen_t;
+        let received = unsafe {
+            libc::recvfrom(
+                fd.as_raw_fd(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                0,
+                (&mut address as *mut libc::sockaddr_ll).cast(),
+                &mut length,
+            )
+        };
+        if received < 0 {
+            if !matches!(
+                std::io::Error::last_os_error().kind(),
+                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+            ) {
+                *socket = None;
+                *retry = Instant::now() + Duration::from_secs(1);
+            }
+            return None;
+        }
+        Some((received as usize, address))
+    }
+    fn record(state: &Mutex<State>, authorization: &Authorization, address: &libc::sockaddr_ll, hello: collector::tls::ClientHello) {
+        // A post-NAT source address can belong to the host without
+        // there being a host socket. Require both current witnesses.
+        let host_socket = address.sll_pkttype == libc::PACKET_OUTGOING as u8
+            && super::host_witness::matches(address.sll_ifindex, &hello);
+        let origin = state.lock().ok().and_then(|mut state| {
+            if host_socket && !state.bindings.contains_key(&address.sll_ifindex) {
+                Some(Origin::Host)
+            } else {
+                origin(
+                    &mut state,
+                    address.sll_ifindex,
+                    address.sll_pkttype,
+                    &address.sll_addr[..(address.sll_halen as usize).min(8)],
+                )
+            }
+        });
+        let Some(origin) = origin else {
+            return;
+        };
+        if let Ok(mut state) = state.lock() {
+            if state.authorization.epoch == authorization.epoch
+                && state.authorization.expires > now()
+                && Instant::now() < state.authorization.deadline
+            {
+                let key = (origin, hello.hostname, hello.remote.port());
+                if state.observations.len() < 1024
+                    || state.observations.contains_key(&key)
+                {
+                    state.observations.insert(key, now());
+                } else {
+                    state.saturated = true;
+                }
+            }
+        }
+    }
     pub(super) fn run(state: Arc<Mutex<State>>, stop: Arc<AtomicBool>) {
         let mut socket: Option<OwnedFd> = None;
         let mut retry = Instant::now();
@@ -542,169 +703,38 @@ mod linux {
         let mut packets = 0;
         let mut buffer = [0u8; 2048];
         while !stop.load(Ordering::Acquire) {
-            let authorization = match state.lock() {
-                Ok(mut state) => {
-                    if state.authorization.expires <= now()
-                        || Instant::now() >= state.authorization.deadline
-                    {
-                        state.observations.clear();
-                        state.bindings.clear();
-                        socket = None;
-                        state.status = CoverageStatus::Denied;
-                    }
-                    state.authorization.clone()
-                }
-                Err(_) => break,
+            let Some(authorization) = current_authorization(&state, &mut socket) else {
+                break;
             };
             if authorization.expires <= now() || Instant::now() >= authorization.deadline {
                 thread::sleep(Duration::from_millis(50));
                 continue;
             }
-            if socket.is_none() {
-                if Instant::now() < retry {
-                    thread::sleep(Duration::from_millis(50));
-                    continue;
-                }
-                match self::socket() {
-                    Ok(fd) => {
-                        socket = Some(fd);
-                        if let Ok(mut state) = state.lock() {
-                            state.status = CoverageStatus::Partial;
-                        }
-                    }
-                    Err(status) => {
-                        if let Ok(mut state) = state.lock() {
-                            state.status = status;
-                        }
-                        retry = Instant::now() + Duration::from_secs(60);
-                        continue;
-                    }
-                }
+            if socket.is_none() && !reopen(&state, &mut socket, &mut retry) {
+                continue;
             }
             if window.elapsed() >= Duration::from_secs(1) {
                 window = Instant::now();
                 packets = 0;
-                if let Some(fd) = &socket {
-                    let mut statistics: libc::tpacket_stats = unsafe { std::mem::zeroed() };
-                    let mut length = std::mem::size_of_val(&statistics) as libc::socklen_t;
-                    if unsafe {
-                        libc::getsockopt(
-                            fd.as_raw_fd(),
-                            libc::SOL_PACKET,
-                            libc::PACKET_STATISTICS,
-                            (&mut statistics as *mut libc::tpacket_stats).cast(),
-                            &mut length,
-                        )
-                    } == 0
-                        && statistics.tp_drops != 0
-                    {
-                        if let Ok(mut state) = state.lock() {
-                            state.saturated = true;
-                        }
-                    }
-                }
-                if let Ok(mut state) = state.lock() {
-                    state
-                        .bindings
-                        .retain(|_, binding| Instant::now() < binding.deadline);
-                }
+                review_window(&state, socket.as_ref());
             }
             if packets >= 256 {
-                if let Ok(mut state) = state.lock() {
-                    state.saturated = true;
-                }
+                mark_saturated(&state);
                 thread::sleep(Duration::from_millis(50));
                 continue;
             }
-            let Some(fd) = &socket else {
+            if !readable(&state, &mut socket, &mut retry) {
+                continue;
+            }
+            let Some((received, address)) = receive(&mut socket, &mut retry, &mut buffer) else {
                 continue;
             };
-            let mut poll = libc::pollfd {
-                fd: fd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let ready = unsafe { libc::poll(&mut poll, 1, 50) };
-            if ready < 0 {
-                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                    socket = None;
-                    retry = Instant::now() + Duration::from_secs(1);
-                }
-                continue;
-            }
-            if ready == 0 {
-                continue;
-            }
-            if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                socket = None;
-                retry = Instant::now() + Duration::from_secs(1);
-                if let Ok(mut state) = state.lock() {
-                    state.status = CoverageStatus::Unavailable;
-                }
-                continue;
-            }
-            let mut address: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
-            let mut length = std::mem::size_of_val(&address) as libc::socklen_t;
-            let received = unsafe {
-                libc::recvfrom(
-                    fd.as_raw_fd(),
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len(),
-                    0,
-                    (&mut address as *mut libc::sockaddr_ll).cast(),
-                    &mut length,
-                )
-            };
-            if received < 0 {
-                if !matches!(
-                    std::io::Error::last_os_error().kind(),
-                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                ) {
-                    socket = None;
-                    retry = Instant::now() + Duration::from_secs(1);
-                }
-                continue;
-            }
             packets += 1;
-            let received = received as usize;
             let parsed = collector::tls::ip_client_hello(&buffer[..received]);
             buffer[..received].fill(0);
             if let Ok(Some(hello)) = parsed {
                 if authorization.hosts.contains(&hello.hostname) {
-                    // A post-NAT source address can belong to the host without
-                    // there being a host socket. Require both current witnesses.
-                    let host_socket = address.sll_pkttype == libc::PACKET_OUTGOING as u8
-                        && super::host_witness::matches(address.sll_ifindex, &hello);
-                    let origin = state.lock().ok().and_then(|mut state| {
-                        if host_socket && !state.bindings.contains_key(&address.sll_ifindex) {
-                            Some(Origin::Host)
-                        } else {
-                            origin(
-                                &mut state,
-                                address.sll_ifindex,
-                                address.sll_pkttype,
-                                &address.sll_addr[..(address.sll_halen as usize).min(8)],
-                            )
-                        }
-                    });
-                    let Some(origin) = origin else {
-                        continue;
-                    };
-                    if let Ok(mut state) = state.lock() {
-                        if state.authorization.epoch == authorization.epoch
-                            && state.authorization.expires > now()
-                            && Instant::now() < state.authorization.deadline
-                        {
-                            let key = (origin, hello.hostname, hello.remote.port());
-                            if state.observations.len() < 1024
-                                || state.observations.contains_key(&key)
-                            {
-                                state.observations.insert(key, now());
-                            } else {
-                                state.saturated = true;
-                            }
-                        }
-                    }
+                    record(&state, &authorization, &address, hello);
                 }
             }
         }
@@ -789,12 +819,69 @@ mod tests {
         output
     }
 
+    /// Answers ARP and one HTTP request as a guest behind the TAP device.
+    #[cfg(target_os = "linux")]
+    fn serve_tap_guest(mut guest: std::fs::File) {
+        use std::io::{Read, Write};
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut buffer = [0; 4096];
+        while Instant::now() < deadline {
+            let count = match guest.read(&mut buffer) {
+                Ok(count) => count,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                Err(error) => panic!("TAP guest read failed: {error}"),
+            };
+            let frame = &buffer[..count];
+            if count < 42 {
+                continue;
+            }
+            if frame[12..14] == [8, 6]
+                && frame[20..22] == [0, 1]
+                && frame[38..42] == [192, 168, 246, 2]
+            {
+                let mut response = frame[..42].to_vec();
+                response[..6].copy_from_slice(&frame[6..12]);
+                response[6..12].copy_from_slice(&[0x52, 0x54, 0, 0x12, 0x34, 0x56]);
+                response[20..22].copy_from_slice(&[0, 2]);
+                response[22..28].copy_from_slice(&[0x52, 0x54, 0, 0x12, 0x34, 0x56]);
+                response[28..32].copy_from_slice(&[192, 168, 246, 2]);
+                response[32..38].copy_from_slice(&frame[22..28]);
+                response[38..42].copy_from_slice(&frame[28..32]);
+                guest.write_all(&response).unwrap();
+                continue;
+            }
+            if frame[12..14] != [8, 0] || frame[23] != 6 {
+                continue;
+            }
+            let tcp = 14 + ((frame[14] & 15) * 4) as usize;
+            if count < tcp + 20 || frame[tcp + 2..tcp + 4] != 32145u16.to_be_bytes() {
+                continue;
+            }
+            let sequence = u32::from_be_bytes(frame[tcp + 4..tcp + 8].try_into().unwrap());
+            if frame[tcp + 13] & 2 != 0 {
+                guest
+                    .write_all(&tcp_reply(frame, 0x12, 1000, sequence.wrapping_add(1), &[]))
+                    .unwrap();
+                continue;
+            }
+            let start = tcp + ((frame[tcp + 12] >> 4) * 4) as usize;
+            if count > start && frame[start..].starts_with(b"GET / HTTP/1.1") {
+                guest.write_all(&tcp_reply(frame,0x19,1001,sequence.wrapping_add((count-start) as u32),b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\nOllama is running")).unwrap();
+                return;
+            }
+        }
+        panic!("The isolated guest did not receive an HTTP probe");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "Required isolated TAP qualification: --vm-network discovery_network::tests::tap_transport_and_guest_origin -- --ignored --exact"]
     fn tap_transport_and_guest_origin() {
         use std::{
-            io::{Read, Write},
+            io::Write,
             os::{
                 fd::{AsRawFd, FromRawFd, OwnedFd},
                 unix::fs::OpenOptionsExt,
@@ -961,60 +1048,8 @@ mod tests {
                 unsafe { libc::ioctl(control.as_raw_fd(), libc::SIOCSIFNETMASK, &request) },
                 0
             );
-            let mut guest = tap.try_clone().unwrap();
-            let server = thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                let mut buffer = [0; 4096];
-                while Instant::now() < deadline {
-                    let count = match guest.read(&mut buffer) {
-                        Ok(count) => count,
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(1));
-                            continue;
-                        }
-                        Err(error) => panic!("TAP guest read failed: {error}"),
-                    };
-                    let frame = &buffer[..count];
-                    if count < 42 {
-                        continue;
-                    }
-                    if frame[12..14] == [8, 6]
-                        && frame[20..22] == [0, 1]
-                        && frame[38..42] == [192, 168, 246, 2]
-                    {
-                        let mut response = frame[..42].to_vec();
-                        response[..6].copy_from_slice(&frame[6..12]);
-                        response[6..12].copy_from_slice(&[0x52, 0x54, 0, 0x12, 0x34, 0x56]);
-                        response[20..22].copy_from_slice(&[0, 2]);
-                        response[22..28].copy_from_slice(&[0x52, 0x54, 0, 0x12, 0x34, 0x56]);
-                        response[28..32].copy_from_slice(&[192, 168, 246, 2]);
-                        response[32..38].copy_from_slice(&frame[22..28]);
-                        response[38..42].copy_from_slice(&frame[28..32]);
-                        guest.write_all(&response).unwrap();
-                        continue;
-                    }
-                    if frame[12..14] != [8, 0] || frame[23] != 6 {
-                        continue;
-                    }
-                    let tcp = 14 + ((frame[14] & 15) * 4) as usize;
-                    if count < tcp + 20 || frame[tcp + 2..tcp + 4] != 32145u16.to_be_bytes() {
-                        continue;
-                    }
-                    let sequence = u32::from_be_bytes(frame[tcp + 4..tcp + 8].try_into().unwrap());
-                    if frame[tcp + 13] & 2 != 0 {
-                        guest
-                            .write_all(&tcp_reply(frame, 0x12, 1000, sequence.wrapping_add(1), &[]))
-                            .unwrap();
-                        continue;
-                    }
-                    let start = tcp + ((frame[tcp + 12] >> 4) * 4) as usize;
-                    if count > start && frame[start..].starts_with(b"GET / HTTP/1.1") {
-                        guest.write_all(&tcp_reply(frame,0x19,1001,sequence.wrapping_add((count-start) as u32),b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\nOllama is running")).unwrap();
-                        return;
-                    }
-                }
-                panic!("The isolated guest did not receive an HTTP probe");
-            });
+            let guest = tap.try_clone().unwrap();
+            let server = thread::spawn(move || serve_tap_guest(guest));
             let machines = vec![collector::system::Machine {
                 hypervisor: collector::vm::Hypervisor::Libvirt,
                 uuid: "11111111-1111-4111-8111-111111111111".into(),

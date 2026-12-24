@@ -1430,31 +1430,31 @@ fn replay_live_response(journal: &cache::Journal, fixture: &State, policy: &shad
 
 #[test]
 fn production_observation_orders_probe_results_and_does_not_extend_an_outage() {
-    use crate::cache_replay_authority::{Observation, classify};
+    use crate::cache_replay_authority::{Observation, Probe, classify};
     let (mut journal, keys, fixture, _) = prepared();
     let policy = shadow::cached(&fixture).unwrap();
     let response = replay_live_response(&journal, &fixture, &policy);
     let boot = uuid::Uuid::new_v4().to_string(); journal.recovered(&boot, 100).unwrap();
     let mut queue = broker::Queue::default(); let mut observation = Observation::default();
     let authorized = observation.ticket().unwrap();
-    observation.observe(&mut journal, &keys, &mut queue, classify(Some(response.clone())), authorized, Some(&boot), 200).unwrap();
+    observation.observe(&mut journal, &keys, &mut queue, Probe { input: classify(Some(response.clone())), ticket: authorized, interactive_boot: Some(&boot), tick: 200 }).unwrap();
     let captured_authorized_epoch = observation.epoch();
     let outage = observation.ticket().unwrap();
-    assert!(observation.observe(&mut journal, &keys, &mut queue, classify(None), outage, Some(&boot), 300).unwrap().save);
+    assert!(observation.observe(&mut journal, &keys, &mut queue, Probe { input: classify(None), ticket: outage, interactive_boot: Some(&boot), tick: 300 }).unwrap().save);
     assert_ne!(observation.epoch(), captured_authorized_epoch, "cached authorized work could otherwise recover a later outage");
     let deadline = journal.deadline;
     let outage_epoch = observation.epoch();
     let next_outage = observation.ticket().unwrap();
-    observation.observe(&mut journal, &keys, &mut queue, classify(None), next_outage, Some(&boot), 400).unwrap();
+    observation.observe(&mut journal, &keys, &mut queue, Probe { input: classify(None), ticket: next_outage, interactive_boot: Some(&boot), tick: 400 }).unwrap();
     assert_eq!(journal.deadline, deadline); assert_eq!(observation.epoch(), outage_epoch);
     let recovery = observation.ticket().unwrap();
-    observation.observe(&mut journal, &keys, &mut queue, classify(Some(response)), recovery, Some(&boot), 500).unwrap();
+    observation.observe(&mut journal, &keys, &mut queue, Probe { input: classify(Some(response)), ticket: recovery, interactive_boot: Some(&boot), tick: 500 }).unwrap();
     assert_ne!(observation.epoch(), outage_epoch, "an older unreachable transcript must not start a second outage");
 }
 
 #[test]
 fn production_observation_rejects_delayed_probe_after_newer_success_or_failure() {
-    use crate::cache_replay_authority::{Observation, classify};
+    use crate::cache_replay_authority::{Observation, Probe, classify};
     for newer_reachable in [true, false] {
         let (mut journal, keys, fixture, _) = prepared();
         let policy = shadow::cached(&fixture).unwrap();
@@ -1463,10 +1463,10 @@ fn production_observation_rejects_delayed_probe_after_newer_success_or_failure()
         let mut queue = broker::Queue::default(); let mut observation = Observation::default();
         let old = observation.ticket().unwrap(); let new = observation.ticket().unwrap();
         let newest = if newer_reachable { Some(response.clone()) } else { None };
-        observation.observe(&mut journal, &keys, &mut queue, classify(newest), new, Some(&boot), 200).unwrap();
+        observation.observe(&mut journal, &keys, &mut queue, Probe { input: classify(newest), ticket: new, interactive_boot: Some(&boot), tick: 200 }).unwrap();
         let epoch = observation.epoch(); let deadline = journal.deadline;
         let delayed = if newer_reachable { None } else { Some(response) };
-        assert!(observation.observe(&mut journal, &keys, &mut queue, classify(delayed), old, Some(&boot), 300).is_err());
+        assert!(observation.observe(&mut journal, &keys, &mut queue, Probe { input: classify(delayed), ticket: old, interactive_boot: Some(&boot), tick: 300 }).is_err());
         assert_eq!(observation.epoch(), epoch); assert_eq!(journal.deadline, deadline);
     }
 }
@@ -1605,7 +1605,8 @@ impl crate::cache_replay::Target for PortableReplayAuthority {
     fn observe(&mut self,_operation:&Self::Operation,request:&Value,reply:&crate::cache_replay::Reply,ticket:Option<u64>)->crate::Result<()>{
         if request["op"]!="policy_v3"{return Ok(());}
         let input=crate::cache_replay_authority::classify(match reply{crate::cache_replay::Reply::Value(value)=>Some(value.clone()),crate::cache_replay::Reply::Unreachable=>None});
-        let effect=self.observation.observe(&mut self.journal,&self.keys,&mut self.queue,input,ticket.unwrap(),Some(&self.boot),1000)?;
+        let probe=crate::cache_replay_authority::Probe{input,ticket:ticket.unwrap(),interactive_boot:Some(&self.boot),tick:1000};
+        let effect=self.observation.observe(&mut self.journal,&self.keys,&mut self.queue,probe)?;
         if effect.save{self.save()?;}Ok(())
     }
     fn attempt(&mut self,operation:&Self::Operation,transcript:&mut crate::cache_replay::Transcript)->crate::Result<bool>{

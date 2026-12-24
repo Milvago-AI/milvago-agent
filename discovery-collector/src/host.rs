@@ -1,4 +1,9 @@
-use crate::*;
+#[cfg(not(any(target_os = "linux", windows)))]
+use crate::coverage;
+use crate::{Budget, MAX_RESPONSE};
+#[cfg(not(any(target_os = "linux", windows)))]
+use milvago_discovery_engine::CoverageStatus;
+use milvago_discovery_engine::Snapshot;
 use std::{
     io::Read,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -77,7 +82,7 @@ pub fn command_entry_tokens(executable: &str, command: &[u8]) -> Vec<String> {
     if matches!(executable_name(executable).as_str(), "node" | "nodejs")
         && matches!(title, b"openclaw" | b"openclaw-gateway")
     {
-        return if parts.all(|part| part.is_empty()) { vec!["openclaw".into()] } else { vec![] };
+        return if parts.all(<[u8]>::is_empty) { vec!["openclaw".into()] } else { vec![] };
     }
     let args: Vec<_> = parts.take(3).map(|value| String::from_utf8_lossy(value).to_string()).collect();
     entry_tokens(executable, &args)
@@ -191,6 +196,9 @@ pub(crate) fn current_windows_identity(pid: u32) -> Option<String> {
 #[cfg(all(windows, test))]
 mod native_windows_tests {
     use super::*;
+    use crate::Budget;
+    use milvago_discovery_engine::EntityKind;
+    use std::{sync::atomic::AtomicBool, time::Duration};
     #[test]
     fn live_custom_listener_is_bound_to_the_current_process_without_handle_growth() {
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
@@ -307,7 +315,15 @@ pub fn windows_tcp_listeners(
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::*;
+    use super::{
+        Listener, command_entry_tokens, executable_name, parse_tcp_endpoint, read_limited,
+    };
+    use crate::{Budget, FieldBudget, MAX_RESPONSE, coverage, identity};
+    use milvago_discovery_engine::{
+        CoverageStatus, Entity, EntityKind, Field, MAX_ENTITIES, Relation, RelationKind, Snapshot,
+        Source,
+    };
+    use std::{collections::BTreeMap, path::Path};
     fn process_start(path: &Path) -> Option<String> {
         let stat = read_limited(&path.join("stat"), 4096).ok()?;
         let stat = std::str::from_utf8(&stat).ok()?;
@@ -335,6 +351,122 @@ mod linux {
                 && std::fs::read_link(&self.descriptor)
                     .is_ok_and(|link| link.to_str() == Some(&format!("socket:[{inode}]")))
         }
+    }
+    struct Process {
+        entity: String,
+        fields: BTreeMap<Field, Vec<String>>,
+        start: String,
+        executable: std::path::PathBuf,
+    }
+    // None when the PID cannot be read consistently, including when it is reused meanwhile.
+    fn read_process(path: &Path, pid: u32, boot: &str) -> Option<Process> {
+        let start = process_start(path)?;
+        let executable_path = std::fs::read_link(path.join("exe")).ok()?;
+        let executable = executable_name(&executable_path.to_string_lossy());
+        let entity = identity("process", &[boot, &pid.to_string(), &start]);
+        let mut fields = BTreeMap::from([(Field::Executable, vec![executable.clone()])]);
+        if let Ok(command) = read_limited(&path.join("cmdline"), 8192) {
+            let tokens = command_entry_tokens(&executable, &command);
+            if !tokens.is_empty() {
+                fields.insert(Field::ArgumentToken, tokens);
+            }
+        }
+        if !same_process(path, &start, &executable_path) {
+            return None;
+        }
+        Some(Process {
+            entity,
+            fields,
+            start,
+            executable: executable_path,
+        })
+    }
+    fn socket_inode(link: &Path) -> Option<&str> {
+        link.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')
+    }
+    // A socket shared by several processes has no single owner (None).
+    fn record_sockets(
+        owners: &mut BTreeMap<String, Option<Owner>>,
+        path: &Path,
+        entity: &str,
+        start: &str,
+        executable: &Path,
+        budget: &Budget<'_>,
+    ) -> bool {
+        let Ok(fds) = std::fs::read_dir(path.join("fd")) else {
+            return true;
+        };
+        let mut complete = true;
+        for (index, fd) in fds.flatten().enumerate() {
+            if index >= 256 || budget.check().is_err() {
+                complete = false;
+                break;
+            }
+            let Ok(link) = std::fs::read_link(fd.path()) else {
+                continue;
+            };
+            let Some(inode) = socket_inode(&link) else {
+                continue;
+            };
+            if owners.len() >= 16_384 {
+                complete = false;
+                continue;
+            }
+            owners
+                .entry(inode.into())
+                .and_modify(|owner| {
+                    if owner.as_ref().map(|p| p.entity.as_str()) != Some(entity) {
+                        *owner = None;
+                    }
+                })
+                .or_insert_with(|| {
+                    Some(Owner {
+                        entity: entity.into(),
+                        process: path.into(),
+                        start: start.into(),
+                        executable: executable.into(),
+                        descriptor: fd.path(),
+                    })
+                });
+        }
+        complete
+    }
+    fn listening_sockets(
+        owners: &BTreeMap<String, Option<Owner>>,
+        budget: &Budget<'_>,
+    ) -> (Vec<Listener>, bool) {
+        let mut complete = true;
+        let mut listeners = vec![];
+        for file in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            let rows = match read_limited(Path::new(file), MAX_RESPONSE) {
+                Ok(v) => v,
+                Err(_) => {
+                    complete = false;
+                    continue;
+                }
+            };
+            for row in String::from_utf8_lossy(&rows).lines().skip(1) {
+                if budget.check().is_err() || listeners.len() >= 2048 {
+                    complete = false;
+                    break;
+                }
+                let columns: Vec<_> = row.split_whitespace().take(11).collect();
+                if columns.len() < 10 || columns[3] != "0A" {
+                    continue;
+                }
+                if let Some(address) = parse_tcp_endpoint(columns[1]) {
+                    listeners.push(Listener {
+                        address,
+                        owner: owners
+                            .get(columns[9])
+                            .and_then(Option::as_ref)
+                            .filter(|owner| owner.current(columns[9]))
+                            .map(|owner| owner.entity.clone()),
+                    });
+                }
+            }
+        }
+        (listeners, complete)
     }
     pub fn collect(snapshot: &mut Snapshot, budget: &Budget<'_>) -> Vec<Listener> {
         let boot = match read_limited(Path::new("/proc/sys/kernel/random/boot_id"), 80) {
@@ -378,30 +510,16 @@ mod linux {
                 break;
             }
             let path = entry.path();
-            let Some(start) = process_start(&path) else {
+            let Some(process) = read_process(&path, pid, &boot) else {
                 complete = false;
                 continue;
             };
-            let executable_path = match std::fs::read_link(path.join("exe")) {
-                Ok(value) => value,
-                Err(_) => {
-                    complete = false;
-                    continue;
-                }
-            };
-            let executable = executable_name(&executable_path.to_string_lossy());
-            let entity = identity("process", &[&boot, &pid.to_string(), &start]);
-            let mut fields = BTreeMap::from([(Field::Executable, vec![executable.clone()])]);
-            if let Ok(command) = read_limited(&path.join("cmdline"), 8192) {
-                let tokens = command_entry_tokens(&executable, &command);
-                if !tokens.is_empty() {
-                    fields.insert(Field::ArgumentToken, tokens);
-                }
-            }
-            if !same_process(&path, &start, &executable_path) {
-                complete = false;
-                continue;
-            }
+            let Process {
+                entity,
+                fields,
+                start,
+                executable,
+            } = process;
             snapshot.entities.push(Entity {
                 display: None,
                 id: entity.clone(),
@@ -417,73 +535,10 @@ mod linux {
                 kind: RelationKind::Contains,
                 source: "procfs".into(),
             });
-            if let Ok(fds) = std::fs::read_dir(path.join("fd")) {
-                for (index, fd) in fds.flatten().enumerate() {
-                    if index >= 256 || budget.check().is_err() {
-                        complete = false;
-                        break;
-                    }
-                    if let Ok(link) = std::fs::read_link(fd.path()) {
-                        if let Some(inode) = link
-                            .to_str()
-                            .and_then(|s| s.strip_prefix("socket:["))
-                            .and_then(|s| s.strip_suffix(']'))
-                        {
-                            if owners.len() < 16_384 {
-                                owners
-                                    .entry(inode.into())
-                                    .and_modify(|owner| {
-                                        if owner.as_ref().map(|p| &p.entity) != Some(&entity) {
-                                            *owner = None;
-                                        }
-                                    })
-                                    .or_insert_with(|| {
-                                        Some(Owner {
-                                            entity: entity.clone(),
-                                            process: path.clone(),
-                                            start: start.clone(),
-                                            executable: executable_path.clone(),
-                                            descriptor: fd.path(),
-                                        })
-                                    });
-                            } else {
-                                complete = false;
-                            }
-                        }
-                    }
-                }
-            }
+            complete &= record_sockets(&mut owners, &path, &entity, &start, &executable, budget);
         }
-        let mut listeners = vec![];
-        for file in ["/proc/net/tcp", "/proc/net/tcp6"] {
-            let rows = match read_limited(Path::new(file), MAX_RESPONSE) {
-                Ok(v) => v,
-                Err(_) => {
-                    complete = false;
-                    continue;
-                }
-            };
-            for row in String::from_utf8_lossy(&rows).lines().skip(1) {
-                if budget.check().is_err() || listeners.len() >= 2048 {
-                    complete = false;
-                    break;
-                }
-                let columns: Vec<_> = row.split_whitespace().take(11).collect();
-                if columns.len() < 10 || columns[3] != "0A" {
-                    continue;
-                }
-                if let Some(address) = parse_tcp_endpoint(columns[1]) {
-                    listeners.push(Listener {
-                        address,
-                        owner: owners
-                            .get(columns[9])
-                            .and_then(Option::as_ref)
-                            .filter(|owner| owner.current(columns[9]))
-                            .map(|owner| owner.entity.clone()),
-                    });
-                }
-            }
-        }
+        let (listeners, resolved) = listening_sockets(&owners, budget);
+        complete &= resolved;
         coverage(
             snapshot,
             "host",
@@ -539,7 +594,12 @@ mod linux {
 
 #[cfg(windows)]
 mod windows {
-    use super::*;
+    use super::{Listener, executable_name, windows_tcp_listeners};
+    use crate::{Budget, FieldBudget, MAX_RESPONSE, coverage, identity};
+    use milvago_discovery_engine::{
+        CoverageStatus, Entity, EntityKind, Field, Relation, RelationKind, Snapshot, Source,
+    };
+    use std::collections::BTreeMap;
     use windows_sys::Win32::{
         Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE},
         NetworkManagement::IpHelper::{GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER},
@@ -563,12 +623,14 @@ mod windows {
             }
         }
     }
-    pub(super) fn current_identity(pid: u32) -> Option<String> {
+    fn open_process(pid: u32) -> Option<Handle> {
         let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if process.is_null() {
             return None;
         }
-        let process = Handle(process);
+        Some(Handle(process))
+    }
+    fn creation_time(process: &Handle) -> Option<u64> {
         let mut times = [FILETIME {
             dwLowDateTime: 0,
             dwHighDateTime: 0,
@@ -585,11 +647,105 @@ mod windows {
         {
             return None;
         }
-        let start = ((times[0].dwHighDateTime as u64) << 32) | times[0].dwLowDateTime as u64;
+        Some(((times[0].dwHighDateTime as u64) << 32) | times[0].dwLowDateTime as u64)
+    }
+    pub(super) fn current_identity(pid: u32) -> Option<String> {
+        let process = open_process(pid)?;
+        let start = creation_time(&process)?;
         if start == 0 {
             return None;
         }
         Some(identity("process", &[&pid.to_string(), &start.to_string()]))
+    }
+    // Identity and executable name of one live process handle.
+    fn describe(process: &Handle, pid: u32) -> Option<(String, String)> {
+        let start = creation_time(process)?;
+        let id = identity("process", &[&pid.to_string(), &start.to_string()]);
+        let mut image = [0u16; 32768];
+        let mut length = image.len() as u32;
+        // The image and creation time must come from the same live
+        // handle, rather than a possibly stale Toolhelp PID entry.
+        if start == 0
+            || unsafe { QueryFullProcessImageNameW(process.0, 0, image.as_mut_ptr(), &mut length) }
+                == 0
+            || length == 0
+            || length as usize > image.len()
+        {
+            return None;
+        }
+        let name = executable_name(&String::from_utf16_lossy(&image[..length as usize]));
+        Some((id, name))
+    }
+    fn listening_sockets(
+        owners: &BTreeMap<u32, String>,
+        budget: &Budget<'_>,
+    ) -> (Vec<Listener>, bool) {
+        let mut complete = true;
+        let mut listeners = vec![];
+        for (family, ipv6) in [(AF_INET, false), (AF_INET6, true)] {
+            if budget.check().is_err() {
+                complete = false;
+                break;
+            }
+            let Some((memory, length)) = tcp_table(family as u32) else {
+                complete = false;
+                continue;
+            };
+            let bytes = unsafe { std::slice::from_raw_parts(memory.as_ptr().cast::<u8>(), length) };
+            match windows_tcp_listeners(bytes, ipv6) {
+                Ok(rows) => {
+                    for (address, pid) in rows {
+                        if budget.check().is_err() {
+                            complete = false;
+                            break;
+                        }
+                        let current = current_identity(pid);
+                        listeners.push(Listener {
+                            address,
+                            owner: owners
+                                .get(&pid)
+                                .filter(|known| current.as_ref() == Some(known))
+                                .cloned(),
+                        });
+                    }
+                }
+                Err(_) => complete = false,
+            }
+        }
+        (listeners, complete)
+    }
+    // Aligned storage for one OWNER_PID listener table and the length Windows filled.
+    fn tcp_table(family: u32) -> Option<(Vec<u64>, usize)> {
+        let mut length = 0u32;
+        let status = unsafe {
+            GetExtendedTcpTable(
+                std::ptr::null_mut(),
+                &mut length,
+                0,
+                family,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if !matches!(status, 0 | 122) || length < 4 || length > MAX_RESPONSE as u32 {
+            return None;
+        }
+        let mut memory = vec![0u64; (length as usize).div_ceil(8)];
+        if unsafe {
+            GetExtendedTcpTable(
+                memory.as_mut_ptr().cast(),
+                &mut length,
+                0,
+                family,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        } != 0
+            || length as usize > memory.len() * 8
+        {
+            return None;
+        }
+        Some((memory, length as usize))
     }
     pub fn collect(snapshot: &mut Snapshot, budget: &Budget<'_>) -> Vec<Listener> {
         let host = identity("host", &[&snapshot.scope]);
@@ -617,52 +773,8 @@ mod windows {
                 complete = false;
                 break;
             }
-            let process =
-                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID) };
-            if !process.is_null() {
-                let process = Handle(process);
-                let mut times = [FILETIME {
-                    dwLowDateTime: 0,
-                    dwHighDateTime: 0,
-                }; 4];
-                if unsafe {
-                    GetProcessTimes(
-                        process.0,
-                        &mut times[0],
-                        &mut times[1],
-                        &mut times[2],
-                        &mut times[3],
-                    )
-                } != 0
-                {
-                    let start =
-                        ((times[0].dwHighDateTime as u64) << 32) | times[0].dwLowDateTime as u64;
-                    let id = identity(
-                        "process",
-                        &[&entry.th32ProcessID.to_string(), &start.to_string()],
-                    );
-                    let mut image = [0u16; 32768];
-                    let mut length = image.len() as u32;
-                    // The image and creation time must come from the same live
-                    // handle, rather than a possibly stale Toolhelp PID entry.
-                    if start == 0
-                        || unsafe {
-                            QueryFullProcessImageNameW(
-                                process.0,
-                                0,
-                                image.as_mut_ptr(),
-                                &mut length,
-                            )
-                        } == 0
-                        || length == 0
-                        || length as usize > image.len()
-                    {
-                        complete = false;
-                        present = unsafe { Process32NextW(handle.0, &mut entry) } != 0;
-                        continue;
-                    }
-                    let name =
-                        executable_name(&String::from_utf16_lossy(&image[..length as usize]));
+            if let Some(process) = open_process(entry.th32ProcessID) {
+                if let Some((id, name)) = describe(&process, entry.th32ProcessID) {
                     snapshot.entities.push(Entity {
                         display: None,
                         id: id.clone(),
@@ -692,66 +804,8 @@ mod windows {
             }
             present = unsafe { Process32NextW(handle.0, &mut entry) } != 0;
         }
-        let mut listeners = vec![];
-        for (family, ipv6) in [(AF_INET, false), (AF_INET6, true)] {
-            if budget.check().is_err() {
-                complete = false;
-                break;
-            }
-            let mut length = 0u32;
-            let status = unsafe {
-                GetExtendedTcpTable(
-                    std::ptr::null_mut(),
-                    &mut length,
-                    0,
-                    family as u32,
-                    TCP_TABLE_OWNER_PID_LISTENER,
-                    0,
-                )
-            };
-            if !matches!(status, 0 | 122) || length < 4 || length > MAX_RESPONSE as u32 {
-                complete = false;
-                continue;
-            }
-            let mut memory = vec![0u64; (length as usize).div_ceil(8)];
-            if unsafe {
-                GetExtendedTcpTable(
-                    memory.as_mut_ptr().cast(),
-                    &mut length,
-                    0,
-                    family as u32,
-                    TCP_TABLE_OWNER_PID_LISTENER,
-                    0,
-                )
-            } != 0
-                || length as usize > memory.len() * 8
-            {
-                complete = false;
-                continue;
-            }
-            let bytes = unsafe {
-                std::slice::from_raw_parts(memory.as_ptr().cast::<u8>(), length as usize)
-            };
-            match windows_tcp_listeners(bytes, ipv6) {
-                Ok(rows) => {
-                    for (address, pid) in rows {
-                        if budget.check().is_err() {
-                            complete = false;
-                            break;
-                        }
-                        let current = current_identity(pid);
-                        listeners.push(Listener {
-                            address,
-                            owner: owners
-                                .get(&pid)
-                                .filter(|known| current.as_ref() == Some(known))
-                                .cloned(),
-                        });
-                    }
-                }
-                Err(_) => complete = false,
-            }
-        }
+        let (listeners, resolved) = listening_sockets(&owners, budget);
+        complete &= resolved;
         coverage(
             snapshot,
             "host",

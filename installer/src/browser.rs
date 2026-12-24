@@ -6,7 +6,7 @@ use crate::reg::{self, RegTree, RegValue};
 use crate::win::{Failure, Result, fail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const VENDORS: [&str; 7] = ["Google\\Chrome", "Microsoft\\Edge", "BraveSoftware\\Brave-Browser", "BraveSoftware\\Brave", "Chromium", "Vivaldi", "TheBrowserCompany\\Arc"];
 const FIREFOX: &str = r"Software\Policies\Mozilla\Firefox";
@@ -93,6 +93,19 @@ fn programs() -> Result<PathBuf> {
     crate::paths::program_files()
 }
 
+/// Adds the identity a previous installation left in `file`, when there is one.
+fn add_previous(ids: &mut Vec<String>, file: &Path, valid: fn(&str) -> bool, refusal: &'static str) -> Result<()> {
+    let Ok(id) = std::fs::read_to_string(file) else { return Ok(()) };
+    let id = id.trim().to_owned();
+    if !valid(&id) {
+        return fail(refusal);
+    }
+    if !ids.contains(&id) {
+        ids.push(id);
+    }
+    Ok(())
+}
+
 /// `Save-BrowserState`: the packaged identities plus any previous one found in the
 /// installed trees (which the enclosing transaction has already validated).
 pub fn save(chromium: &str, firefox: &str, commercial: bool) -> Result<BrowserState> {
@@ -115,24 +128,8 @@ pub fn save(chromium: &str, firefox: &str, commercial: bool) -> Result<BrowserSt
             return fail("Changing an existing Chrome Web Store identity requires an explicit migration");
         }
         if !store_id.is_empty() && !chromium_ids.contains(&store_id) { chromium_ids.push(store_id); }
-        if let Ok(id) = std::fs::read_to_string(root.join("extension-id.txt")) {
-            let id = id.trim().to_owned();
-            if !chromium_id(&id) {
-                return fail("Invalid previous Chromium extension identity");
-            }
-            if !chromium_ids.contains(&id) {
-                chromium_ids.push(id);
-            }
-        }
-        if let Ok(id) = std::fs::read_to_string(root.join("extension-firefox-id.txt")) {
-            let id = id.trim().to_owned();
-            if !gecko_id(&id) {
-                return fail("Invalid previous Firefox extension identity");
-            }
-            if !firefox_ids.contains(&id) {
-                firefox_ids.push(id);
-            }
-        }
+        add_previous(&mut chromium_ids, &root.join("extension-id.txt"), chromium_id, "Invalid previous Chromium extension identity")?;
+        add_previous(&mut firefox_ids, &root.join("extension-firefox-id.txt"), gecko_id, "Invalid previous Firefox extension identity")?;
     }
     let mut native = Vec::new();
     for vendor in VENDORS.iter().copied().chain(["Mozilla"]) {
@@ -179,98 +176,100 @@ fn first_free(values: &[RegValue]) -> String {
     (1..).map(|n: u32| n.to_string()).find(|slot| reg::value(values, slot).is_none()).unwrap_or_default()
 }
 
-/// `Restore-BrowserState`.
-pub fn restore(state: &BrowserState) -> Result<()> {
+fn restore_certificates(state: &BrowserState) -> Result<()> {
     let allowed: Vec<String> = ["Browser", "Commercial"].iter()
         .map(|f| programs().map(|p| p.join("Milvago").join(f).join("extension-ca.cer").to_string_lossy().into_owned()))
         .collect::<Result<_>>()?;
-    if !state.certificate_paths.is_empty() {
-        if state.certificate_paths.iter().any(|p| !allowed.contains(p)) {
-            return fail("Foreign CA path in snapshot");
-        }
-        for value in reg::read_key(CERTIFICATES)?.unwrap_or_default() {
-            if state.certificate_paths.iter().any(|p| Some(p.as_str()) == value.data.as_str()) {
-                reg::remove_value(CERTIFICATES, &value.name)?;
-            }
-        }
-        for value in &state.certificates {
-            if !state.certificate_paths.iter().any(|p| Some(p.as_str()) == value.data.as_str()) {
-                return fail("Foreign CA in snapshot");
-            }
-            let slot = first_free(&reg::read_key(CERTIFICATES)?.unwrap_or_default());
-            reg::write_value(CERTIFICATES, &RegValue { name: slot.clone(), ..value.clone() })?;
-            let actual = reg::read_key(CERTIFICATES)?.and_then(|values| reg::value(&values, &slot));
-            if actual.map(|a| a.data) != Some(value.data.clone()) {
-                return fail("Firefox CA policy restoration failed");
-            }
+    if state.certificate_paths.is_empty() {
+        return Ok(());
+    }
+    if state.certificate_paths.iter().any(|p| !allowed.contains(p)) {
+        return fail("Foreign CA path in snapshot");
+    }
+    for value in reg::read_key(CERTIFICATES)?.unwrap_or_default() {
+        if state.certificate_paths.iter().any(|p| Some(p.as_str()) == value.data.as_str()) {
+            reg::remove_value(CERTIFICATES, &value.name)?;
         }
     }
-    if state.chromium_ids.iter().any(|id| !chromium_id(id)) {
-        return fail("Invalid Chromium identity in snapshot");
-    }
-    if state.firefox_ids.iter().any(|id| !gecko_id(id)) {
-        return fail("Invalid Firefox identity in snapshot");
-    }
-    for entry in &state.native {
-        if !VENDORS.contains(&entry.vendor.as_str()) && entry.vendor != "Mozilla" {
-            return fail("Invalid browser in snapshot");
+    for value in &state.certificates {
+        if !state.certificate_paths.iter().any(|p| Some(p.as_str()) == value.data.as_str()) {
+            return fail("Foreign CA in snapshot");
         }
-        let path = native_path(&entry.vendor);
-        let current = reg::read_key(&path)?.and_then(|values| reg::value(&values, ""));
-        if let Some(current) = &current {
-            let foreign = !state.manifest_paths.iter().any(|p| Some(p.as_str()) == current.data.as_str());
-            if entry.value.as_ref().map(|v| &v.data) != Some(&current.data) && foreign {
-                return fail("Native messaging host changed to a foreign owner; preserved");
-            }
-        }
-        match &entry.value {
-            Some(value) => reg::write_value(&path, value)?,
-            None => reg::remove_value(&path, "")?,
-        }
-        let actual = reg::read_key(&path)?.and_then(|values| reg::value(&values, ""));
-        if actual.as_ref().map(|a| (&a.kind, &a.data)) != entry.value.as_ref().map(|v| (&v.kind, &v.data)) {
-            return fail("Native messaging default value restoration failed");
+        let slot = first_free(&reg::read_key(CERTIFICATES)?.unwrap_or_default());
+        reg::write_value(CERTIFICATES, &RegValue { name: slot.clone(), ..value.clone() })?;
+        let actual = reg::read_key(CERTIFICATES)?.and_then(|values| reg::value(&values, &slot));
+        if actual.map(|a| a.data) != Some(value.data.clone()) {
+            return fail("Firefox CA policy restoration failed");
         }
     }
-    for entry in &state.chromium {
-        if !VENDORS.contains(&entry.vendor.as_str()) {
-            return fail("Invalid browser in snapshot");
-        }
-        let base = format!(r"Software\Policies\{}", entry.vendor);
-        let path = format!(r"{base}\ExtensionInstallForcelist");
-        for value in reg::read_key(&path)?.unwrap_or_default() {
-            if owned(&value, &state.chromium_ids) {
-                reg::remove_value(&path, &value.name)?;
-            }
-        }
-        let mut restored = Vec::new();
-        for value in &entry.forced {
-            if !owned(value, &state.chromium_ids) {
-                return fail("Foreign forced extension in snapshot");
-            }
-            let current = reg::read_key(&path)?.unwrap_or_default();
-            let slot = if reg::value(&current, &value.name).is_some() { first_free(&current) } else { value.name.clone() };
-            let restored_value = RegValue { name: slot, ..value.clone() };
-            reg::write_value(&path, &restored_value)?;
-            restored.push(restored_value);
-        }
-        let actual: Vec<RegValue> = reg::read_key(&path)?.unwrap_or_default().into_iter().filter(|v| owned(v, &state.chromium_ids)).collect();
-        if actual.len() != restored.len() {
-            return fail("Forced extension restoration count differs");
-        }
-        for value in &restored {
-            if reg::value(&actual, &value.name).as_ref() != Some(value) {
-                return fail("Forced extension restoration failed");
-            }
-        }
-        for setting in &entry.settings {
-            if !state.chromium_ids.contains(&setting.id) {
-                return fail("Foreign extension tree in snapshot");
-            }
-            reg::restore_tree(&format!(r"{base}\ExtensionSettings\{}", setting.id), &setting.tree)?;
-            reg::restore_tree(&format!(r"{base}\3rdparty\extensions\{}\policy", setting.id), &setting.pin)?;
+    Ok(())
+}
+
+fn restore_native(state: &BrowserState, entry: &Native) -> Result<()> {
+    if !VENDORS.contains(&entry.vendor.as_str()) && entry.vendor != "Mozilla" {
+        return fail("Invalid browser in snapshot");
+    }
+    let path = native_path(&entry.vendor);
+    let current = reg::read_key(&path)?.and_then(|values| reg::value(&values, ""));
+    if let Some(current) = &current {
+        let foreign = !state.manifest_paths.iter().any(|p| Some(p.as_str()) == current.data.as_str());
+        if entry.value.as_ref().map(|v| &v.data) != Some(&current.data) && foreign {
+            return fail("Native messaging host changed to a foreign owner; preserved");
         }
     }
+    match &entry.value {
+        Some(value) => reg::write_value(&path, value)?,
+        None => reg::remove_value(&path, "")?,
+    }
+    let actual = reg::read_key(&path)?.and_then(|values| reg::value(&values, ""));
+    if actual.as_ref().map(|a| (&a.kind, &a.data)) != entry.value.as_ref().map(|v| (&v.kind, &v.data)) {
+        return fail("Native messaging default value restoration failed");
+    }
+    Ok(())
+}
+
+fn restore_chromium(state: &BrowserState, entry: &Chromium) -> Result<()> {
+    if !VENDORS.contains(&entry.vendor.as_str()) {
+        return fail("Invalid browser in snapshot");
+    }
+    let base = format!(r"Software\Policies\{}", entry.vendor);
+    let path = format!(r"{base}\ExtensionInstallForcelist");
+    for value in reg::read_key(&path)?.unwrap_or_default() {
+        if owned(&value, &state.chromium_ids) {
+            reg::remove_value(&path, &value.name)?;
+        }
+    }
+    let mut restored = Vec::new();
+    for value in &entry.forced {
+        if !owned(value, &state.chromium_ids) {
+            return fail("Foreign forced extension in snapshot");
+        }
+        let current = reg::read_key(&path)?.unwrap_or_default();
+        let slot = if reg::value(&current, &value.name).is_some() { first_free(&current) } else { value.name.clone() };
+        let restored_value = RegValue { name: slot, ..value.clone() };
+        reg::write_value(&path, &restored_value)?;
+        restored.push(restored_value);
+    }
+    let actual: Vec<RegValue> = reg::read_key(&path)?.unwrap_or_default().into_iter().filter(|v| owned(v, &state.chromium_ids)).collect();
+    if actual.len() != restored.len() {
+        return fail("Forced extension restoration count differs");
+    }
+    for value in &restored {
+        if reg::value(&actual, &value.name).as_ref() != Some(value) {
+            return fail("Forced extension restoration failed");
+        }
+    }
+    for setting in &entry.settings {
+        if !state.chromium_ids.contains(&setting.id) {
+            return fail("Foreign extension tree in snapshot");
+        }
+        reg::restore_tree(&format!(r"{base}\ExtensionSettings\{}", setting.id), &setting.tree)?;
+        reg::restore_tree(&format!(r"{base}\3rdparty\extensions\{}\policy", setting.id), &setting.pin)?;
+    }
+    Ok(())
+}
+
+fn restore_firefox(state: &BrowserState) -> Result<()> {
     let value = reg::read_key(FIREFOX)?.and_then(|values| reg::value(&values, "ExtensionSettings"));
     let mut document = firefox_document(value.as_ref())?;
     for entry in &state.firefox {
@@ -309,6 +308,24 @@ pub fn restore(state: &BrowserState) -> Result<()> {
         return fail("Firefox foreign policy changed during restoration");
     }
     Ok(())
+}
+
+/// `Restore-BrowserState`.
+pub fn restore(state: &BrowserState) -> Result<()> {
+    restore_certificates(state)?;
+    if state.chromium_ids.iter().any(|id| !chromium_id(id)) {
+        return fail("Invalid Chromium identity in snapshot");
+    }
+    if state.firefox_ids.iter().any(|id| !gecko_id(id)) {
+        return fail("Invalid Firefox identity in snapshot");
+    }
+    for entry in &state.native {
+        restore_native(state, entry)?;
+    }
+    for entry in &state.chromium {
+        restore_chromium(state, entry)?;
+    }
+    restore_firefox(state)
 }
 
 #[cfg(test)]

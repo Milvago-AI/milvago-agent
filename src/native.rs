@@ -141,6 +141,100 @@ fn safari_content_consent(policy: &crate::shadow::ShadowPolicy, event: &Value) -
     Ok(())
 }
 
+/// The privileged cache never persists a browser-supplied event directly.
+/// The main agent validates and masks it with the complete signed policy,
+/// then returns a provenance-bound, identity-free value for SYSTEM custody.
+fn prepare_event(store: &Store, state: &mut crate::State, request: &Value) -> Result<Value> {
+    if request.as_object().is_none_or(|object| object.keys().any(|key|
+        !matches!(key.as_str(), "op" | "event" | "caller"))) {
+        return Err("prepared event fields refused".into());
+    }
+    if crate::shadow::discard_unpermitted(state) {
+        store.save(state)?;
+    }
+    let policy = crate::shadow::cached(state)?;
+    let input = request.get("event").ok_or("prepared event absent")?.clone();
+    let input_hash = crate::browser_cache::hash(&serde_json::to_vec(&input)?);
+    let mut event = crate::shadow::browser_event(&policy, state.detection.revision, input)?;
+    event.id = uuid::Uuid::nil();
+    event.user = None;
+    Ok(json!({"ok":true,"event":event,"provenance":{
+        "policy_revision":policy.revision,
+        "policy_content_hash":crate::browser_cache::policy_content_hash(&policy)?,
+        "authorization_generation":state.authorization_generation,
+        "catalog_revision":state.detection.revision,
+        "input_hash":input_hash
+    }}))
+}
+
+/// What the request said about an exchange already recorded. Both paths reach
+/// the same rule: fill what is empty, never revise, never create an event. The
+/// browser path names the event by the identity the agent itself handed back;
+/// an identity it does not recognize designates nothing.
+fn complete_exchange(op: &str, store: &Store, state: &mut crate::State, request: &Value, safari: bool) -> Result<Value> {
+    if safari && crate::shadow::cached(state)?.config["collection"]["enabled"] != true {
+        return Err("Safari collection disabled".into());
+    }
+    let fields = request.get("completion").ok_or("missing completion")?;
+    let completion = if op == "broker_complete" {
+        crate::shadow::ShadowCompletion::parse(fields)?
+    } else {
+        // A delivery identity this account never used designates nothing: the
+        // completion is dropped, never guessed and never turned into an event.
+        let Some(id) = crate::detection::completed_delivery(state, request)? else {
+            return Ok(json!({"ok":true,"applied":false}));
+        };
+        crate::shadow::ShadowCompletion::parse_for(id, fields)?
+    };
+    let applied = crate::shadow::complete(state, completion)?;
+    store.save(state)?;
+    Ok(json!({"ok":true,"applied":applied}))
+}
+
+fn policy_reply(state: &crate::State, safari_context: Option<String>) -> Result<Value> {
+    let policy = crate::shadow::cached(state)?;
+    let mut browser=browser_policy(&policy);
+    if safari_context.is_some(){
+        let control=control_projection::safari(&policy)?;
+        if browser["config"].get("dlp_control").is_some(){
+            browser["config"]["dlp_control"]["enabled"]=json!(!control["dlp_services"].as_array().is_none_or(Vec::is_empty));
+        }
+        browser["config"]["browser_control"]=control;
+    }
+    let mut reply = json!({"ok":true,"policy":browser,"online":state.shadow_online,
+        "cache_policy_hash": crate::browser_cache::source_hash(&crate::browser_cache::source(state)?)?,
+        "cache_authorization_generation":state.authorization_generation,
+        "cache_policy_content_hash":crate::browser_cache::policy_content_hash(&policy)?,
+        "cache_catalog_content_hash":state.detection.content_hash,"cache_catalog_revision":state.detection.revision});
+    if let Some(context) = safari_context { reply["browser_authority"] = context.into(); }
+    Ok(reply)
+}
+
+fn legacy_event(home: &std::path::Path, store: Store, state: &mut crate::State, request: &Value) -> Result<Value> {
+    let provider = request
+        .get("provider")
+        .and_then(Value::as_str)
+        .ok_or("missing provider")?;
+    let characters = request
+        .get("characters")
+        .and_then(Value::as_u64)
+        .ok_or("missing character count")?;
+    if request
+        .as_object()
+        .ok_or("object required")?
+        .keys()
+        .any(|k| !matches!(k.as_str(), "op" | "provider" | "characters"))
+    {
+        return Err("unexpected event field".into());
+    }
+    let id = enqueue(state, provider, characters.try_into()?)?;
+    store.save(state)?;
+    // Queue durability precedes any network attempt; failures retain events.
+    drop(store);
+    let delivered = crate::shadow::flush_home(home, true, time::Duration::seconds(5)).unwrap_or(0);
+    Ok(json!({"ok":true,"id":id,"delivered":delivered}))
+}
+
 pub fn native_message(home: &std::path::Path, request: Value) -> Result<Value> {
     let op = request
         .get("op")
@@ -184,54 +278,6 @@ pub fn native_message(home: &std::path::Path, request: Value) -> Result<Value> {
             if changed { store.save(&state)?; }
             reply
         }
-        // The privileged cache never persists a browser-supplied event directly.
-        // The main agent validates and masks it with the complete signed policy,
-        // then returns a provenance-bound, identity-free value for SYSTEM custody.
-        "broker_prepare_event" => {
-            if request.as_object().is_none_or(|object| object.keys().any(|key|
-                !matches!(key.as_str(), "op" | "event" | "caller"))) {
-                return Err("prepared event fields refused".into());
-            }
-            if crate::shadow::discard_unpermitted(&mut state) {
-                store.save(&state)?;
-            }
-            let policy = crate::shadow::cached(&state)?;
-            let input = request.get("event").ok_or("prepared event absent")?.clone();
-            let input_hash = crate::browser_cache::hash(&serde_json::to_vec(&input)?);
-            let mut event = crate::shadow::browser_event(&policy, state.detection.revision, input)?;
-            event.id = uuid::Uuid::nil();
-            event.user = None;
-            Ok(json!({"ok":true,"event":event,"provenance":{
-                "policy_revision":policy.revision,
-                "policy_content_hash":crate::browser_cache::policy_content_hash(&policy)?,
-                "authorization_generation":state.authorization_generation,
-                "catalog_revision":state.detection.revision,
-                "input_hash":input_hash
-            }}))
-        }
-        // What the request said about an exchange already recorded. Both paths reach
-        // the same rule: fill what is empty, never revise, never create an event. The
-        // browser path names the event by the identity the agent itself handed back;
-        // an identity it does not recognize designates nothing.
-        "event_complete" | "broker_complete" => {
-            if safari_context.is_some() && crate::shadow::cached(&state)?.config["collection"]["enabled"] != true {
-                return Err("Safari collection disabled".into());
-            }
-            let fields = request.get("completion").ok_or("missing completion")?;
-            let completion = if op == "broker_complete" {
-                crate::shadow::ShadowCompletion::parse(fields)?
-            } else {
-                // A delivery identity this account never used designates nothing: the
-                // completion is dropped, never guessed and never turned into an event.
-                let Some(id) = crate::detection::completed_delivery(&state, &request)? else {
-                    return Ok(json!({"ok":true,"applied":false}));
-                };
-                crate::shadow::ShadowCompletion::parse_for(id, fields)?
-            };
-            let applied = crate::shadow::complete(&mut state, completion)?;
-            store.save(&state)?;
-            Ok(json!({"ok":true,"applied":applied}))
-        }
         #[cfg(all(target_os = "macos", feature = "hybrid-channel", feature = "safari-page-control"))]
         "safari_inspect" | "safari_submit" | "safari_confirm" | "safari_cancelled" if safari_context.is_some() => {
             // The broker takes its own lock and checks this context again under it.
@@ -239,6 +285,8 @@ pub fn native_message(home: &std::path::Path, request: Value) -> Result<Value> {
             drop(store);
             crate::browser_broker::macos::answer_safari(home, &request)
         }
+        "broker_prepare_event" => prepare_event(&store, &mut state, &request),
+        "event_complete" | "broker_complete" => complete_exchange(op, &store, &mut state, &request, safari_context.is_some()),
         "event_receipt" => {
             if safari_context.is_none() { return Err("Safari context required".into()); }
             let id = crate::detection::completed_delivery(&state, &request)?;
@@ -256,24 +304,7 @@ pub fn native_message(home: &std::path::Path, request: Value) -> Result<Value> {
             }
             Ok(json!({"ok":true,"accepted_health_ids":[batch["id"]]}))
         }
-        "policy_v2" | "policy_v3" => {
-            let policy = crate::shadow::cached(&state)?;
-            let mut browser=browser_policy(&policy);
-            if safari_context.is_some(){
-                let control=control_projection::safari(&policy)?;
-                if browser["config"].get("dlp_control").is_some(){
-                    browser["config"]["dlp_control"]["enabled"]=json!(!control["dlp_services"].as_array().is_none_or(Vec::is_empty));
-                }
-                browser["config"]["browser_control"]=control;
-            }
-            let mut reply = json!({"ok":true,"policy":browser,"online":state.shadow_online,
-                "cache_policy_hash": crate::browser_cache::source_hash(&crate::browser_cache::source(&state)?)?,
-                "cache_authorization_generation":state.authorization_generation,
-                "cache_policy_content_hash":crate::browser_cache::policy_content_hash(&policy)?,
-                "cache_catalog_content_hash":state.detection.content_hash,"cache_catalog_revision":state.detection.revision});
-            if let Some(context) = safari_context { reply["browser_authority"] = context.into(); }
-            Ok(reply)
-        }
+        "policy_v2" | "policy_v3" => policy_reply(&state, safari_context),
         "dlp_enforcement" => {
             let tool=request["tool"].as_str().filter(|t|crate::shadow::BROWSER_CONTROL_TOOLS.contains(t)).ok_or("invalid DLP browser")?;
             let key=format!("dlp/{tool}");let now=milvago_browser_agent::Timestamp::now();
@@ -353,30 +384,7 @@ pub fn native_message(home: &std::path::Path, request: Value) -> Result<Value> {
             let policy = cached_policy(&state)?;
             Ok(json!({"ok":true,"policy":policy,"online":state.shadow_online}))
         }
-        "event" => {
-            let provider = request
-                .get("provider")
-                .and_then(Value::as_str)
-                .ok_or("missing provider")?;
-            let characters = request
-                .get("characters")
-                .and_then(Value::as_u64)
-                .ok_or("missing character count")?;
-            if request
-                .as_object()
-                .ok_or("object required")?
-                .keys()
-                .any(|k| !matches!(k.as_str(), "op" | "provider" | "characters"))
-            {
-                return Err("unexpected event field".into());
-            }
-            let id = enqueue(&mut state, provider, characters.try_into()?)?;
-            store.save(&state)?;
-            // Queue durability precedes any network attempt; failures retain events.
-            drop(store);
-            let delivered = crate::shadow::flush_home(home, true, time::Duration::seconds(5)).unwrap_or(0);
-            Ok(json!({"ok":true,"id":id,"delivered":delivered}))
-        }
+        "event" => legacy_event(home, store, &mut state, &request),
         "status" => Ok(
             json!({"ok":true,"enrolled":!state.credential.is_empty(),"queued":state.queue.len()+state.shadow_queue.len(),"edition":"community","scope":"browser","protocol":3}),
         ),
@@ -430,6 +438,48 @@ pub fn browser_caller(args: &[String]) -> bool {
     args.first()
         .is_some_and(|s| s == &format!("chrome-extension://{id}/") || (!store.is_empty() && s == &format!("chrome-extension://{store}/")))
         || args.get(1).is_some_and(|s| s == FIREFOX_ID)
+}
+
+pub(crate) fn inspect_request(policy: &crate::shadow::ShadowPolicy, request: &Value) -> Result<Value> {
+    inspect_request_inner(policy,request,false)
+}
+pub(crate) fn inspect_authorized_request(policy: &crate::shadow::ShadowPolicy, request: &Value) -> Result<Value> {
+    inspect_request_inner(policy,request,true)
+}
+fn inspect_request_inner(policy: &crate::shadow::ShadowPolicy, request: &Value, _lease_authorized:bool) -> Result<Value> {
+            if request["tool"] == "safari" { return Err("Safari request enforcement unavailable".into()); }
+            let text = request["text"].as_str().ok_or("missing inspection text")?;
+            let provider = request["provider"].as_str().ok_or("missing provider")?;
+            #[cfg_attr(not(feature = "model-control"), allow(unused_mut))]
+            let mut facts=std::collections::BTreeMap::new();
+            if let Some(tool)=request["tool"].as_str().filter(|t|crate::shadow::BROWSER_CONTROL_TOOLS.contains(t)){facts.insert("tool".into(),tool.into());}
+            // Only the network guard's model check carries a request model.
+            #[cfg(feature="model-control")]
+            if request["check_model"]==true {if let Some(model)=request["model"].as_str().filter(|m|!m.is_empty()&&m.len()<=200){facts.insert("model".into(),model.into());}}
+            let mut inspection = crate::shadow::inspect_context(
+                policy,
+                text,
+                provider,
+                request["upload"].as_bool().unwrap_or(false),
+                "browser",facts,
+            )?;
+            // Per-model control is an Enterprise capability: the Community agent
+            // contains no model decision, so it refuses to answer the question.
+            #[cfg(not(feature = "model-control"))]
+            if request["check_model"] == true {
+                return Err("model control unavailable in this edition".into());
+            }
+            #[cfg(feature = "model-control")]
+            if request["check_model"] == true {
+                enterprise::check_model(policy, request, provider, _lease_authorized, &mut inspection)?;
+            }
+    if request["restoration"].is_null() { return Ok(serde_json::to_value(inspection)?); }
+    let restoration = serde_json::from_value(request["restoration"].clone())?;
+    let masked = milvago_browser_engine::restoration::renumber(text, &mut inspection, &restoration, |value| crate::sha256_hex(value))
+        .map_err(std::io::Error::other)?;
+    let mut reply = serde_json::to_value(inspection)?;
+    if !masked.is_empty() { reply["masked"] = serde_json::to_value(masked)?; }
+    Ok(reply)
 }
 
 #[cfg(test)]
@@ -586,46 +636,4 @@ mod tests {
         })));
         assert!(out["config"].get("model_access").is_none());
     }
-}
-
-pub(crate) fn inspect_request(policy: &crate::shadow::ShadowPolicy, request: &Value) -> Result<Value> {
-    inspect_request_inner(policy,request,false)
-}
-pub(crate) fn inspect_authorized_request(policy: &crate::shadow::ShadowPolicy, request: &Value) -> Result<Value> {
-    inspect_request_inner(policy,request,true)
-}
-fn inspect_request_inner(policy: &crate::shadow::ShadowPolicy, request: &Value, _lease_authorized:bool) -> Result<Value> {
-            if request["tool"] == "safari" { return Err("Safari request enforcement unavailable".into()); }
-            let text = request["text"].as_str().ok_or("missing inspection text")?;
-            let provider = request["provider"].as_str().ok_or("missing provider")?;
-            #[cfg_attr(not(feature = "model-control"), allow(unused_mut))]
-            let mut facts=std::collections::BTreeMap::new();
-            if let Some(tool)=request["tool"].as_str().filter(|t|crate::shadow::BROWSER_CONTROL_TOOLS.contains(t)){facts.insert("tool".into(),tool.into());}
-            // Only the network guard's model check carries a request model.
-            #[cfg(feature="model-control")]
-            if request["check_model"]==true {if let Some(model)=request["model"].as_str().filter(|m|!m.is_empty()&&m.len()<=200){facts.insert("model".into(),model.into());}}
-            let mut inspection = crate::shadow::inspect_context(
-                policy,
-                text,
-                provider,
-                request["upload"].as_bool().unwrap_or(false),
-                "browser",facts,
-            )?;
-            // Per-model control is an Enterprise capability: the Community agent
-            // contains no model decision, so it refuses to answer the question.
-            #[cfg(not(feature = "model-control"))]
-            if request["check_model"] == true {
-                return Err("model control unavailable in this edition".into());
-            }
-            #[cfg(feature = "model-control")]
-            if request["check_model"] == true {
-                enterprise::check_model(policy, request, provider, _lease_authorized, &mut inspection)?;
-            }
-    if request["restoration"].is_null() { return Ok(serde_json::to_value(inspection)?); }
-    let restoration = serde_json::from_value(request["restoration"].clone())?;
-    let masked = milvago_browser_engine::restoration::renumber(text, &mut inspection, &restoration, |value| crate::sha256_hex(value))
-        .map_err(std::io::Error::other)?;
-    let mut reply = serde_json::to_value(inspection)?;
-    if !masked.is_empty() { reply["masked"] = serde_json::to_value(masked)?; }
-    Ok(reply)
 }

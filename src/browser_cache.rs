@@ -250,6 +250,32 @@ fn prepare_verified(journal:&mut Journal,keys:&Keys,p:crate::shadow::ShadowPolic
     Ok(())
 }
 
+/// Read the admitted document only inside the privileged authority. Neither its
+/// key nor its full rules are part of the browser protocol.
+pub(crate) fn open(journal:&Journal,keys:&Keys)->Result<Value>{
+    let blob=journal.cache.as_ref().ok_or("cache absent")?;
+    if keys.public()!=journal.pin.signing_key||hash(&serde_json::to_vec(blob)?)!=journal.cache_hash{return Err("cache identity invalid".into())}
+    let aad=STANDARD.decode(&blob.aad)?;
+    let expected=json!({"protocol":PROTOCOL,"pin":journal.pin,"generation":journal.generation,"engine":ENGINE,
+        "policy_revision":journal.policy_revision,"catalog_revision":journal.catalog_revision});
+    if serde_json::from_slice::<Value>(&aad)?!=expected{return Err("cache metadata invalid".into())}
+    let nonce=STANDARD.decode(&blob.nonce)?;if nonce.len()!=12{return Err("cache nonce invalid".into())}
+    let mut plaintext=Aes256Gcm::new_from_slice(&keys.encryption).map_err(|_|"cache key invalid")?
+        .decrypt(Nonce::from_slice(&nonce),Payload{msg:&STANDARD.decode(&blob.ciphertext)?,aad:&aad}).map_err(|_|"cache authentication failed")?;
+    let parsed=serde_json::from_slice::<Envelope>(&plaintext);plaintext.zeroize();let envelope=parsed?;
+    let mut document_bytes=STANDARD.decode(&envelope.payload)?;
+    let public:[u8;32]=STANDARD.decode(&journal.pin.signing_key)?.try_into().map_err(|_|"cache anchor invalid")?;
+    let verified=ed25519_dalek::VerifyingKey::from_bytes(&public)?.verify_strict(&document_bytes,
+        &ed25519_dalek::Signature::from_slice(&STANDARD.decode(&envelope.signature)?)?);
+    if verified.is_err(){document_bytes.zeroize();return Err("cache signature invalid".into())}
+    let parsed=serde_json::from_slice::<Value>(&document_bytes);document_bytes.zeroize();let document=parsed?;
+    if document["metadata"]!=expected{return Err("cache signed identity invalid".into())}
+    let policy:crate::shadow::ShadowPolicy=serde_json::from_value(document["policy"].clone())?;
+    if policy.version==5 && policy.expires_at<=milvago_browser_agent::Timestamp::now(){return Err("hybrid browser proof expired".into())}
+    if policy.revision!=journal.policy_revision{return Err("cache revision invalid".into())}
+    Ok(document)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,30 +317,4 @@ mod tests {
         let mut s=state();let boot=s.boot.clone();assert!(s.remaining(&boot,100,Presence::Refused).is_err());assert!(s.cache.is_none());
         assert!(s.remaining(&boot,101,Presence::Unreachable).is_err());
     }
-}
-
-/// Read the admitted document only inside the privileged authority. Neither its
-/// key nor its full rules are part of the browser protocol.
-pub(crate) fn open(journal:&Journal,keys:&Keys)->Result<Value>{
-    let blob=journal.cache.as_ref().ok_or("cache absent")?;
-    if keys.public()!=journal.pin.signing_key||hash(&serde_json::to_vec(blob)?)!=journal.cache_hash{return Err("cache identity invalid".into())}
-    let aad=STANDARD.decode(&blob.aad)?;
-    let expected=json!({"protocol":PROTOCOL,"pin":journal.pin,"generation":journal.generation,"engine":ENGINE,
-        "policy_revision":journal.policy_revision,"catalog_revision":journal.catalog_revision});
-    if serde_json::from_slice::<Value>(&aad)?!=expected{return Err("cache metadata invalid".into())}
-    let nonce=STANDARD.decode(&blob.nonce)?;if nonce.len()!=12{return Err("cache nonce invalid".into())}
-    let mut plaintext=Aes256Gcm::new_from_slice(&keys.encryption).map_err(|_|"cache key invalid")?
-        .decrypt(Nonce::from_slice(&nonce),Payload{msg:&STANDARD.decode(&blob.ciphertext)?,aad:&aad}).map_err(|_|"cache authentication failed")?;
-    let parsed=serde_json::from_slice::<Envelope>(&plaintext);plaintext.zeroize();let envelope=parsed?;
-    let mut document_bytes=STANDARD.decode(&envelope.payload)?;
-    let public:[u8;32]=STANDARD.decode(&journal.pin.signing_key)?.try_into().map_err(|_|"cache anchor invalid")?;
-    let verified=ed25519_dalek::VerifyingKey::from_bytes(&public)?.verify_strict(&document_bytes,
-        &ed25519_dalek::Signature::from_slice(&STANDARD.decode(&envelope.signature)?)?);
-    if verified.is_err(){document_bytes.zeroize();return Err("cache signature invalid".into())}
-    let parsed=serde_json::from_slice::<Value>(&document_bytes);document_bytes.zeroize();let document=parsed?;
-    if document["metadata"]!=expected{return Err("cache signed identity invalid".into())}
-    let policy:crate::shadow::ShadowPolicy=serde_json::from_value(document["policy"].clone())?;
-    if policy.version==5 && policy.expires_at<=milvago_browser_agent::Timestamp::now(){return Err("hybrid browser proof expired".into())}
-    if policy.revision!=journal.policy_revision{return Err("cache revision invalid".into())}
-    Ok(document)
 }

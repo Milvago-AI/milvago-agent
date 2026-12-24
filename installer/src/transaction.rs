@@ -322,7 +322,7 @@ fn copy_tree(c: &Context, from: &Path, to: &Path) -> Result<()> {
     tree(to)
 }
 fn delete_tree(c: &Context, path: &Path) -> Result<()> {
-    let guid_leaf = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| paths::canonical_guid(n).as_deref() == Some(n));
+    let guid_leaf = path.file_name().and_then(std::ffi::OsStr::to_str).is_some_and(|n| paths::canonical_guid(n).as_deref() == Some(n));
     if !c.paths.iter().any(|p| same(p, path)) && !(under(path, &c.base) && guid_leaf) {
         return fail("Removal outside transaction resources refused");
     }
@@ -536,119 +536,166 @@ fn saved_service_sid(key: &RegTree) -> Result<u32> {
     }
 }
 
+/// The files the agent configuration wrote in an MSI folder, not installed by the MSI.
+fn restore_configured_files(path: &Path, backup: &Path) -> Result<()> {
+    for name in ["native-chromium.json", "native-firefox.json", "extension-ca.cer"] {
+        let (destination, saved) = (path.join(name), backup.join(name));
+        if saved.exists() {
+            std::fs::copy(&saved, &destination).map_err(io("Installed file could not be restored"))?;
+        } else if destination.exists() {
+            std::fs::remove_file(&destination).map_err(io("Installed file could not be removed"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies the live update journal aside, with its descriptors, before its tree is replaced.
+fn preserve_journal(c: &Context, dir: &Path, i: usize, path: &Path) -> Result<()> {
+    let live = path.join("update-journal");
+    let saved = dir.join(format!("live-journal-{i}"));
+    let leaf = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if !["Browser", "Commercial"].contains(&leaf.as_str()) || !live.exists() {
+        return Ok(());
+    }
+    tree(&live)?;
+    let mut acls = vec![AclEntry { relative: String::new(), sddl: paths::sddl_of(&live)?, directory: true }];
+    for (item, directory) in descendants(&live)? {
+        acls.push(AclEntry { relative: item.to_string_lossy()[live.to_string_lossy().len()..].to_owned(), sddl: paths::sddl_of(&item)?, directory });
+    }
+    save(&dir.join(format!("live-journal-acls-{i}.json")), &acls)?;
+    // New objects, not moved handles: a writer holding the old file cannot keep
+    // access to the protected backup once its ACL changes.
+    paths::new_private(&saved)?;
+    copy_tree(c, &live, &saved)?;
+    Ok(())
+}
+
+/// Puts the preserved update journal back in the restored tree.
+fn restore_journal(dir: &Path, i: usize, path: &Path) -> Result<()> {
+    let saved = dir.join(format!("live-journal-{i}"));
+    if !saved.exists() {
+        return Ok(());
+    }
+    let live = path.join("update-journal");
+    if !under(&live, path) {
+        return fail("Journal destination outside restored state");
+    }
+    if live.exists() {
+        tree(&live)?;
+        std::fs::remove_dir_all(&live).map_err(io("Journal could not be replaced"))?;
+    }
+    // The journal's parent, as PowerShell's New-Item did; not state\, which a rollback
+    // of a first installation would otherwise leave behind, empty.
+    std::fs::create_dir_all(path).map_err(io("Journal could not be restored"))?;
+    tree(&saved)?;
+    paths::private(&saved, false)?;
+    std::fs::rename(&saved, &live).map_err(io("Journal could not be restored"))?;
+    let acls: Vec<AclEntry> = load(&dir.join(format!("live-journal-acls-{i}.json")))?;
+    for entry in acls {
+        paths::set_acl(&PathBuf::from(format!("{}{}", live.to_string_lossy(), entry.relative)), &entry.sddl, entry.directory)?;
+    }
+    Ok(())
+}
+
+fn restore_path(c: &Context, record: &Record, dir: &Path, i: usize, path: &Path) -> Result<()> {
+    let saved_tree = &record.trees[i];
+    let backup = dir.join(format!("tree-{i}"));
+    let msi_files = ["Browser", "Commercial"].iter().any(|f| same(path, &c.programs.join("Milvago").join(f)));
+    if msi_files {
+        paths::plain(path)?;
+        restore_configured_files(path, &backup)?;
+    } else {
+        preserve_journal(c, dir, i, path)?;
+        delete_tree(c, path)?;
+    }
+    if !saved_tree.exists {
+        return Ok(());
+    }
+    if !msi_files {
+        // Created private first: the children inherit SYSTEM/Administrators only,
+        // never ProgramData\Milvago's read grant to every NetworkService
+        // service, until the saved descriptors are reapplied below.
+        if !path.exists() {
+            paths::new_private(path)?;
+        }
+        copy_tree(c, &backup, path)?;
+    }
+    for file in &saved_tree.hashes {
+        if sha256(&PathBuf::from(format!("{}{}", path.to_string_lossy(), file.relative)))? != file.hash {
+            return fail("Restored data digest differs");
+        }
+    }
+    for entry in &saved_tree.acls {
+        paths::set_acl(&PathBuf::from(format!("{}{}", path.to_string_lossy(), entry.relative)), &entry.sddl, entry.directory)?;
+    }
+    Ok(())
+}
+
+/// Everything a finished snapshot holds, before the services are brought back.
+fn restore_snapshot(c: &Context, record: &Record, dir: &Path) -> Result<()> {
+    // An interrupted journal capture needs reviewed recovery; never overwrite its evidence.
+    for i in 0..c.paths.len() {
+        if dir.join(format!("live-journal-{i}")).exists() || dir.join(format!("live-journal-acls-{i}.json")).exists() {
+            return fail("Interrupted journal capture requires explicit recovery");
+        }
+    }
+    stop_writers(c, true)?;
+    // Services this transaction created are deleted below. The applier among them
+    // still runs (stop_writers spares it for a self-update, which cannot be the case
+    // for a service absent from the snapshot): stopped first, it holds no handle in
+    // the trees removed next, and its deletion completes instead of leaving a service
+    // marked for deletion that every later installation fails to configure (1072).
+    for name in created_services(c, record)? {
+        if !services::stop_owned(name, image_stem(name), Duration::from_secs(30))? {
+            return fail("A service created by this installation did not stop");
+        }
+    }
+    assert_writers_stopped(c)?;
+    for (i, path) in c.paths.iter().enumerate() {
+        restore_path(c, record, dir, i, path)?;
+    }
+    for (i, path) in c.paths.iter().enumerate() {
+        restore_journal(dir, i, path)?;
+    }
+    if let Some(state) = &record.browser {
+        browser::restore(state)?;
+    }
+    for name in created_services(c, record)? {
+        services::delete(name)?;
+    }
+    for service in &record.services {
+        services::write_configuration(&service.name, &service.configuration)?;
+        reg::merge_tree(&format!(r"SYSTEM\CurrentControlSet\Services\{}", service.name), &service.key)?;
+        services::write_metadata(&service.name, &service.display, &service.description)?;
+        services::write_recovery(&service.name, &service.recovery)?;
+        services::set_sddl(&service.name, &service.sddl)?;
+    }
+    Ok(())
+}
+
+fn verify_service(service: &ServiceRecord) -> Result<()> {
+    let configuration = services::read_configuration(&service.name)?;
+    if image_path(&service.name).unwrap_or_default() != service.image || !configuration.account.eq_ignore_ascii_case(&service.configuration.account) {
+        return fail("Restored service configuration differs");
+    }
+    if configuration.display != service.display || description(&service.name) != service.description {
+        return fail("Restored service metadata differs");
+    }
+    if service.running && !services::running(&service.name)? {
+        return fail("Restored service is unavailable");
+    }
+    if services::sddl(&service.name)? != service.sddl {
+        return fail("Restored service permissions differ");
+    }
+    Ok(())
+}
+
 fn restore(c: &Context, record: &Record, dir: &Path) -> Result<()> {
     // Validate all saved identities before changing any service. Registry import
     // alone does not update SCM's cached SID type after a service was recreated.
     let sid_types = record.services.iter().map(|s| saved_service_sid(&s.key)).collect::<Result<Vec<_>>>()?;
     if record.complete {
-        // An interrupted journal capture needs reviewed recovery; never overwrite its evidence.
-        for i in 0..c.paths.len() {
-            if dir.join(format!("live-journal-{i}")).exists() || dir.join(format!("live-journal-acls-{i}.json")).exists() {
-                return fail("Interrupted journal capture requires explicit recovery");
-            }
-        }
-        stop_writers(c, true)?;
-        // Services this transaction created are deleted below. The applier among them
-        // still runs (stop_writers spares it for a self-update, which cannot be the case
-        // for a service absent from the snapshot): stopped first, it holds no handle in
-        // the trees removed next, and its deletion completes instead of leaving a service
-        // marked for deletion that every later installation fails to configure (1072).
-        for name in created_services(c, record)? {
-            if !services::stop_owned(name, image_stem(name), Duration::from_secs(30))? {
-                return fail("A service created by this installation did not stop");
-            }
-        }
-        assert_writers_stopped(c)?;
-        for (i, path) in c.paths.iter().enumerate() {
-            let saved_tree = &record.trees[i];
-            let backup = dir.join(format!("tree-{i}"));
-            let msi_files = ["Browser", "Commercial"].iter().any(|f| same(path, &c.programs.join("Milvago").join(f)));
-            if msi_files {
-                paths::plain(path)?;
-                // Written by the agent configuration, not installed by the MSI.
-                for name in ["native-chromium.json", "native-firefox.json", "extension-ca.cer"] {
-                    let (destination, saved) = (path.join(name), backup.join(name));
-                    if saved.exists() {
-                        std::fs::copy(&saved, &destination).map_err(io("Installed file could not be restored"))?;
-                    } else if destination.exists() {
-                        std::fs::remove_file(&destination).map_err(io("Installed file could not be removed"))?;
-                    }
-                }
-            } else {
-                let live = path.join("update-journal");
-                let saved = dir.join(format!("live-journal-{i}"));
-                let leaf = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                if ["Browser", "Commercial"].contains(&leaf.as_str()) && live.exists() {
-                    tree(&live)?;
-                    let mut acls = vec![AclEntry { relative: String::new(), sddl: paths::sddl_of(&live)?, directory: true }];
-                    for (item, directory) in descendants(&live)? {
-                        acls.push(AclEntry { relative: item.to_string_lossy()[live.to_string_lossy().len()..].to_owned(), sddl: paths::sddl_of(&item)?, directory });
-                    }
-                    save(&dir.join(format!("live-journal-acls-{i}.json")), &acls)?;
-                    // New objects, not moved handles: a writer holding the old file cannot keep
-                    // access to the protected backup once its ACL changes.
-                    paths::new_private(&saved)?;
-                    copy_tree(c, &live, &saved)?;
-                }
-                delete_tree(c, path)?;
-            }
-            if saved_tree.exists {
-                if !msi_files {
-                    // Created private first: the children inherit SYSTEM/Administrators only,
-                    // never ProgramData\Milvago's read grant to every NetworkService
-                    // service, until the saved descriptors are reapplied below.
-                    if !path.exists() {
-                        paths::new_private(path)?;
-                    }
-                    copy_tree(c, &backup, path)?;
-                }
-                for file in &saved_tree.hashes {
-                    if sha256(&PathBuf::from(format!("{}{}", path.to_string_lossy(), file.relative)))? != file.hash {
-                        return fail("Restored data digest differs");
-                    }
-                }
-                for entry in &saved_tree.acls {
-                    paths::set_acl(&PathBuf::from(format!("{}{}", path.to_string_lossy(), entry.relative)), &entry.sddl, entry.directory)?;
-                }
-            }
-        }
-        for (i, path) in c.paths.iter().enumerate() {
-            let saved = dir.join(format!("live-journal-{i}"));
-            if !saved.exists() {
-                continue;
-            }
-            let live = path.join("update-journal");
-            if !under(&live, path) {
-                return fail("Journal destination outside restored state");
-            }
-            if live.exists() {
-                tree(&live)?;
-                std::fs::remove_dir_all(&live).map_err(io("Journal could not be replaced"))?;
-            }
-            // The journal's parent, as PowerShell's New-Item did; not state\, which a rollback
-            // of a first installation would otherwise leave behind, empty.
-            std::fs::create_dir_all(path).map_err(io("Journal could not be restored"))?;
-            tree(&saved)?;
-            paths::private(&saved, false)?;
-            std::fs::rename(&saved, &live).map_err(io("Journal could not be restored"))?;
-            let acls: Vec<AclEntry> = load(&dir.join(format!("live-journal-acls-{i}.json")))?;
-            for entry in acls {
-                paths::set_acl(&PathBuf::from(format!("{}{}", live.to_string_lossy(), entry.relative)), &entry.sddl, entry.directory)?;
-            }
-        }
-        if let Some(state) = &record.browser {
-            browser::restore(state)?;
-        }
-        for name in created_services(c, record)? {
-            services::delete(name)?;
-        }
-        for service in &record.services {
-            services::write_configuration(&service.name, &service.configuration)?;
-            reg::merge_tree(&format!(r"SYSTEM\CurrentControlSet\Services\{}", service.name), &service.key)?;
-            services::write_metadata(&service.name, &service.display, &service.description)?;
-            services::write_recovery(&service.name, &service.recovery)?;
-            services::set_sddl(&service.name, &service.sddl)?;
-        }
+        restore_snapshot(c, record, dir)?;
     }
     for service in record.services.iter().filter(|s| !is_applier(&s.name)) {
         services::write_configuration(&service.name, &service.configuration)?;
@@ -664,19 +711,7 @@ fn restore(c: &Context, record: &Record, dir: &Path) -> Result<()> {
         }
     }
     for service in &record.services {
-        let configuration = services::read_configuration(&service.name)?;
-        if image_path(&service.name).unwrap_or_default() != service.image || !configuration.account.eq_ignore_ascii_case(&service.configuration.account) {
-            return fail("Restored service configuration differs");
-        }
-        if configuration.display != service.display || description(&service.name) != service.description {
-            return fail("Restored service metadata differs");
-        }
-        if service.running && !services::running(&service.name)? {
-            return fail("Restored service is unavailable");
-        }
-        if services::sddl(&service.name)? != service.sddl {
-            return fail("Restored service permissions differ");
-        }
+        verify_service(service)?;
     }
     let result = serde_json::json!({"product": c.product, "edition": c.edition, "transaction": record.transaction,
         "resources_restored": true, "health_verified": false, "at": now_iso()});

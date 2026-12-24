@@ -55,9 +55,13 @@ function checkIdentity(key, id) {
 async function packageFiles(destination, files, firefox) {
   if (!checking) {
     await mkdir(destination, {recursive: true});
-    for (const [name, content] of files) {await writeFile(join(destination, name), content);}
+    await Promise.all([...files].map(([name, content]) => writeFile(join(destination, name), content)));
     return;
   }
+  await comparePackage(destination, files, firefox);
+}
+
+async function comparePackage(destination, files, firefox) {
   // Rebuild the expected bytes in memory. Rewriting the tree here would hide
   // stale files and could invalidate an already reviewed signing input.
   if (!(await lstat(destination)).isDirectory()) {throw new Error('Invalid extension directory');}
@@ -85,7 +89,7 @@ async function packageFiles(destination, files, firefox) {
   }
 }
 
-for (const [edition, spec] of Object.entries(editions)) {
+async function buildEdition(edition, spec) {
   const manifest = JSON.parse(await readFile(join(here, 'manifest.json'), 'utf8'));
   manifest.key = await read(spec.key);
   const channel = edition === 'enterprise' ? 'commercial' : 'community';
@@ -104,9 +108,8 @@ for (const [edition, spec] of Object.entries(editions)) {
   }
 
   const runtime = new Map();
-  for (const name of shared) {
-    runtime.set(name, overrides[name] ?? await readFile(join(here, name)));
-  }
+  const contents = await Promise.all(shared.map(name => overrides[name] ?? readFile(join(here, name))));
+  shared.forEach((name, index) => runtime.set(name, contents[index]));
   runtime.set('model-rules.js', await readFile(join(here, spec.rules)));
   if (mode !== '--check-firefox') {
     const chromium = new Map(runtime);
@@ -140,7 +143,12 @@ for (const [edition, spec] of Object.entries(editions)) {
 
   if (checking) {
     console.log(`${edition} ${mode === '--check-firefox' ? 'Firefox' : 'Chromium and Firefox'} source comparison passed`);
-    continue;
+    return;
   }
   console.log(`${edition}: chromium ${identity}, gecko ${spec.gecko}, rules ${spec.rules}, providers ${allowed ? allowed.join('+') : 'all'}`);
+}
+
+// One edition after the other: a failure stops the build before the next one is written.
+for (const [edition, spec] of Object.entries(editions)) {
+  await buildEdition(edition, spec);
 }

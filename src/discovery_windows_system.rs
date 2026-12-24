@@ -2,10 +2,9 @@
 use crate::{
     Envelope, Result, State,
     discovery::{Cache, Policy},
-    discovery_reservation::{Ledger, reserve},
+    discovery_reservation::{Ledger, Moment, reserve},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use milvago_browser_agent::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
@@ -186,22 +185,22 @@ impl Authority {
         peer: &Peer,
         envelope: &Envelope,
         acquire: bool,
-        now: Timestamp,
+        now: milvago_browser_agent::Timestamp,
         clock: Instant,
         persist: impl FnOnce(&Ledger) -> Result<()>,
     ) -> Result<Decision> {
-        self.authorize_with_revocation(peer, envelope, acquire, now, clock, |_| {}, persist)
+        self.authorize_with_revocation(peer, envelope, acquire, Moment { now, clock }, |_| {}, persist)
     }
     fn authorize_with_revocation(
         &mut self,
         peer: &Peer,
         envelope: &Envelope,
         acquire: bool,
-        now: Timestamp,
-        clock: Instant,
+        moment: Moment,
         revoke: impl FnOnce(&Policy),
         persist: impl FnOnce(&Ledger) -> Result<()>,
     ) -> Result<Decision> {
+        let Moment { now, clock } = moment;
         if peer.service_sid != self.anchor.agent_service_sid {
             return Err("Windows discovery peer rejected".into());
         }
@@ -251,6 +250,7 @@ impl Authority {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+    use milvago_browser_agent::Timestamp;
     const SID: &str = "S-1-5-80-11-22-33-44-55";
     #[test]
     fn public_administrator_binding_uses_only_the_local_service_identity() {
@@ -343,7 +343,7 @@ mod tests {
         let peer = Peer { service_sid: SID.into() };
         for catalog_only in [false, true] {
             let mut authority = Authority::new(anchor.clone(), Ledger::default()).unwrap();
-            authority.authorize_with_revocation(&peer, &sign(&policy, &key), false, now, clock, |_| {}, |_| Ok(())).unwrap();
+            authority.authorize_with_revocation(&peer, &sign(&policy, &key), false, Moment { now, clock }, |_| {}, |_| Ok(())).unwrap();
             let saved = serde_json::to_value(&authority.ledger).unwrap();
             let mut revoked = policy.clone();
             if catalog_only {
@@ -355,14 +355,14 @@ mod tests {
                 revoked["configuration"][field] = serde_json::json!(false);
             }
             let stopped = std::cell::Cell::new(false);
-            assert!(authority.authorize_with_revocation(&peer, &sign(&revoked, &key), false, now, clock, |_| stopped.set(true), |_| {
+            assert!(authority.authorize_with_revocation(&peer, &sign(&revoked, &key), false, Moment { now, clock }, |_| stopped.set(true), |_| {
                 assert!(stopped.get()); Err("synthetic durable failure".into())
             }).is_err());
             assert!(stopped.get());
             assert_eq!(serde_json::to_value(&authority.ledger).unwrap(), saved);
-            assert!(authority.authorize_with_revocation(&peer, &sign(&policy, &key), false, now, clock, |_| panic!("old grant reached revocation callback"),
+            assert!(authority.authorize_with_revocation(&peer, &sign(&policy, &key), false, Moment { now, clock }, |_| panic!("old grant reached revocation callback"),
                 |_| panic!("old grant reached persistence")).is_err());
-            authority.authorize_with_revocation(&peer, &sign(&revoked, &key), false, now, clock, |_| {}, |_| Ok(())).unwrap();
+            authority.authorize_with_revocation(&peer, &sign(&revoked, &key), false, Moment { now, clock }, |_| {}, |_| Ok(())).unwrap();
             assert_eq!(authority.ledger.settings_revision, revoked["revision"].as_u64().unwrap());
             assert_eq!(authority.ledger.catalog_revision, revoked["catalog"]["revision"].as_u64().unwrap());
         }
@@ -450,17 +450,17 @@ mod tests {
         }
         let peer = Peer { service_sid: SID.into() };
         let revoked = std::cell::Cell::new(false);
-        assert!(authority.authorize_with_revocation(&peer, &sign(&policy, &key), false, now, Instant::now(),
+        assert!(authority.authorize_with_revocation(&peer, &sign(&policy, &key), false, Moment { now, clock: Instant::now() },
             |verified| { assert!(!verified.configuration.network); revoked.set(true); },
             |_| { assert!(revoked.get()); Err("synthetic durable write failure".into()) }).is_err());
         assert!(revoked.get());
         assert_eq!(serde_json::to_value(&authority.ledger).unwrap(), before);
         revoked.set(false);
-        assert!(authority.authorize_with_revocation(&peer, &sign(&policy, &SigningKey::from_bytes(&[72;32])), false, now, Instant::now(),
+        assert!(authority.authorize_with_revocation(&peer, &sign(&policy, &SigningKey::from_bytes(&[72;32])), false, Moment { now, clock: Instant::now() },
             |_| revoked.set(true), |_| panic!("invalid signature reached persistence")).is_err());
         assert!(!revoked.get());
         let bad_peer = Peer { service_sid: "S-1-5-20".into() };
-        assert!(authority.authorize_with_revocation(&bad_peer, &sign(&policy, &key), false, now, Instant::now(),
+        assert!(authority.authorize_with_revocation(&bad_peer, &sign(&policy, &key), false, Moment { now, clock: Instant::now() },
             |_| revoked.set(true), |_| panic!("invalid peer reached persistence")).is_err());
         assert!(!revoked.get());
     }

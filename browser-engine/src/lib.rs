@@ -4,7 +4,7 @@ use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use unicode_normalization::UnicodeNormalization;
 
 pub const TEXT_LIMIT: usize = 32 * 1024;
@@ -56,18 +56,13 @@ pub fn inspect_with_context(input: &InspectionInput, mut facts: std::collections
     let native=facts.get("channel").is_some_and(|value|value=="native")||input.scope=="coding";
     let mut legacy = input.clone();
     if input.config["dlp_legacy_disabled"] == true {
+        writable(&legacy.config, "protection")?;
+        writable(&legacy.config, "privacy")?;
         legacy.config["protection"]["keywords"] = serde_json::json!([]);
         legacy.config["protection"]["block_uploads"] = serde_json::json!(false);
         legacy.config["privacy"]["enabled"] = serde_json::json!(false);
     }
-    if native&&(!policy.inspection||!policy.native_inspection) {
-        if input.text.len()>TEXT_LIMIT{return Err("text exceeds local inspection limit".into());}
-        legacy.text.clear();legacy.config["protection"]["keywords"]=serde_json::json!([]);
-        legacy.config["protection"]["block_uploads"]=serde_json::json!(false);
-        legacy.config["privacy"]=serde_json::json!({"enabled":false,"custom_rules":[]});
-        legacy.config["classification"]=serde_json::json!({"coding":[],"browser":[],"medical_terms":[]});
-        let mut result=inspect_legacy(&legacy)?;result.text=input.text.clone();return Ok(result);
-    }
+    if native&&(!policy.inspection||!policy.native_inspection) { return without_inspection(input, legacy); }
     let mut result = inspect_legacy(&legacy)?;
     if let Some(signed) = input.config["dlp_context"].as_object() {
         for (key,value) in signed { if let Some(value) = value.as_str() { facts.insert(key.clone(),value.into()); } }
@@ -78,9 +73,36 @@ pub fn inspect_with_context(input: &InspectionInput, mut facts: std::collections
         policy:policy.clone(), texts:std::collections::BTreeMap::from([("prompt".into(),vec![input.text.clone()])]),
         facts, upload:Some(input.upload),
     })?;
+    apply_dlp(input, &output, &mut result);
+    add_dlp_labels(&output, &mut result);
+    result.labels.sort();result.labels.dedup();
+    if policy.journal {
+        result.dlp=output.decisions;
+        result.dlp_fingerprint=input.config["dlp_fingerprint"].as_str().map(str::to_owned);
+    }
+    Ok(result)
+}
+
+// Writing a key into anything but an object or null panics in serde_json.
+fn writable(config: &Value, section: &str) -> Result<()> {
+    if config[section].is_object() || config[section].is_null() { Ok(()) } else { Err("invalid inspection configuration".into()) }
+}
+
+/// Service blocks and redirections still apply, with every content analysis off.
+fn without_inspection(input: &InspectionInput, mut legacy: InspectionInput) -> Result<Inspection> {
+    if input.text.len()>TEXT_LIMIT{return Err("text exceeds local inspection limit".into());}
+    writable(&legacy.config, "protection")?;
+    legacy.text.clear();legacy.config["protection"]["keywords"]=serde_json::json!([]);
+    legacy.config["protection"]["block_uploads"]=serde_json::json!(false);
+    legacy.config["privacy"]=serde_json::json!({"enabled":false,"custom_rules":[]});
+    legacy.config["classification"]=serde_json::json!({"coding":[],"browser":[],"medical_terms":[]});
+    let mut result=inspect_legacy(&legacy)?;result.text=input.text.clone();Ok(result)
+}
+
+fn apply_dlp(input: &InspectionInput, output: &dlp::Output, result: &mut Inspection) {
     if output.action == "block" {
         result.action="block".into();
-        result.reason=if output.reason.is_empty(){"This submission is restricted by a DLP rule.".into()}else{output.reason};
+        result.reason=if output.reason.is_empty(){"This submission is restricted by a DLP rule.".into()}else{output.reason.clone()};
         result.decision_reason=Some(if result.reason=="control_unavailable"{"control_unavailable"}else{"dlp"}.into());
         result.text=input.text.clone();result.masks.clear();
     } else if result.action != "block" && result.action != "redirect" {
@@ -90,18 +112,15 @@ pub fn inspect_with_context(input: &InspectionInput, mut facts: std::collections
             if output.action=="review" { result.action="review".into(); result.confirmation=output.confirmation;result.reason=if output.confirmation{output.reason.clone()}else{"Review the transformed text before sending.".into()}; }
         }
     }
+}
+
+fn add_dlp_labels(output: &dlp::Output, result: &mut Inspection) {
     for decision in &output.decisions {
         if decision.condition != dlp::Truth::True { continue; }
         if decision.rule_id.starts_with("legacy-keyword") { result.labels.push("keyword".into()); }
         if decision.rule_id.starts_with("legacy-custom") { result.labels.push("custom".into()); }
         if let Some(category)=decision.rule_id.strip_prefix("legacy-mask-") { result.labels.push(category.into()); }
     }
-    result.labels.sort();result.labels.dedup();
-    if policy.journal {
-        result.dlp=output.decisions;
-        result.dlp_fingerprint=input.config["dlp_fingerprint"].as_str().map(str::to_owned);
-    }
-    Ok(result)
 }
 
 fn inspect_legacy(input: &InspectionInput) -> Result<Inspection> {
@@ -121,35 +140,38 @@ fn inspect_legacy(input: &InspectionInput) -> Result<Inspection> {
     }
     let lower = input.text.to_lowercase();
     let mut labels = BTreeSet::new();
-    let keywords = strings(&protection["keywords"]);
-    if !keywords.is_empty() {
-        let (folded, compact) = skeletons(&input.text);
-        let exceptions: Vec<String> = strings(&protection["exceptions"])
-            .iter()
-            .map(|exception| skeletons(exception).0.text)
-            .collect();
-        // The server accepts up to 200 keywords: every one of them is read.
-        for keyword in keywords.into_iter().take(200) {
-            let (key, key_compact) = skeletons(keyword);
-            if key.text.is_empty() || exceptions.contains(&key.text) { continue; }
-            // Offsets in the lowercased text name the original's bytes only when that very
-            // passage lowercases back to the keyword; otherwise no excerpt at all.
-            let key_lower = keyword.to_lowercase();
-            let tier = if let Some(at) = lower.find(&key_lower) { Some(("exact", input.text.get(at..at + key_lower.len()).filter(|passage| passage.to_lowercase() == key_lower).map(|_| (at, at + key_lower.len())))) }
-            else if let Some(at) = folded.text.find(&key.text) { Some(("unicode", folded.source(at, at + key.text.len()))) }
-            else if key_compact.text.chars().count() >= 4 && let Some(at) = compact.text.find(&key_compact.text) { Some(("unicode", compact.source(at, at + key_compact.text.len()))) }
-            else if protection["fuzzy"] != "off" && folded.text.split(|c: char| !c.is_alphanumeric()).any(|word| distance_one(&key.text, word)) { Some(("fuzzy", None)) }
-            else { None };
-            if let Some((tier, at)) = tier {
-                labels.insert("keyword".into());
-                if out.evidence.is_none() { out.evidence = at.and_then(|(from,to)| excerpt(&input.text, from, to)); }
-                if protection[tier] == "block" { out.action = "block".into(); out.reason = message.into(); }
-            }
-        }
-    }
+    inspect_keywords(&input.text, protection, message, &lower, &mut out, &mut labels);
         inspect_sensitive(&input.config, &input.text, &input.scope, &lower, &mut out, &mut labels)?;
     out.labels = labels.into_iter().collect();
     Ok(out)
+}
+
+fn inspect_keywords(text: &str, protection: &Value, message: &str, lower: &str, out: &mut Inspection, labels: &mut BTreeSet<String>) {
+    let keywords = strings(&protection["keywords"]);
+    if keywords.is_empty() { return; }
+    let (folded, compact) = skeletons(text);
+    let exceptions: Vec<String> = strings(&protection["exceptions"])
+        .iter()
+        .map(|exception| skeletons(exception).0.text)
+        .collect();
+    // The server accepts up to 200 keywords: every one of them is read.
+    for keyword in keywords.into_iter().take(200) {
+        let (key, key_compact) = skeletons(keyword);
+        if key.text.is_empty() || exceptions.contains(&key.text) { continue; }
+        // Offsets in the lowercased text name the original's bytes only when that very
+        // passage lowercases back to the keyword; otherwise no excerpt at all.
+        let key_lower = keyword.to_lowercase();
+        let tier = if let Some(at) = lower.find(&key_lower) { Some(("exact", text.get(at..at + key_lower.len()).filter(|passage| passage.to_lowercase() == key_lower).map(|_| (at, at + key_lower.len())))) }
+        else if let Some(at) = folded.text.find(&key.text) { Some(("unicode", folded.source(at, at + key.text.len()))) }
+        else if key_compact.text.chars().count() >= 4 && let Some(at) = compact.text.find(&key_compact.text) { Some(("unicode", compact.source(at, at + key_compact.text.len()))) }
+        else if protection["fuzzy"] != "off" && folded.text.split(|c: char| !c.is_alphanumeric()).any(|word| distance_one(&key.text, word)) { Some(("fuzzy", None)) }
+        else { None };
+        if let Some((tier, at)) = tier {
+            labels.insert("keyword".into());
+            if out.evidence.is_none() { out.evidence = at.and_then(|(from,to)| excerpt(text, from, to)); }
+            if protection[tier] == "block" { out.action = "block".into(); out.reason = message.into(); }
+        }
+    }
 }
 
 // `Url` drops a default port (`:443`) and an empty one: read the authority as written, so
@@ -192,7 +214,18 @@ fn skeletons(text:&str)->(Skeleton,Skeleton) {
     for (at,source) in text.char_indices() { let end=at+source.len_utf8(); let mut buffer=[0u8;4]; let composed:String=source.encode_utf8(&mut buffer).nfkc().collect(); for c in unicode_security::skeleton(&composed).filter(|c|!invisible(*c)&&!unicode_normalization::char::is_combining_mark(*c)).flat_map(char::to_lowercase) { folded.push(c,at,end); if c.is_alphanumeric(){compact.push(c,at,end);} } }
     (folded,compact)
 }
-fn distance_one(a:&str,b:&str)->bool { let a:Vec<_>=a.chars().collect();let b:Vec<_>=b.chars().collect();if a.len()<4||a.len()>64||b.len()>64||a.len().abs_diff(b.len())>1{return false;}let(mut i,mut j,mut errors)=(0,0,0);while i<a.len()&&j<b.len(){if a[i]==b[j]{i+=1;j+=1;continue;}errors+=1;if errors>1{return false;}if a.len()>=b.len(){i+=1;}if b.len()>=a.len(){j+=1;}}errors+(a.len()-i)+(b.len()-j)<=1 }
+fn distance_one(a:&str,b:&str)->bool {
+    let a:Vec<_>=a.chars().collect();let b:Vec<_>=b.chars().collect();
+    if a.len()<4||a.len()>64||b.len()>64||a.len().abs_diff(b.len())>1{return false;}
+    let(mut i,mut j,mut errors)=(0,0,0);
+    while i<a.len()&&j<b.len(){
+        if a[i]==b[j]{i+=1;j+=1;continue;}
+        errors+=1;if errors>1{return false;}
+        if a.len()>=b.len(){i+=1;}
+        if b.len()>=a.len(){j+=1;}
+    }
+    errors+(a.len()-i)+(b.len()-j)<=1
+}
 fn excerpt(text:&str,from:usize,to:usize)->Option<String>{let(from,to)=(from.min(text.len()),to.min(text.len()));if from>=to||!text.is_char_boundary(from)||!text.is_char_boundary(to){return None;}let matched=&text[from..to];Some(match matched.char_indices().nth(80){None=>matched.into(),Some((cut,_))=>format!("{}…",&matched[..cut])})}
 
 fn safe_regex(pattern:&str,ci:bool)->Result<regex::Regex>{if pattern.len()>200{return Err("custom pattern too long".into());}let re=RegexBuilder::new(pattern).case_insensitive(ci).size_limit(256*1024).dfa_size_limit(512*1024).build().map_err(|e|e.to_string())?;if re.is_match(""){return Err("pattern must not match empty input".into());}Ok(re)}
@@ -261,7 +294,7 @@ fn custom_regex(pattern: &str, case_insensitive: bool) -> Result<regex::Regex> {
     let mut regexes = REGEXES
         .get_or_init(|| Mutex::new(VecDeque::new()))
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(PoisonError::into_inner);
     if let Some(cached) = regexes.iter().find(|cached| {
         cached.pattern == pattern && cached.case_insensitive == case_insensitive
     }) {
@@ -328,6 +361,16 @@ fn redact_sensitive_spans(text: &str, spans: Vec<SensitiveSpan>) -> (String, Vec
     (result, masks)
 }
 
+fn inspect_custom_rules(config:&Value,view:&Skeleton,redact:bool,spans:&mut Vec<SensitiveSpan>,labels:&mut BTreeSet<String>)->Result<()>{
+ for custom in config["privacy"]["custom_rules"].as_array().into_iter().flatten().take(50){
+  if !custom["enabled"].as_bool().unwrap_or(false){continue}
+  let placeholder=custom["label"].as_str().map(str::trim).filter(|s|!s.is_empty()).unwrap_or("custom").to_string();
+  let pattern=custom_regex(custom["pattern"].as_str().ok_or("custom pattern missing")?,custom["case_insensitive"].as_bool().unwrap_or(false))?;
+  for m in pattern.find_iter(&view.text).filter(|m|!m.is_empty()){labels.insert("custom".into());if redact&&let Some((from,to))=view.source(m.start(),m.end()){spans.push((from,to,placeholder.clone()));}}
+ }
+ Ok(())
+}
+
 fn inspect_sensitive(config:&Value,text:&str,scope:&str,lower:&str,out:&mut Inspection,labels:&mut BTreeSet<String>)->Result<()>{
  let redact=config["privacy"]["enabled"].as_bool().unwrap_or(false);let types=strings(&config["privacy"]["types"]);let selected=config["classification"][scope].as_array().map(|_|strings(&config["classification"][scope]));let wanted=|kind:&str|types.contains(&kind)||selected.as_ref().is_none_or(|items|items.contains(&kind));let mut spans=Vec::new();
  // The marker carries the rule's LABEL (product decision of 2026-09-16): the
@@ -337,8 +380,9 @@ fn inspect_sensitive(config:&Value,text:&str,scope:&str,lower:&str,out:&mut Insp
  // Patterns read the normalized view; masking covers the original bytes it came from.
  let view=normalized(text);
  for(kind,pattern,whole)in fixed_regexes(){if !wanted(kind){continue}for(start,end)in checked_matches(kind,pattern,whole,&view.text){labels.insert((*kind).into());if redact&&types.contains(kind)&&let Some((from,to))=view.source(start,end){spans.push((from,to,kind.to_uppercase()));}}}
- for custom in config["privacy"]["custom_rules"].as_array().into_iter().flatten().take(50){if !custom["enabled"].as_bool().unwrap_or(false){continue}let placeholder=custom["label"].as_str().map(str::trim).filter(|s|!s.is_empty()).unwrap_or("custom").to_string();for m in custom_regex(custom["pattern"].as_str().ok_or("custom pattern missing")?,custom["case_insensitive"].as_bool().unwrap_or(false))?.find_iter(&view.text).filter(|m|!m.is_empty()){labels.insert("custom".into());if redact&&let Some((from,to))=view.source(m.start(),m.end()){spans.push((from,to,placeholder.clone()));}}}
- if wanted("source_code")&&looks_like_source(text){labels.insert("source_code".into());}if wanted("medical")&&medical_terms(config).iter().filter(|term|lower.contains(term.as_str())).take(2).count()>=2{labels.insert("medical".into());}
+ inspect_custom_rules(config,&view,redact,&mut spans,labels)?;
+ if wanted("source_code")&&looks_like_source(text){labels.insert("source_code".into());}
+ if wanted("medical")&&medical_terms(config).iter().filter(|term|lower.contains(term.as_str())).take(2).count()>=2{labels.insert("medical".into());}
  if !spans.is_empty() {
      (out.text, out.masks) = redact_sensitive_spans(text, spans);
      if out.action == "observe" && config["privacy"]["review"].as_bool().unwrap_or(false) {
@@ -352,7 +396,7 @@ fn inspect_sensitive(config:&Value,text:&str,scope:&str,lower:&str,out:&mut Insp
 }
 #[cfg(target_arch = "wasm32")]
 mod wasm {
-    use super::*;
+    use super::{InspectionInput, JSON_LIMIT, inspect};
     #[unsafe(no_mangle)]
     pub extern "C" fn milvago_engine_alloc(length: usize) -> *mut u8 {
         let mut bytes = Vec::<u8>::with_capacity(length);

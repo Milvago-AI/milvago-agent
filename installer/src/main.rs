@@ -125,6 +125,12 @@ fn public_detail<'a>(step: &str, detail: &'a str) -> &'a str {
     if detail.starts_with("exit ") { detail.split(':').next().unwrap_or_default() } else { detail }
 }
 
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("milvago-installer runs only inside the Windows MSI");
+    std::process::exit(2);
+}
+
 #[cfg(all(windows, test))]
 mod tests {
     #[test]
@@ -139,10 +145,4 @@ mod tests {
         let health = "exit Some(1): agent: local broker unavailable";
         assert_eq!(super::public_detail("Local operational health", health), health);
     }
-}
-
-#[cfg(not(windows))]
-fn main() {
-    eprintln!("milvago-installer runs only inside the Windows MSI");
-    std::process::exit(2);
 }

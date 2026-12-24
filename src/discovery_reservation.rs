@@ -17,6 +17,19 @@ pub struct Ledger {
     pub(crate) not_before: Option<Timestamp>,
 }
 
+/// One instant read on both clocks: signatures expire on the wall clock, scan intervals
+/// run on the monotonic one.
+#[derive(Clone, Copy)]
+pub(crate) struct Moment {
+    pub now: Timestamp,
+    pub clock: Instant,
+}
+impl Moment {
+    pub fn now() -> Self {
+        Self { now: Timestamp::now(), clock: Instant::now() }
+    }
+}
+
 pub(crate) struct Reservation {
     pub next: Ledger,
     pub collect: bool,

@@ -53,12 +53,17 @@ export function crc32(bytes) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
+function byName([a], [b]) {
+  if (a < b) {return -1;}
+  return a > b ? 1 : 0;
+}
+
 // Stored ZIP entries need no archiver executable or dependency. Fixed timestamps and
 // sorted ASCII names make the submission reproducible on Windows and Linux.
 function zip(files) {
   const local = [], central = [];
   let offset = 0, centralSize = 0;
-  for (const [name, bytes] of [...files].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
+  for (const [name, bytes] of [...files].sort(byName)) {
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name)) {throw new Error('Invalid package filename');}
     const filename = Buffer.from(name, 'ascii'), crc = crc32(bytes);
     const header = Buffer.alloc(30);
@@ -120,7 +125,7 @@ export async function webStorePackage(root, edition, version, specs) {
     throw new Error('Invalid source public identity');
   }
   const id = [...createHash('sha256').update(publicKey.export({format:'der', type:'spki'})).digest().subarray(0,16)]
-    .map(b => String.fromCharCode(97 + (b >> 4), 97 + (b & 15))).join('');
+    .map(b => String.fromCodePoint(97 + (b >> 4), 97 + (b & 15))).join('');
   if ((await input(spec.id)).toString('utf8').trim() !== id) {throw new Error('Source extension identity mismatch');}
 
   const sourceVersion = manifest.version;

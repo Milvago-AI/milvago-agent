@@ -1,11 +1,21 @@
 //! Direct containerd metadata API; no inspect/exec command or external CLI.
-use crate::*;
+#[cfg(not(unix))]
+use crate::coverage;
+use crate::{Budget, host};
+#[cfg(not(unix))]
+use milvago_discovery_engine::CoverageStatus;
+use milvago_discovery_engine::Snapshot;
 
 #[cfg(unix)]
 mod native {
-    use super::*;
+    use crate::{Budget, FieldBudget, coverage, host, identity};
+    use milvago_discovery_engine::{
+        CoverageStatus, Entity, EntityDisplay, EntityKind, Field, MAX_ENTITIES, MAX_FACTS,
+        Relation, RelationKind, Snapshot, Source,
+    };
     use prost::Message;
     use std::{
+        collections::BTreeMap,
         future::{Future, poll_fn},
         path::{Path, PathBuf},
         task::Poll,
@@ -381,6 +391,47 @@ mod native {
         Ok(())
     }
     #[cfg(target_os = "linux")]
+    fn verify_tasks(
+        snapshot: &Snapshot,
+        runtime: &str,
+        tasks: &mut [Task],
+    ) -> Result<(), &'static str> {
+        let mut seen = std::collections::BTreeSet::new();
+        for task in tasks {
+            normalize_task_identity(task)?;
+            let container = identity("container", &[runtime, &task.container_id]);
+            if !name(&task.container_id)
+                || !seen.insert(task.container_id.as_str())
+                || !snapshot
+                    .entities
+                    .iter()
+                    .any(|e| e.id == container && e.kind == EntityKind::Container)
+            {
+                return Err("invalid_task_metadata");
+            }
+        }
+        Ok(())
+    }
+    // None when the list cannot corroborate the task's own leader process.
+    #[cfg(target_os = "linux")]
+    fn rotated_pids(pids: Pids, leader: u32, sequence: u64) -> Option<Vec<u32>> {
+        let mut pids = pids
+            .processes
+            .into_iter()
+            .map(|p| p.pid)
+            .collect::<Vec<_>>();
+        if pids.iter().any(|p| *p == 0) || !pids.contains(&leader) {
+            return None;
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        let length = pids.len();
+        if length > 0 {
+            pids.rotate_left((sequence as usize).wrapping_mul(64) % length);
+        }
+        Some(pids)
+    }
+    #[cfg(target_os = "linux")]
     fn processes(
         snapshot: &mut Snapshot,
         client: &mut Client,
@@ -399,20 +450,7 @@ mod native {
             return Err("unverified_tasks");
         }
         let runtime = identity("runtime", &["containerd", socket, namespace]);
-        let mut seen = std::collections::BTreeSet::new();
-        for task in &mut rows.tasks {
-            normalize_task_identity(task)?;
-            let container = identity("container", &[&runtime, &task.container_id]);
-            if !name(&task.container_id)
-                || !seen.insert(task.container_id.as_str())
-                || !snapshot
-                    .entities
-                    .iter()
-                    .any(|e| e.id == container && e.kind == EntityKind::Container)
-            {
-                return Err("invalid_task_metadata");
-            }
-        }
+        verify_tasks(snapshot, &runtime, &mut rows.tasks)?;
         rows.tasks
             .sort_by(|a, b| a.container_id.cmp(&b.container_id));
         if !rows.tasks.is_empty() {
@@ -451,21 +489,10 @@ mod native {
             if client.peer()? != peer || pids.processes.len() > 1024 {
                 return Err("unverified_tasks");
             }
-            let mut pids = pids
-                .processes
-                .into_iter()
-                .map(|p| p.pid)
-                .collect::<Vec<_>>();
-            if pids.iter().any(|p| *p == 0) || !pids.contains(&task.pid) {
+            let Some(pids) = rotated_pids(pids, task.pid, snapshot.sequence) else {
                 complete = false;
                 continue;
-            }
-            pids.sort_unstable();
-            pids.dedup();
-            let length = pids.len();
-            if length > 0 {
-                pids.rotate_left((snapshot.sequence as usize).wrapping_mul(64) % length);
-            }
+            };
             let container = identity("container", &[&runtime, &task.container_id]);
             for pid in pids {
                 if *remaining == 0 {
@@ -490,6 +517,32 @@ mod native {
             }
         }
         Ok((listeners, complete))
+    }
+    fn report_coverage(snapshot: &mut Snapshot, complete: bool, process_complete: bool) {
+        coverage(
+            snapshot,
+            "containerd-metadata",
+            if complete {
+                CoverageStatus::Available
+            } else {
+                CoverageStatus::Partial
+            },
+            complete,
+        );
+        coverage(
+            snapshot,
+            "containerd-processes",
+            if cfg!(target_os = "linux") {
+                if process_complete && complete {
+                    CoverageStatus::Available
+                } else {
+                    CoverageStatus::Partial
+                }
+            } else {
+                CoverageStatus::Unavailable
+            },
+            cfg!(target_os = "linux") && process_complete && complete,
+        );
     }
     pub(super) fn collect(snapshot: &mut Snapshot, budget: &Budget<'_>) -> Vec<host::Listener> {
         let mut sockets = sockets();
@@ -580,35 +633,14 @@ mod native {
                 }
             }
         }
-        coverage(
-            snapshot,
-            "containerd-metadata",
-            if complete {
-                CoverageStatus::Available
-            } else {
-                CoverageStatus::Partial
-            },
-            complete,
-        );
-        coverage(
-            snapshot,
-            "containerd-processes",
-            if cfg!(target_os = "linux") {
-                if process_complete && complete {
-                    CoverageStatus::Available
-                } else {
-                    CoverageStatus::Partial
-                }
-            } else {
-                CoverageStatus::Unavailable
-            },
-            cfg!(target_os = "linux") && process_complete && complete,
-        );
+        report_coverage(snapshot, complete, process_complete);
         listeners
     }
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::empty;
+        use milvago_discovery_engine::{Catalog, Engine, State};
         use std::{sync::atomic::AtomicBool, time::Duration};
         #[test]
         fn task_list_uses_the_real_id_wire_field_and_rejects_conflicts() {
@@ -881,6 +913,65 @@ mod native {
             assert!(snapshot.facts.is_empty());
         }
 
+        async fn answer_namespaces(
+            request: ::http::Request<h2::RecvStream>,
+            mut response: h2::server::SendResponse<bytes::Bytes>,
+            mode: usize,
+        ) {
+            assert_eq!(request.method(), ::http::Method::POST);
+            assert_eq!(
+                request.uri().path(),
+                "/containerd.services.namespaces.v1.Namespaces/List"
+            );
+            let mut incoming = request.into_body();
+            while let Some(bytes) = incoming.data().await {
+                let bytes = bytes.unwrap();
+                incoming
+                    .flow_control()
+                    .release_capacity(bytes.len())
+                    .unwrap();
+            }
+            // No mutating RPC can be selected through catalogue data.
+            if mode == 3 {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                return;
+            }
+            let body = Namespaces {
+                namespaces: vec![Namespace {
+                    name: "default".into(),
+                }],
+            }
+            .encode_to_vec();
+            let mut frame = vec![0];
+            frame.extend_from_slice(
+                &(if mode == 2 {
+                    512 * 1024 + 1
+                } else {
+                    body.len()
+                } as u32)
+                    .to_be_bytes(),
+            );
+            if mode != 2 {
+                frame.extend(body);
+            }
+            let headers = ::http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            let mut stream = response.send_response(headers, false).unwrap();
+            stream.send_data(bytes::Bytes::from(frame), false).unwrap();
+            let mut trailers = ::http::HeaderMap::new();
+            trailers.insert(
+                "grpc-status",
+                if mode == 1 {
+                    ::http::HeaderValue::from_static("7")
+                } else {
+                    ::http::HeaderValue::from_static("0")
+                },
+            );
+            stream.send_trailers(trailers).unwrap();
+        }
         #[test]
         fn real_unix_grpc_transport_checks_trailers_size_timeout_and_closes_its_runtime() {
             use std::{os::unix::net::UnixListener, sync::mpsc, thread};
@@ -918,66 +1009,12 @@ mod native {
                             let mut connection = h2::server::handshake(stream).await.unwrap();
                             let mut handlers = vec![];
                             while let Some(request) = connection.accept().await {
-                                let (request, mut response) = match request {
+                                let (request, response) = match request {
                                     Ok(request) => request,
                                     Err(_) => break,
                                 };
-                                handlers.push(tokio::spawn(async move {
-                                    assert_eq!(request.method(), ::http::Method::POST);
-                                    assert_eq!(
-                                        request.uri().path(),
-                                        "/containerd.services.namespaces.v1.Namespaces/List"
-                                    );
-                                    let mut incoming = request.into_body();
-                                    while let Some(bytes) = incoming.data().await {
-                                        let bytes = bytes.unwrap();
-                                        incoming
-                                            .flow_control()
-                                            .release_capacity(bytes.len())
-                                            .unwrap();
-                                    }
-                                    // No mutating RPC can be selected through catalogue data.
-                                    if mode == 3 {
-                                        tokio::time::sleep(Duration::from_secs(3)).await;
-                                        return;
-                                    }
-                                    let body = Namespaces {
-                                        namespaces: vec![Namespace {
-                                            name: "default".into(),
-                                        }],
-                                    }
-                                    .encode_to_vec();
-                                    let mut frame = vec![0];
-                                    frame.extend_from_slice(
-                                        &(if mode == 2 {
-                                            512 * 1024 + 1
-                                        } else {
-                                            body.len()
-                                        } as u32)
-                                            .to_be_bytes(),
-                                    );
-                                    if mode != 2 {
-                                        frame.extend(body);
-                                    }
-                                    let headers = ::http::Response::builder()
-                                        .status(200)
-                                        .header("content-type", "application/grpc")
-                                        .body(())
-                                        .unwrap();
-                                    let mut stream =
-                                        response.send_response(headers, false).unwrap();
-                                    stream.send_data(bytes::Bytes::from(frame), false).unwrap();
-                                    let mut trailers = ::http::HeaderMap::new();
-                                    trailers.insert(
-                                        "grpc-status",
-                                        if mode == 1 {
-                                            ::http::HeaderValue::from_static("7")
-                                        } else {
-                                            ::http::HeaderValue::from_static("0")
-                                        },
-                                    );
-                                    stream.send_trailers(trailers).unwrap();
-                                }));
+                                handlers
+                                    .push(tokio::spawn(answer_namespaces(request, response, mode)));
                             }
                             for handler in handlers {
                                 handler.await.unwrap();

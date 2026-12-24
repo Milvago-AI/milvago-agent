@@ -391,6 +391,114 @@ fn connect(path: &Path) -> Result<UnixStream> {
     Ok(stream)
 }
 
+pub fn run(configuration: &Path, home: &Path, runtime: &Path, stop: &AtomicBool) -> Result<()> {
+    if unsafe { libc::geteuid() } != 0 {
+        return Err("system discovery collector requires its dedicated system service".into());
+    }
+    let config = Directory::open(configuration)?;
+    let state = Directory::open(home)?;
+    let runtime_directory = Directory::open(runtime)?;
+    let anchor_bytes = config.read("anchor.json", 16384)?;
+    let anchor: Anchor = serde_json::from_slice(&anchor_bytes)?;
+    let ledger = match state.read_optional("authority.json", 128 * 1024)? {
+        Some(bytes) => serde_json::from_slice(&bytes)?,
+        None => Ledger::default(),
+    };
+    let authority = Authority::new(anchor, ledger)?;
+    let mut cache = match state.read_optional("acquisition.json", 128 * 1024)? {
+        Some(bytes) => {
+            let saved: AcquisitionState = serde_json::from_slice(&bytes)?;
+            if saved.binding != authority.ledger.binding {
+                return Err("system discovery acquisition binding changed".into());
+            }
+            saved.cache
+        }
+        None => Cache::default(),
+    };
+    if !cache.pending.is_empty()
+        || cache.guest_failures.len() > 32
+        || cache.guest_failures.iter().any(|s| s.len() > 512)
+    {
+        return Err("invalid system discovery acquisition state".into());
+    }
+    if let Some(bytes) = state.read_optional("guest-failures.json", 32768)? {
+        let failures: Vec<String> = serde_json::from_slice(&bytes)?;
+        if failures.len() > 32 || failures.iter().any(|s| s.len() > 512) {
+            return Err("invalid system discovery guest state".into());
+        }
+        cache.guest_failures = failures;
+    }
+    let path = runtime.join("collector.sock");
+    if let Ok(existing) = fs::symlink_metadata(&path) {
+        if !existing.file_type().is_socket() || existing.uid() != 0 || existing.mode() & 0o007 != 0
+        {
+            return Err("unsafe system discovery socket".into());
+        }
+        return Err("system discovery socket already exists".into());
+    }
+    let listener = UnixListener::bind(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o660))?;
+    let metadata = fs::symlink_metadata(&path)?;
+    let _socket = Socket {
+        path,
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    };
+    listener.set_nonblocking(true)?;
+    let mut collector = Collector {
+        configuration: config,
+        anchor_bytes,
+        authority,
+        state,
+        home: home.into(),
+        cache,
+        observer: None,
+        active: None,
+    };
+    let mut checked = Instant::now();
+    while !stop.load(Ordering::Acquire) {
+        if checked.elapsed() >= Duration::from_secs(1) {
+            collector.check_anchor()?;
+            runtime_directory.current()?;
+            checked = Instant::now();
+        }
+        collector.refresh_interfaces(stop);
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                if peer_uid(&stream).ok() != Some(collector.authority.anchor.agent_uid) {
+                    continue;
+                }
+                stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+                let outcome = receive::<Request>(&mut stream, REQUEST_MAX)
+                    .and_then(|request| collector.handle(&mut stream, request, stop));
+                if outcome.is_err() {
+                    collector.observer = None;
+                    collector.active = None;
+                    let _ = send(
+                        &mut stream,
+                        &Response {
+                            version: 1,
+                            revision: 0,
+                            catalog_revision: 0,
+                            status: "unavailable".into(),
+                            retry_after: 0,
+                            snapshot: None,
+                        },
+                        RESPONSE_MAX,
+                    );
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(50))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => (),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1088,112 +1196,4 @@ mod tests {
         assert_eq!(response.retry_after, 30);
         assert!(response.snapshot.is_none());
     }
-}
-
-pub fn run(configuration: &Path, home: &Path, runtime: &Path, stop: &AtomicBool) -> Result<()> {
-    if unsafe { libc::geteuid() } != 0 {
-        return Err("system discovery collector requires its dedicated system service".into());
-    }
-    let config = Directory::open(configuration)?;
-    let state = Directory::open(home)?;
-    let runtime_directory = Directory::open(runtime)?;
-    let anchor_bytes = config.read("anchor.json", 16384)?;
-    let anchor: Anchor = serde_json::from_slice(&anchor_bytes)?;
-    let ledger = match state.read_optional("authority.json", 128 * 1024)? {
-        Some(bytes) => serde_json::from_slice(&bytes)?,
-        None => Ledger::default(),
-    };
-    let authority = Authority::new(anchor, ledger)?;
-    let mut cache = match state.read_optional("acquisition.json", 128 * 1024)? {
-        Some(bytes) => {
-            let saved: AcquisitionState = serde_json::from_slice(&bytes)?;
-            if saved.binding != authority.ledger.binding {
-                return Err("system discovery acquisition binding changed".into());
-            }
-            saved.cache
-        }
-        None => Cache::default(),
-    };
-    if !cache.pending.is_empty()
-        || cache.guest_failures.len() > 32
-        || cache.guest_failures.iter().any(|s| s.len() > 512)
-    {
-        return Err("invalid system discovery acquisition state".into());
-    }
-    if let Some(bytes) = state.read_optional("guest-failures.json", 32768)? {
-        let failures: Vec<String> = serde_json::from_slice(&bytes)?;
-        if failures.len() > 32 || failures.iter().any(|s| s.len() > 512) {
-            return Err("invalid system discovery guest state".into());
-        }
-        cache.guest_failures = failures;
-    }
-    let path = runtime.join("collector.sock");
-    if let Ok(existing) = fs::symlink_metadata(&path) {
-        if !existing.file_type().is_socket() || existing.uid() != 0 || existing.mode() & 0o007 != 0
-        {
-            return Err("unsafe system discovery socket".into());
-        }
-        return Err("system discovery socket already exists".into());
-    }
-    let listener = UnixListener::bind(&path)?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o660))?;
-    let metadata = fs::symlink_metadata(&path)?;
-    let _socket = Socket {
-        path,
-        device: metadata.dev(),
-        inode: metadata.ino(),
-    };
-    listener.set_nonblocking(true)?;
-    let mut collector = Collector {
-        configuration: config,
-        anchor_bytes,
-        authority,
-        state,
-        home: home.into(),
-        cache,
-        observer: None,
-        active: None,
-    };
-    let mut checked = Instant::now();
-    while !stop.load(Ordering::Acquire) {
-        if checked.elapsed() >= Duration::from_secs(1) {
-            collector.check_anchor()?;
-            runtime_directory.current()?;
-            checked = Instant::now();
-        }
-        collector.refresh_interfaces(stop);
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                if peer_uid(&stream).ok() != Some(collector.authority.anchor.agent_uid) {
-                    continue;
-                }
-                stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-                stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-                let outcome = receive::<Request>(&mut stream, REQUEST_MAX)
-                    .and_then(|request| collector.handle(&mut stream, request, stop));
-                if outcome.is_err() {
-                    collector.observer = None;
-                    collector.active = None;
-                    let _ = send(
-                        &mut stream,
-                        &Response {
-                            version: 1,
-                            revision: 0,
-                            catalog_revision: 0,
-                            status: "unavailable".into(),
-                            retry_after: 0,
-                            snapshot: None,
-                        },
-                        RESPONSE_MAX,
-                    );
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(50))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => (),
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
 }

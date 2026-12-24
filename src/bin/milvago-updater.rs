@@ -27,7 +27,7 @@ fn apply_now(home: &Path, target: &Path, edition: &str, privileged: bool) -> upd
 
 #[cfg(windows)]
 mod service {
-    use super::*;
+    use super::PathBuf;
     use std::ffi::OsString;
     use std::time::Duration;
     use windows_service::{

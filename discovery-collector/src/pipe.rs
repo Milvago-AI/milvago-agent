@@ -1,26 +1,9 @@
 use crate::MAX_RESPONSE;
 
-pub fn parse_response(input: &[u8]) -> Result<Vec<u8>, &'static str> {
-    if input.len() > MAX_RESPONSE + 16_384 {
-        return Err("response_limit");
-    }
-    let end = input
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or("invalid_engine_http")?;
-    if end > 16_384 {
-        return Err("response_limit");
-    }
-    let header = std::str::from_utf8(&input[..end]).map_err(|_| "invalid_engine_http")?;
-    let mut lines = header.split("\r\n");
-    let status = lines
-        .next()
-        .ok_or("invalid_engine_http")?
-        .split_whitespace()
-        .collect::<Vec<_>>();
-    if status.len() < 2 || !matches!(status[0], "HTTP/1.0" | "HTTP/1.1") || status[1] != "200" {
-        return Err("engine_denied");
-    }
+// Body framing of one engine response; anything ambiguous or encoded is refused.
+fn framing<'a>(
+    lines: impl Iterator<Item = &'a str>,
+) -> Result<(Option<usize>, bool), &'static str> {
     let mut length = None;
     let mut chunked = false;
     for line in lines {
@@ -48,51 +31,162 @@ pub fn parse_response(input: &[u8]) -> Result<Vec<u8>, &'static str> {
             return Err("unsupported_engine_encoding");
         }
     }
+    Ok((length, chunked))
+}
+
+fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let mut cursor = 0;
+    let mut output = vec![];
+    for _ in 0..16_384 {
+        let end = body[cursor..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or("invalid_engine_chunk")?
+            + cursor;
+        let size = std::str::from_utf8(&body[cursor..end])
+            .ok()
+            .and_then(|v| usize::from_str_radix(v.split(';').next().unwrap_or(""), 16).ok())
+            .ok_or("invalid_engine_chunk")?;
+        cursor = end + 2;
+        if size == 0 {
+            if body.get(cursor..cursor + 2) != Some(b"\r\n") {
+                return Err("unsupported_engine_trailer");
+            }
+            return Ok(output);
+        }
+        if size > MAX_RESPONSE - output.len()
+            || cursor
+                .checked_add(size + 2)
+                .is_none_or(|end| end > body.len())
+        {
+            return Err("response_limit");
+        }
+        output.extend_from_slice(&body[cursor..cursor + size]);
+        cursor += size;
+        if &body[cursor..cursor + 2] != b"\r\n" {
+            return Err("invalid_engine_chunk");
+        }
+        cursor += 2;
+    }
+    Err("engine_chunk_limit")
+}
+
+pub fn parse_response(input: &[u8]) -> Result<Vec<u8>, &'static str> {
+    if input.len() > MAX_RESPONSE + 16_384 {
+        return Err("response_limit");
+    }
+    let end = input
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("invalid_engine_http")?;
+    if end > 16_384 {
+        return Err("response_limit");
+    }
+    let header = std::str::from_utf8(&input[..end]).map_err(|_| "invalid_engine_http")?;
+    let mut lines = header.split("\r\n");
+    let status = lines
+        .next()
+        .ok_or("invalid_engine_http")?
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    if status.len() < 2 || !matches!(status[0], "HTTP/1.0" | "HTTP/1.1") || status[1] != "200" {
+        return Err("engine_denied");
+    }
+    let (length, chunked) = framing(lines)?;
     let body = &input[end + 4..];
     if chunked {
         if length.is_some() {
             return Err("ambiguous_engine_http");
         }
-        let mut cursor = 0;
-        let mut output = vec![];
-        for _ in 0..16_384 {
-            let end = body[cursor..]
-                .windows(2)
-                .position(|w| w == b"\r\n")
-                .ok_or("invalid_engine_chunk")?
-                + cursor;
-            let size = std::str::from_utf8(&body[cursor..end])
-                .ok()
-                .and_then(|v| usize::from_str_radix(v.split(';').next().unwrap_or(""), 16).ok())
-                .ok_or("invalid_engine_chunk")?;
-            cursor = end + 2;
-            if size == 0 {
-                if body.get(cursor..cursor + 2) != Some(b"\r\n") {
-                    return Err("unsupported_engine_trailer");
-                }
-                return Ok(output);
-            }
-            if size > MAX_RESPONSE - output.len()
-                || cursor
-                    .checked_add(size + 2)
-                    .is_none_or(|end| end > body.len())
-            {
-                return Err("response_limit");
-            }
-            output.extend_from_slice(&body[cursor..cursor + size]);
-            cursor += size;
-            if &body[cursor..cursor + 2] != b"\r\n" {
-                return Err("invalid_engine_chunk");
-            }
-            cursor += 2;
-        }
-        Err("engine_chunk_limit")
+        decode_chunked(body)
     } else {
         if length.is_some_and(|n| n != body.len()) || body.len() > MAX_RESPONSE {
             return Err("response_limit");
         }
         Ok(body.to_vec())
     }
+}
+
+#[cfg(windows)]
+struct Handle(windows_sys::Win32::Foundation::HANDLE);
+#[cfg(windows)]
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+#[cfg(windows)]
+fn transfer(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    buffer: &mut [u8],
+    write: bool,
+    budget: &crate::Budget<'_>,
+) -> Result<usize, &'static str> {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_BROKEN_PIPE, ERROR_IO_PENDING, GetLastError, WAIT_OBJECT_0},
+        Storage::FileSystem::{ReadFile, WriteFile},
+        System::{
+            IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
+            Threading::{CreateEventW, WaitForSingleObject},
+        },
+    };
+    let event = Handle(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) });
+    if event.0.is_null() {
+        return Err("pipe_event");
+    }
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    overlapped.hEvent = event.0;
+    let mut bytes = 0;
+    let success = unsafe {
+        if write {
+            WriteFile(
+                handle,
+                buffer.as_ptr(),
+                buffer.len() as u32,
+                &mut bytes,
+                &mut overlapped,
+            )
+        } else {
+            ReadFile(
+                handle,
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                &mut bytes,
+                &mut overlapped,
+            )
+        }
+    };
+    if success != 0 {
+        return Ok(bytes as usize);
+    }
+    let error = unsafe { GetLastError() };
+    if error == ERROR_BROKEN_PIPE && !write {
+        return Ok(0);
+    };
+    if error != ERROR_IO_PENDING {
+        return Err("pipe_io");
+    }
+    let timeout = budget
+        .remaining()
+        .map(|d| d.as_millis().min(u32::MAX as u128) as u32)
+        .unwrap_or(0);
+    if unsafe { WaitForSingleObject(event.0, timeout) } != WAIT_OBJECT_0 {
+        // Cancellation must finish before either the OVERLAPPED or its buffer is dropped.
+        unsafe {
+            CancelIoEx(handle, &overlapped);
+            GetOverlappedResult(handle, &overlapped, &mut bytes, 1);
+        }
+        return Err("pipe_timeout");
+    }
+    if unsafe { GetOverlappedResult(handle, &overlapped, &mut bytes, 0) } == 0 {
+        if unsafe { GetLastError() } == ERROR_BROKEN_PIPE && !write {
+            return Ok(0);
+        };
+        return Err("pipe_io");
+    }
+    Ok(bytes as usize)
 }
 
 #[cfg(windows)]
@@ -103,90 +197,13 @@ pub fn http(
 ) -> Result<Vec<u8>, &'static str> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::{
-        Foundation::{
-            CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, GetLastError, HANDLE,
-            INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
-        },
+        Foundation::INVALID_HANDLE_VALUE,
         Storage::FileSystem::{
             CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-            FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, SECURITY_IDENTIFICATION,
-            SECURITY_SQOS_PRESENT, WriteFile,
-        },
-        System::{
-            IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
-            Threading::{CreateEventW, WaitForSingleObject},
+            FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, SECURITY_IDENTIFICATION,
+            SECURITY_SQOS_PRESENT,
         },
     };
-    struct Handle(HANDLE);
-    impl Drop for Handle {
-        fn drop(&mut self) {
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
-    }
-    fn transfer(
-        handle: HANDLE,
-        buffer: &mut [u8],
-        write: bool,
-        budget: &crate::Budget<'_>,
-    ) -> Result<usize, &'static str> {
-        let event = Handle(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) });
-        if event.0.is_null() {
-            return Err("pipe_event");
-        }
-        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-        overlapped.hEvent = event.0;
-        let mut bytes = 0;
-        let success = unsafe {
-            if write {
-                WriteFile(
-                    handle,
-                    buffer.as_ptr(),
-                    buffer.len() as u32,
-                    &mut bytes,
-                    &mut overlapped,
-                )
-            } else {
-                ReadFile(
-                    handle,
-                    buffer.as_mut_ptr(),
-                    buffer.len() as u32,
-                    &mut bytes,
-                    &mut overlapped,
-                )
-            }
-        };
-        if success != 0 {
-            return Ok(bytes as usize);
-        }
-        let error = unsafe { GetLastError() };
-        if error == ERROR_BROKEN_PIPE && !write {
-            return Ok(0);
-        };
-        if error != ERROR_IO_PENDING {
-            return Err("pipe_io");
-        }
-        let timeout = budget
-            .remaining()
-            .map(|d| d.as_millis().min(u32::MAX as u128) as u32)
-            .unwrap_or(0);
-        if unsafe { WaitForSingleObject(event.0, timeout) } != WAIT_OBJECT_0 {
-            // Cancellation must finish before either the OVERLAPPED or its buffer is dropped.
-            unsafe {
-                CancelIoEx(handle, &overlapped);
-                GetOverlappedResult(handle, &overlapped, &mut bytes, 1);
-            }
-            return Err("pipe_timeout");
-        }
-        if unsafe { GetOverlappedResult(handle, &overlapped, &mut bytes, 0) } == 0 {
-            if unsafe { GetLastError() } == ERROR_BROKEN_PIPE && !write {
-                return Ok(0);
-            };
-            return Err("pipe_io");
-        }
-        Ok(bytes as usize)
-    }
     let text = path.to_str().ok_or("invalid_pipe")?;
     if !admitted_pipe(text) {
         return Err("invalid_pipe");

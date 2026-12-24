@@ -108,6 +108,48 @@ fn program(names: &[&str]) -> Result<(PathBuf, Lease), &'static str> {
     }
 }
 
+fn vm_identity(id: &str) -> Result<(), &'static str> {
+    if id.len() != 36 || uuid::Uuid::parse_str(id).is_err() {
+        return Err("invalid_vm_identity");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_environment(command: &mut Command, desktop_inventory: bool) -> Result<(), &'static str> {
+    use std::os::windows::process::CommandExt;
+    let windows = std::env::var_os("SystemRoot").ok_or("unavailable")?;
+    command
+        .env("SystemRoot", &windows)
+        .env("PATH", PathBuf::from(&windows).join("System32"))
+        .env(
+            "PSModulePath",
+            PathBuf::from(&windows).join("System32/WindowsPowerShell/v1.0/Modules"),
+        )
+        .creation_flags(0x08000000);
+    // The isolated VMware helper discovers only protected installed SDKs.
+    for name in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    if desktop_inventory {
+        // vmrun requires this even for `list`. Derive the system volume
+        // from the controlled Windows root, never the owner's home or an
+        // ambient SystemDrive override.
+        command.env("SystemDrive", desktop_system_drive(&windows)?);
+        use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::{GetCurrentProcess, OpenProcessToken}};
+        let mut token = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), 8, &mut token) } == 0 {
+            return Err("desktop_profile_unavailable");
+        }
+        let profile = desktop_profile_environment(token);
+        unsafe { CloseHandle(token); }
+        command.envs(profile?);
+    }
+    Ok(())
+}
+
 fn query(query: Query) -> Result<(Command, Lease), &'static str> {
     #[cfg(windows)]
     let desktop_inventory = matches!(query, Query::VirtualBox | Query::VMware);
@@ -146,9 +188,7 @@ fn query(query: Query) -> Result<(Command, Lease), &'static str> {
             ],
         ),
         Query::LibvirtState(id) => {
-            if id.len() != 36 || uuid::Uuid::parse_str(&id).is_err() {
-                return Err("invalid_vm_identity");
-            }
+            vm_identity(&id)?;
             (
                 "virsh",
                 vec![
@@ -161,9 +201,7 @@ fn query(query: Query) -> Result<(Command, Lease), &'static str> {
             )
         }
         Query::LibvirtInterfaces(id) => {
-            if id.len() != 36 || uuid::Uuid::parse_str(&id).is_err() {
-                return Err("invalid_vm_identity");
-            }
+            vm_identity(&id)?;
             (
                 "virsh",
                 vec![
@@ -176,9 +214,7 @@ fn query(query: Query) -> Result<(Command, Lease), &'static str> {
             )
         }
         Query::LibvirtAddresses(id) => {
-            if id.len() != 36 || uuid::Uuid::parse_str(&id).is_err() {
-                return Err("invalid_vm_identity");
-            }
+            vm_identity(&id)?;
             (
                 "virsh",
                 vec![
@@ -218,9 +254,7 @@ fn query(query: Query) -> Result<(Command, Lease), &'static str> {
             )
         }
         Query::LibvirtGuestStart(id) => {
-            if id.len() != 36 || uuid::Uuid::parse_str(&id).is_err() {
-                return Err("invalid_vm_identity");
-            }
+            vm_identity(&id)?;
             let call = libvirt_guest_start_request(http.take())?;
             (
                 "virsh",
@@ -236,7 +270,8 @@ fn query(query: Query) -> Result<(Command, Lease), &'static str> {
             )
         }
         Query::LibvirtGuestStatus { vm_id, pid } => {
-            if vm_id.len() != 36 || uuid::Uuid::parse_str(&vm_id).is_err() || pid == 0 {
+            vm_identity(&vm_id)?;
+            if pid == 0 {
                 return Err("invalid_vm_identity");
             }
             let call = serde_json::json!({"execute":"guest-exec-status","arguments":{"pid":pid}})
@@ -286,9 +321,7 @@ fn query(query: Query) -> Result<(Command, Lease), &'static str> {
             vm_id,
             credential_file,
         } => {
-            if vm_id.len() != 36 || uuid::Uuid::parse_str(&vm_id).is_err() {
-                return Err("invalid_vm_identity");
-            }
+            vm_identity(&vm_id)?;
             let path = PathBuf::from(&credential_file);
             let parent = path.parent().ok_or("credential_unavailable")?;
             let name = path.file_name().ok_or("credential_unavailable")?;
@@ -390,38 +423,7 @@ fn query(query: Query) -> Result<(Command, Lease), &'static str> {
             .process_group(0);
     }
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let windows = std::env::var_os("SystemRoot").ok_or("unavailable")?;
-        command
-            .env("SystemRoot", &windows)
-            .env("PATH", PathBuf::from(&windows).join("System32"))
-            .env(
-                "PSModulePath",
-                PathBuf::from(&windows).join("System32/WindowsPowerShell/v1.0/Modules"),
-            )
-            .creation_flags(0x08000000);
-        // The isolated VMware helper discovers only protected installed SDKs.
-        for name in ["ProgramFiles", "ProgramFiles(x86)"] {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
-        if desktop_inventory {
-            // vmrun requires this even for `list`. Derive the system volume
-            // from the controlled Windows root, never the owner's home or an
-            // ambient SystemDrive override.
-            command.env("SystemDrive", desktop_system_drive(&windows)?);
-            use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::{GetCurrentProcess, OpenProcessToken}};
-            let mut token = std::ptr::null_mut();
-            if unsafe { OpenProcessToken(GetCurrentProcess(), 8, &mut token) } == 0 {
-                return Err("desktop_profile_unavailable");
-            }
-            let profile = desktop_profile_environment(token);
-            unsafe { CloseHandle(token); }
-            command.envs(profile?);
-        }
-    }
+    windows_environment(&mut command, desktop_inventory)?;
     Ok((command, lease))
 }
 
@@ -552,7 +554,7 @@ fn virtualbox_guest_arguments(
         || vm != vm.to_ascii_lowercase()
         || !crate::discovery_guests::guest_username(user)
         || !path.is_absolute()
-        || path.extension().and_then(|v| v.to_str()) != Some("password")
+        || path.extension().and_then(std::ffi::OsStr::to_str) != Some("password")
         || credential.len() > 4096
         || credential.chars().any(char::is_control)
     {
@@ -799,6 +801,58 @@ fn guest_diagnostic(
     }
 }
 
+#[cfg(unix)]
+fn nonblocking(stdout: &std::process::ChildStdout) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let fd = stdout.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0
+}
+
+/// Appends what the child has already written, within the response limit.
+fn read_available(stdout: &mut std::process::ChildStdout, buffer: &mut [u8], bytes: &mut Vec<u8>) -> Result<(), &'static str> {
+    let count = available(stdout)?.min(buffer.len());
+    if count == 0 {
+        return Ok(());
+    }
+    match stdout.read(&mut buffer[..count]) {
+        Ok(0) => Ok(()),
+        Ok(n) => {
+            if bytes.len() + n > MAX_RESPONSE {
+                return Err("response_limit");
+            }
+            bytes.extend_from_slice(&buffer[..n]);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+        Err(_) => Err("query_stdout"),
+    }
+}
+
+/// Drains only already available bytes; an inherited pipe must not hold the worker open.
+/// `false`: the response exceeds its limit.
+fn drain_available(stdout: &mut std::process::ChildStdout, buffer: &mut [u8], bytes: &mut Vec<u8>) -> bool {
+    loop {
+        let count = match available(stdout) {
+            Ok(n) => n.min(buffer.len()),
+            Err(_) => 0,
+        };
+        if count == 0 {
+            return true;
+        }
+        match stdout.read(&mut buffer[..count]) {
+            Ok(0) => return true,
+            Ok(n) => {
+                if bytes.len() + n > MAX_RESPONSE {
+                    return false;
+                }
+                bytes.extend_from_slice(&buffer[..n]);
+            }
+            Err(_) => return true,
+        }
+    }
+}
+
 impl Reader for NativeReader {
     fn owner_inventory(
         &self,
@@ -845,16 +899,10 @@ impl Reader for NativeReader {
             return Err("query_stdout");
         };
         #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let fd = stdout.as_raw_fd();
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-            {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("query_stdout");
-            }
+        if !nonblocking(&stdout) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("query_stdout");
         }
         let mut bytes = vec![];
         let mut buffer = [0u8; 8192];
@@ -864,60 +912,22 @@ impl Reader for NativeReader {
                 break Err(error);
             }
             #[cfg(windows)]
-            if let Some(stderr) = stderr.as_mut() {
-                if let Err(error) = guest_diagnostic(stderr, &mut diagnostic) {
-                    break Err(error);
-                }
+            if let Some(stderr) = stderr.as_mut()
+                && let Err(error) = guest_diagnostic(stderr, &mut diagnostic) {
+                break Err(error);
             }
-            let count = match available(&stdout) {
-                Ok(n) => n.min(buffer.len()),
-                Err(error) => break Err(error),
-            };
-            if count > 0 {
-                match stdout.read(&mut buffer[..count]) {
-                    Ok(0) => (),
-                    Ok(n) => {
-                        if bytes.len() + n > MAX_RESPONSE {
-                            break Err("response_limit");
-                        };
-                        bytes.extend_from_slice(&buffer[..n]);
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
-                    Err(_) => break Err("query_stdout"),
-                }
+            if let Err(error) = read_available(&mut stdout, &mut buffer, &mut bytes) {
+                break Err(error);
             }
             match child.try_wait() {
                 Ok(Some(status)) => {
                     exited = true;
                     #[cfg(windows)]
-                    if let Some(stderr) = stderr.as_mut() {
-                        if let Err(error) = guest_diagnostic(stderr, &mut diagnostic) {
-                            break Err(error);
-                        }
+                    if let Some(stderr) = stderr.as_mut()
+                        && let Err(error) = guest_diagnostic(stderr, &mut diagnostic) {
+                        break Err(error);
                     }
-                    // Drain only already available bytes; an inherited pipe must not hold the worker open.
-                    let mut overflow = false;
-                    loop {
-                        let count = match available(&stdout) {
-                            Ok(n) => n.min(buffer.len()),
-                            Err(_) => 0,
-                        };
-                        if count == 0 {
-                            break;
-                        };
-                        match stdout.read(&mut buffer[..count]) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                if bytes.len() + n > MAX_RESPONSE {
-                                    overflow = true;
-                                    break;
-                                };
-                                bytes.extend_from_slice(&buffer[..n]);
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    break if overflow {
+                    break if !drain_available(&mut stdout, &mut buffer, &mut bytes) {
                         Err("response_limit")
                     } else if status.success() {
                         Ok(bytes)

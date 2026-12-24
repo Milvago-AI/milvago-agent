@@ -27,6 +27,20 @@ fn native_inspection_is_independent_of_retention_and_classification_scope() {
 }
 
 #[test]
+fn malformed_legacy_sections_are_refused_without_a_panic() {
+    for native in [false,true] {
+        for section in ["protection","privacy"] {
+            for value in [json!("on"),json!([]),json!(1),json!(true)] {
+                let mut input=request(native);input.config[section]=value;
+                assert!(inspect_with_context(&input,facts()).is_err());
+            }
+            let mut input=request(native);input.config[section]=json!(null);
+            assert!(inspect_with_context(&input,facts()).is_ok());
+        }
+    }
+}
+
+#[test]
 fn no_analysis_still_honors_service_blocks_and_input_limits() {
     let mut input=request(false);input.service["mode"]=json!("block");
     assert_eq!(inspect_with_context(&input,facts()).unwrap().action,"block");

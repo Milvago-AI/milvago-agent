@@ -23,7 +23,7 @@ try:
 except (ImportError, OSError):
     # A minimal guest Python installation may omit HTTP support. Preserve the
     # existing process inventory instead of losing all positive observations.
-    payload['http'] = dict(complete=False, responses=[])
+    payload['http'] = {'complete': False, 'responses': []}
     emit(payload)
     raise SystemExit(0)
 # IPv6 and TLS-only listeners are not covered by this adapter.
@@ -102,16 +102,16 @@ for port in ports:
                     continue
                 content_type = content_type.split(';', 1)[0].strip().lower()
             http_bytes += len(body.encode('utf-8'))
-            responses.append(dict(port=port, path=path, status=response.status,
-                                  content_type=content_type, body=body))
-        except (OSError, ValueError, UnicodeError, http.client.HTTPException):
+            responses.append({'port': port, 'path': path, 'status': response.status,
+                              'content_type': content_type, 'body': body})
+        except (OSError, ValueError, http.client.HTTPException):
             http_complete = False
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
             connection.close()
     if time.monotonic() >= http_deadline or attempts >= 128 or http_bytes >= 131072:
         break
-payload['http'] = dict(complete=http_complete, responses=responses)
+payload['http'] = {'complete': http_complete, 'responses': responses}
 signal.signal(signal.SIGALRM, signal.SIG_DFL)
 signal.alarm(1)
 emit(payload)

@@ -10,7 +10,16 @@ use milvago_discovery_collector::{
 use milvago_discovery_engine::{CoverageStatus, EntityKind, Snapshot};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, io::Read, path::Path};
+use std::{collections::BTreeSet, io::Read, path::{Path, PathBuf}};
+
+/// What the signed policy and this scan let guest collection reach.
+pub struct Scope<'a> {
+    pub home: &'a Path,
+    pub device: &'a str,
+    pub access: Access,
+    pub running: &'a BTreeSet<String>,
+    pub http_paths: Option<&'a [String]>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -192,6 +201,11 @@ fn protected(path: &Path, limit: usize) -> Result<Vec<u8>, &'static str> {
     Ok(bytes)
 }
 
+/// Boot identity, serialized process rows, and whether the inventory is complete.
+type Projection = (String, Vec<u8>, bool);
+/// Boot identity and the answers of the guest's own HTTP services.
+type HttpAnswers = (String, collector::guest_http::Responses);
+
 // Only projections with explicit boot and process-start identities are accepted.
 // Full command lines are wiped locally and never become facts or wire evidence.
 fn hyper_v_projection(bytes: &[u8]) -> Result<(String, Vec<u8>, bool), &'static str> {
@@ -221,7 +235,7 @@ fn hyper_v_projection(bytes: &[u8]) -> Result<(String, Vec<u8>, bool), &'static 
     for mut row in input.processes {
         let executable = collector::host::executable_name(&row.executable);
         if (matches!(executable.as_str(), "node" | "nodejs") || executable.starts_with("python"))
-            && row.command_line.as_ref().is_none_or(|line| line.is_empty())
+            && row.command_line.as_ref().is_none_or(String::is_empty)
         {
             complete = false;
         }
@@ -305,7 +319,7 @@ fn project_guest_envelope(input: GuestEnvelope, vmware: bool) -> Result<(String,
     ))
 }
 
-fn guest_http_projection(bytes: &[u8]) -> Result<((String, Vec<u8>, bool), (String, collector::guest_http::Responses)), &'static str> {
+fn guest_http_projection(bytes: &[u8]) -> Result<(Projection, HttpAnswers), &'static str> {
     // The typed envelope rejects duplicate members before any projection.
     // HTTP remains separate from the strict process-only channel.
     let mut input = guest_envelope(bytes)?;
@@ -438,48 +452,116 @@ impl<R: Reader> Drop for QgaJob<'_, R> {
     }
 }
 
-#[cfg(test)]
-fn collect_running_with(
-    snapshot: &mut Snapshot,
-    home: &Path,
-    device: &str,
-    access: Access,
-    failures: &mut Vec<String>,
-    reader: &impl Reader,
-    budget: &Budget<'_>,
-    running: &BTreeSet<String>,
-) {
-    collect_running_http_with(snapshot, home, device, access, failures, reader, budget, running, None);
+/// Projects a guest answer, then wipes it.
+fn projected<T>(bytes: Result<Vec<u8>, &'static str>, project: impl FnOnce(&[u8]) -> Result<T, &'static str>) -> Result<T, &'static str> {
+    let mut bytes = bytes?;
+    let result = project(&bytes);
+    bytes.fill(0);
+    result
 }
 
-fn collect_running_http_with(
+/// Asks one guest for its processes and, when paths are given and its channel supports
+/// it, for the answers of its own HTTP services.
+fn query_guest(
+    connection: Connection,
+    credential: Option<PathBuf>,
+    http_paths: Option<&[String]>,
+    offset: u32,
+    reader: &impl Reader,
+    budget: &Budget<'_>,
+) -> Result<(Projection, Option<HttpAnswers>), &'static str> {
+    let credential_file = credential.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let vm_id = connection.vm_id;
+    let processes = match connection.hypervisor {
+        Hypervisor::Libvirt => {
+            let Some(paths) = http_paths else {
+                return Ok((qga(reader, &vm_id, budget)?, None));
+            };
+            let query = Query::LibvirtGuestStartHttp { vm_id: vm_id.clone(), paths: paths.to_vec(), offset };
+            let (processes, answers) = projected(qga_response(reader, &vm_id, query, budget), guest_http_projection)?;
+            return Ok((processes, Some(answers)));
+        }
+        Hypervisor::Wsl => {
+            let identity = crate::discovery_wsl::Identity::parse(&vm_id)?;
+            let query = Query::WslGuest { owner_sid: identity.owner, distribution_id: identity.distribution };
+            projected(reader.read(query, budget), linux_projection)?
+        }
+        Hypervisor::VMware => {
+            let query = Query::VMwareGuest { vm_id, vmx_file: connection.vmx_file.unwrap_or_default(), credential_file };
+            projected(reader.read(query, budget), |bytes| guest_projection(bytes, true))?
+        }
+        Hypervisor::VirtualBox => {
+            let username = connection.username.unwrap_or_default();
+            if let Some(paths) = http_paths {
+                let query = Query::VirtualBoxGuestHttp { vm_id, username, credential_file, paths: paths.to_vec(), offset };
+                let (processes, answers) = projected(reader.read(query, budget), guest_http_projection)?;
+                return Ok((processes, Some(answers)));
+            }
+            projected(reader.read(Query::VirtualBoxGuest { vm_id, username, credential_file }, budget), linux_projection)?
+        }
+        Hypervisor::HyperV => projected(reader.read(Query::HyperVGuest { vm_id, credential_file }, budget), hyper_v_projection)?,
+    };
+    Ok((processes, None))
+}
+
+fn refused_status(error: &str) -> CoverageStatus {
+    match error {
+        "cancelled" | "timeout" => CoverageStatus::Timeout,
+        "unavailable"
+        | "query_failed"
+        | "query_stdout"
+        | "vmware_query_failed"
+        | "guest_query_failed"
+        | "vmware_sdk_unavailable"
+        | "vmware_guest_not_running" => CoverageStatus::Unavailable,
+        "invalid_guest_response"
+        | "guest_inventory_partial"
+        | "process_limit"
+        | "response_limit" => CoverageStatus::Partial,
+        _ => CoverageStatus::Denied,
+    }
+}
+
+fn set_guest_coverage(snapshot: &mut Snapshot, vm: &str, adapter: &str, status: CoverageStatus) {
+    if let Some(coverage) = snapshot
+        .coverage
+        .iter_mut()
+        .find(|c| c.scope == vm && c.adapter == format!("{adapter}-guest"))
+    {
+        coverage.status = status;
+        coverage.complete = status == CoverageStatus::Available;
+    }
+}
+
+/// The administrator's connections and the bytes they came from, once the policy allows
+/// both reading and executing in a guest.
+fn provisioned(scope: &Scope<'_>) -> Option<(Vec<u8>, Configuration)> {
+    if !scope.access.read || !scope.access.execute {
+        return None;
+    }
+    let bytes = protected(&scope.home.join("config/discovery-guests.json"), 32768).ok()?;
+    let config = configuration(&bytes, scope.device).ok()?;
+    Some((bytes, config))
+}
+
+fn is_running_guest(snapshot: &Snapshot, running: &BTreeSet<String>, vm: &str) -> bool {
+    running.contains(vm)
+        && snapshot
+            .entities
+            .iter()
+            .any(|e| e.id == vm && matches!(e.kind, EntityKind::Vm | EntityKind::Wsl))
+}
+
+fn collect_running_with(
     snapshot: &mut Snapshot,
-    home: &Path,
-    device: &str,
-    access: Access,
+    scope: &Scope<'_>,
     failures: &mut Vec<String>,
     reader: &impl Reader,
     budget: &Budget<'_>,
-    running: &BTreeSet<String>,
-    http_paths: Option<&[String]>,
 ) {
-    if !access.read || !access.execute {
+    let Some((bytes, mut config)) = provisioned(scope) else {
         collector::coverage(snapshot, "guest-tools", CoverageStatus::Denied, false);
         return;
-    }
-    let bytes = match protected(&home.join("config/discovery-guests.json"), 32768) {
-        Ok(v) => v,
-        Err(_) => {
-            collector::coverage(snapshot, "guest-tools", CoverageStatus::Denied, false);
-            return;
-        }
-    };
-    let mut config = match configuration(&bytes, device) {
-        Ok(v) => v,
-        Err(_) => {
-            collector::coverage(snapshot, "guest-tools", CoverageStatus::Denied, false);
-            return;
-        }
     };
     // Version this cache contract: old entries could contain a digest derived
     // from credential bytes. Retry tracking must never export such a verifier.
@@ -489,7 +571,7 @@ fn collect_running_http_with(
         let offset = snapshot.sequence as usize % config.connections.len();
         config.connections.rotate_left(offset);
     }
-    let http_paths = http_paths.filter(|paths| collector::guest_http::valid_paths(paths));
+    let http_paths = scope.http_paths.filter(|paths| collector::guest_http::valid_paths(paths));
     for connection in config.connections {
         if budget.check().is_err() {
             collector::coverage(snapshot, "guest-tools", CoverageStatus::Timeout, false);
@@ -498,147 +580,36 @@ fn collect_running_http_with(
         let adapter = connection.hypervisor.adapter();
         let guest_http_requested = matches!(connection.hypervisor, Hypervisor::VirtualBox | Hypervisor::Libvirt) && http_paths.is_some();
         let vm = collector::identity("vm", &[adapter, "local", &connection.vm_id]);
-        if !running.contains(&vm)
-            || !snapshot
-                .entities
-                .iter()
-                .any(|e| e.id == vm && matches!(e.kind, EntityKind::Vm | EntityKind::Wsl))
-        {
+        if !is_running_guest(snapshot, scope.running, &vm) {
             continue;
         }
         let credential = connection
             .credential_file
             .as_ref()
-            .map(|leaf| home.join("config/discovery-secrets").join(leaf));
+            .map(|leaf| scope.home.join("config/discovery-secrets").join(leaf));
         let mut fingerprint = Sha256::new();
         fingerprint.update(&bytes);
         fingerprint.update(vm.as_bytes());
-        if let Some(path) = &credential {
-            if credential_stamp(path, &mut fingerprint).is_err() {
-                if let Some(coverage) = snapshot
-                    .coverage
-                    .iter_mut()
-                    .find(|c| c.scope == vm && c.adapter == format!("{adapter}-guest"))
-                {
-                    coverage.status = CoverageStatus::Denied;
-                    coverage.complete = false;
-                }
-                continue;
-            }
+        if credential.as_ref().is_some_and(|path| credential_stamp(path, &mut fingerprint).is_err()) {
+            set_guest_coverage(snapshot, &vm, adapter, CoverageStatus::Denied);
+            continue;
         }
         let prefix = format!("{generation}{vm}:");
         let key = format!("{prefix}{}", hex(&fingerprint.finalize()));
         let credentialed = !matches!(connection.hypervisor, Hypervisor::Libvirt | Hypervisor::Wsl);
         failures.retain(|old| !old.starts_with(&prefix) || (credentialed && old == &key));
         let blocked = credentialed && failures.contains(&key);
-        let mut http_result = None;
+        let offset = (snapshot.sequence % u32::MAX as u64) as u32;
         let result = if blocked {
             Err("guest_access_latched")
         } else {
-            match connection.hypervisor {
-                Hypervisor::Libvirt => {
-                    if let Some(paths) = http_paths {
-                        let query = Query::LibvirtGuestStartHttp {
-                            vm_id: connection.vm_id.clone(), paths: paths.to_vec(),
-                            offset: (snapshot.sequence % u32::MAX as u64) as u32,
-                        };
-                        qga_response(reader, &connection.vm_id, query, budget).and_then(|mut bytes| {
-                            let result = guest_http_projection(&bytes).map(|(projection, responses)| {
-                                http_result = Some(responses);
-                                projection
-                            });
-                            bytes.fill(0);
-                            result
-                        })
-                    } else {
-                        qga(reader, &connection.vm_id, budget)
-                    }
-                }
-                Hypervisor::Wsl => {
-                    let identity = crate::discovery_wsl::Identity::parse(&connection.vm_id);
-                    match identity.and_then(|identity| {
-                        reader.read(
-                            Query::WslGuest {
-                                owner_sid: identity.owner,
-                                distribution_id: identity.distribution,
-                            },
-                            budget,
-                        )
-                    }) {
-                        Ok(mut bytes) => {
-                            let result = linux_projection(&bytes);
-                            bytes.fill(0);
-                            result
-                        }
-                        Err(error) => Err(error),
-                    }
-                }
-                Hypervisor::VMware => {
-                    match reader.read(
-                        Query::VMwareGuest {
-                            vm_id: connection.vm_id,
-                            vmx_file: connection.vmx_file.unwrap_or_default(),
-                            credential_file: credential
-                                .map(|p| p.to_string_lossy().into_owned())
-                                .unwrap_or_default(),
-                        },
-                        budget,
-                    ) {
-                        Ok(mut bytes) => {
-                            let result = guest_projection(&bytes, true);
-                            bytes.fill(0);
-                            result
-                        }
-                        Err(error) => Err(error),
-                    }
-                }
-                Hypervisor::VirtualBox => {
-                    let vm_id = connection.vm_id;
-                    let username = connection.username.unwrap_or_default();
-                    let credential_file = credential.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-                    let query = if let Some(paths) = http_paths {
-                        Query::VirtualBoxGuestHttp { vm_id, username, credential_file,
-                            paths: paths.to_vec(), offset: (snapshot.sequence % u32::MAX as u64) as u32 }
-                    } else {
-                        Query::VirtualBoxGuest { vm_id, username, credential_file }
-                    };
-                    match reader.read(query, budget) {
-                        Ok(mut bytes) => {
-                            let result = if http_paths.is_some() {
-                                guest_http_projection(&bytes).map(|(projection, responses)| {
-                                    http_result = Some(responses);
-                                    projection
-                                })
-                            } else { linux_projection(&bytes) };
-                            bytes.fill(0);
-                            result
-                        }
-                        Err(error) => Err(error),
-                    }
-                }
-                Hypervisor::HyperV => {
-                    match reader.read(
-                        Query::HyperVGuest {
-                            vm_id: connection.vm_id,
-                            credential_file: credential
-                                .map(|p| p.to_string_lossy().into_owned())
-                                .unwrap_or_default(),
-                        },
-                        budget,
-                    ) {
-                        Ok(mut bytes) => {
-                            let result = hyper_v_projection(&bytes);
-                            bytes.fill(0);
-                            result
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-            }
+            query_guest(connection, credential, http_paths, offset, reader, budget)
         };
+        let mut answers = None;
         let status = match result {
-            Ok((boot, mut rows, complete)) => {
-                let result = collector::guest::processes(snapshot, &vm, &boot, &rows, access, true);
+            Ok(((boot, mut rows, complete), http)) => {
+                answers = http;
+                let result = collector::guest::processes(snapshot, &vm, &boot, &rows, scope.access, true);
                 rows.fill(0);
                 if result.is_ok() && complete {
                     CoverageStatus::Available
@@ -657,47 +628,37 @@ fn collect_running_http_with(
                 {
                     failures.push(key);
                 }
-                match error {
-                    "cancelled" | "timeout" => CoverageStatus::Timeout,
-                    "unavailable"
-                    | "query_failed"
-                    | "query_stdout"
-                    | "vmware_query_failed"
-                    | "guest_query_failed"
-                    | "vmware_sdk_unavailable"
-                    | "vmware_guest_not_running" => CoverageStatus::Unavailable,
-                    "invalid_guest_response"
-                    | "guest_inventory_partial"
-                    | "process_limit"
-                    | "response_limit" => CoverageStatus::Partial,
-                    _ => CoverageStatus::Denied,
-                }
+                refused_status(error)
             }
         };
         if guest_http_requested {
-            let http_status = if budget.check().is_err() {
-                Some(CoverageStatus::Timeout)
-            } else if let (Some(paths), Some((boot, responses))) = (http_paths, http_result) {
-                collector::guest_http::project(snapshot, &vm, &boot, responses, paths, access)
-                    .err().map(|_| CoverageStatus::Partial)
-            } else {
-                Some(status)
-            };
-            if let Some(status) = http_status.filter(|_| snapshot.coverage.len() < 256) {
-                snapshot.coverage.push(milvago_discovery_engine::Coverage {
-                    scope: vm.clone(), adapter: "guest-http".into(), status,
-                    checked_at: snapshot.observed_at, complete: false,
-                });
-            }
+            report_guest_http(snapshot, &vm, scope.access, http_paths.zip(answers), status, budget);
         }
-        if let Some(coverage) = snapshot
-            .coverage
-            .iter_mut()
-            .find(|c| c.scope == vm && c.adapter == format!("{adapter}-guest"))
-        {
-            coverage.status = status;
-            coverage.complete = status == CoverageStatus::Available;
-        }
+        set_guest_coverage(snapshot, &vm, adapter, status);
+    }
+}
+
+fn report_guest_http(
+    snapshot: &mut Snapshot,
+    vm: &str,
+    access: Access,
+    answers: Option<(&[String], HttpAnswers)>,
+    status: CoverageStatus,
+    budget: &Budget<'_>,
+) {
+    let http_status = if budget.check().is_err() {
+        Some(CoverageStatus::Timeout)
+    } else if let Some((paths, (boot, responses))) = answers {
+        collector::guest_http::project(snapshot, vm, &boot, responses, paths, access)
+            .err().map(|_| CoverageStatus::Partial)
+    } else {
+        Some(status)
+    };
+    if let Some(status) = http_status.filter(|_| snapshot.coverage.len() < 256) {
+        snapshot.coverage.push(milvago_discovery_engine::Coverage {
+            scope: vm.into(), adapter: "guest-http".into(), status,
+            checked_at: snapshot.observed_at, complete: false,
+        });
     }
 }
 fn hex(bytes: &[u8]) -> String {
@@ -720,27 +681,8 @@ fn credential_stamp(path: &Path, fingerprint: &mut Sha256) -> Result<(), &'stati
     fingerprint.update(modified.subsec_nanos().to_le_bytes());
     Ok(())
 }
-pub fn collect(
-    snapshot: &mut Snapshot,
-    home: &Path,
-    device: &str,
-    access: Access,
-    failures: &mut Vec<String>,
-    budget: &Budget<'_>,
-    running: &BTreeSet<String>,
-    http_paths: Option<&[String]>,
-) {
-    collect_running_http_with(
-        snapshot,
-        home,
-        device,
-        access,
-        failures,
-        &NativeReader,
-        budget,
-        running,
-        http_paths,
-    );
+pub fn collect(snapshot: &mut Snapshot, scope: &Scope<'_>, failures: &mut Vec<String>, budget: &Budget<'_>) {
+    collect_running_with(snapshot, scope, failures, &NativeReader, budget);
 }
 
 #[cfg(test)]
@@ -761,9 +703,7 @@ fn collect_with(
         .filter(|entity| matches!(entity.kind, EntityKind::Vm | EntityKind::Wsl))
         .map(|entity| entity.id.clone())
         .collect();
-    collect_running_with(
-        snapshot, home, device, access, failures, reader, budget, &running,
-    );
+    collect_running_with(snapshot, &Scope { home, device, access, running: &running, http_paths: None }, failures, reader, budget);
 }
 
 #[cfg(test)]
@@ -831,8 +771,8 @@ mod tests {
             let access = Access { read: mode != 0, execute: mode != 1 };
             let rounds = if error.is_some() { 2 } else { 1 };
             for round in 0..rounds {
-                collect_running_http_with(&mut snapshot, home.path(), "device", access,
-                    &mut failures, &reader, &Budget::new(Duration::from_secs(2), &stop), &running, requested);
+                let scope = Scope { home: home.path(), device: "device", access, running: &running, http_paths: requested };
+                collect_running_with(&mut snapshot, &scope, &mut failures, &reader, &Budget::new(Duration::from_secs(2), &stop));
                 assert!(failures.is_empty(), "QGA transport failures must never latch");
                 if error.is_some() && round == 0 {
                     assert!(!snapshot.entities.iter().any(|row| row.kind == EntityKind::Endpoint));
@@ -898,10 +838,9 @@ mod tests {
             let guests = collector::vm::inventory(&mut snapshot, collector::vm::Hypervisor::VirtualBox, "local",
                 format!(r#"[{{"uuid":"{VM}","running":true,"tools_available":true}}]"#).as_bytes()).unwrap();
             let running = if mode == 4 { BTreeSet::new() } else { guests.iter().cloned().collect() };
-            collect_running_http_with(&mut snapshot, home.path(), "device",
-                Access { read: mode != 0, execute: mode != 1 }, &mut vec![], &fixture,
-                &Budget::new(Duration::from_secs(2), &stop), &running,
-                (mode != 2).then_some(paths.as_slice()));
+            let scope = Scope { home: home.path(), device: "device", access: Access { read: mode != 0, execute: mode != 1 },
+                running: &running, http_paths: (mode != 2).then_some(paths.as_slice()) };
+            collect_running_with(&mut snapshot, &scope, &mut vec![], &fixture, &Budget::new(Duration::from_secs(2), &stop));
             let endpoints: Vec<_> = snapshot.entities.iter().filter(|entity| entity.kind == EntityKind::Endpoint).collect();
             if mode == 3 {
                 assert_eq!(endpoints.len(), 1);
@@ -1012,45 +951,21 @@ mod tests {
             execute: true,
         };
         let mut stopped = snapshot();
-        collect_running_with(
-            &mut stopped,
-            home.path(),
-            "device",
-            access,
-            &mut failures,
-            &reader,
-            &budget,
-            &BTreeSet::new(),
-        );
+        let none = BTreeSet::new();
+        let scope = |running| Scope { home: home.path(), device: "device", access, running, http_paths: None };
+        collect_running_with(&mut stopped, &scope(&none), &mut failures, &reader, &budget);
         assert_eq!(
             reader.0.get(),
             0,
             "stopped distributions cannot invoke an execution channel"
         );
         let mut first = snapshot();
-        collect_running_with(
-            &mut first,
-            home.path(),
-            "device",
-            access,
-            &mut failures,
-            &reader,
-            &budget,
-            &BTreeSet::from([vm.clone()]),
-        );
+        let running = BTreeSet::from([vm.clone()]);
+        collect_running_with(&mut first, &scope(&running), &mut failures, &reader, &budget);
         assert_eq!(first.coverage[0].status, CoverageStatus::Timeout);
         assert!(failures.is_empty());
         let mut second = snapshot();
-        collect_running_with(
-            &mut second,
-            home.path(),
-            "device",
-            access,
-            &mut failures,
-            &reader,
-            &budget,
-            &BTreeSet::from([vm.clone()]),
-        );
+        collect_running_with(&mut second, &scope(&running), &mut failures, &reader, &budget);
         assert_eq!(reader.0.get(), 2);
         assert!(second.coverage[0].complete);
         let process = second
@@ -1687,19 +1602,9 @@ mod tests {
                 .iter()
                 .map(|machine| machine.entity.clone())
                 .collect();
-            collect_running_with(
-                &mut snapshot,
-                home.path(),
-                "device",
-                Access {
-                    read: true,
-                    execute: true,
-                },
-                &mut failures,
-                &reader,
-                &budget,
-                &running,
-            );
+            let scope = Scope { home: home.path(), device: "device", access: Access { read: true, execute: true },
+                running: &running, http_paths: None };
+            collect_running_with(&mut snapshot, &scope, &mut failures, &reader, &budget);
             assert_eq!(
                 reader.calls.get(),
                 phase as usize,
@@ -1910,19 +1815,9 @@ mod tests {
                         checked_at: 100,
                         complete: false,
                     });
-                    collect_running_with(
-                        &mut snapshot,
-                        home.path(),
-                        "device",
-                        Access {
-                            read: true,
-                            execute: true,
-                        },
-                        &mut failures,
-                        &reader,
-                        &budget,
-                        &running,
-                    );
+                    let scope = Scope { home: home.path(), device: "device", access: Access { read: true, execute: true },
+                        running: &running, http_paths: None };
+                    collect_running_with(&mut snapshot, &scope, &mut failures, &reader, &budget);
                     let expected = match error {
                         "timeout" | "cancelled" => CoverageStatus::Timeout,
                         "invalid_guest_response" => CoverageStatus::Partial,

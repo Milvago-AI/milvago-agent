@@ -50,7 +50,7 @@ impl Callers {
     /// Token bucket, per caller rather than per connection: reconnecting or opening
     /// more connections buys no extra budget.
     fn allow(&self, caller: &str) -> bool {
-        let mut rates = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rates = self.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = std::time::Instant::now();
         if rates.len() >= 1024 && !rates.contains_key(caller) {
             rates.retain(|_, (_, at)| now.duration_since(*at).as_secs_f64() * REQUESTS_PER_SECOND < REQUEST_BURST);
@@ -65,7 +65,7 @@ impl Callers {
         true
     }
     fn admit(&self, caller: &str) -> bool {
-        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let slot = held.entry(caller.to_string()).or_insert(0);
         if *slot >= MAX_CONNECTIONS_PER_CALLER {
             return false;
@@ -74,7 +74,7 @@ impl Callers {
         true
     }
     fn release(&self, caller: &str) {
-        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(slot) = held.get_mut(caller) {
             *slot = slot.saturating_sub(1);
             if *slot == 0 {
@@ -325,7 +325,10 @@ fn handle_frames<S: Read + Write>(
 // ------------------------------- Windows --------------------------------
 #[cfg(windows)]
 mod windows {
-    use super::*;
+    use super::{
+        Access, Arc, AtomicBool, AtomicUsize, Callers, ConnectionSlot, DeadlineStream, Handler, MAX_CONNECTIONS, Ordering,
+        Path, Read, Result, UNKNOWN_CALLER, Value, Write, frame_budget, io, json, write_frame,
+    };
     use std::ffi::c_void;
     use std::thread;
 
@@ -925,18 +928,19 @@ mod windows {
         found.then_some(pid)
     }
 
-    pub fn serve(
-        home: &Path,
-        channel: &str,
-        access: Access,
-        stop: Arc<AtomicBool>,
-        handler: Arc<Handler>,
-    ) -> Result<()> {
-        // Browser: SYSTEM, Administrators and the serving service's SID full; Authenticated
-        // Users read+write without instance creation (any signed-in user's browser shim). Service: no Authenticated
-        // Users ACE at all — the access control is the authentication, and the agent
-        // account gets read+write only. Protected (P): no inherited ACE weakens it.
-        let edition = if channel.ends_with("commercial") { "commercial" } else { "community" };
+    /// Frees an instance whose peer left or is refused.
+    fn discard(handle: Handle) {
+        unsafe {
+            DisconnectNamedPipe(handle);
+            CloseHandle(handle);
+        }
+    }
+
+    // Browser: SYSTEM, Administrators and the serving service's SID full; Authenticated
+    // Users read+write without instance creation (any signed-in user's browser shim). Service: no Authenticated
+    // Users ACE at all — the access control is the authentication, and the agent
+    // account gets read+write only. Protected (P): no inherited ACE weakens it.
+    fn pipe_descriptor(channel: &str, access: Access, edition: &str) -> Result<Descriptor> {
         let server = if access == Access::Browser { browser_server(channel) } else { String::new() };
         let sddl = wide(&pipe_sddl(access, edition, &server)?);
         let mut psd: *mut c_void = std::ptr::null_mut();
@@ -951,41 +955,138 @@ mod windows {
         {
             return Err("security descriptor construction failed".into());
         }
-        let descriptor = Descriptor(psd);
+        Ok(Descriptor(psd))
+    }
+
+    fn create_instance(name: &[u16], first: bool, descriptor: &Descriptor) -> Handle {
+        let sa = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            security_descriptor: descriptor.0,
+            inherit_handle: 0,
+        };
+        let open_mode =
+            PIPE_ACCESS_DUPLEX | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
+        unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                open_mode,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                BUFFER,
+                BUFFER,
+                0,
+                &sa,
+            )
+        }
+    }
+
+    /// Another process already owns the pipe name (squatting). Never share it,
+    /// but never exit either: SCM gives up after three restarts, and a standard
+    /// user could keep every browser on the machine failing closed for a day.
+    fn wait_for_name(name: &[u16], squat_wait: std::time::Duration, stop: &AtomicBool) {
+        let error = unsafe { GetLastError() };
+        crate::log::error(&format!("pipe name unavailable (OS {error}), held by process {}; retrying in {}s",
+            squatter(name).map_or_else(|| "unknown".into(), |pid| pid.to_string()), squat_wait.as_secs()));
+        let resume = std::time::Instant::now() + squat_wait;
+        while std::time::Instant::now() < resume && !stop.load(Ordering::Acquire) {
+            thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+
+    /// Joins our own pipe: the instances already held keep the name alive.
+    fn replenish(pool: &mut Vec<Handle>, name: &[u16], descriptor: &Descriptor) {
+        const LISTENING: usize = 4;
+        while pool.len() < LISTENING {
+            let next = create_instance(name, false, descriptor);
+            if next == INVALID_HANDLE_VALUE {
+                break;
+            }
+            pool.push(next);
+        }
+    }
+
+    /// The first instance with a peer, or one whose peer already left (`false`).
+    fn first_ready(pool: &[Handle]) -> Option<(usize, bool)> {
+        for (index, &instance) in pool.iter().enumerate() {
+            let connected = unsafe { ConnectNamedPipe(instance, std::ptr::null_mut()) };
+            let error = if connected == 0 { unsafe { GetLastError() } } else { 0 };
+            if error == ERROR_PIPE_CONNECTED {
+                return Some((index, true));
+            }
+            // The first nonblocking call can succeed while only marking the
+            // instance as listening. Only PIPE_CONNECTED proves a peer.
+            if connected != 0 || error == ERROR_PIPE_LISTENING {
+                continue;
+            }
+            return Some((index, false));
+        }
+        None
+    }
+
+    fn client_allowed(handle: Handle, access: Access, edition: &str) -> bool {
+        match access {
+            Access::CacheBrowser | Access::UpdateAgent | Access::DiscoveryAgent => {
+                let mut pid = 0;
+                if unsafe { GetNamedPipeClientProcessId(handle, &mut pid) } == 0 { false }
+                else if access == Access::CacheBrowser { crate::cache_peer::relay(pid, edition).is_ok() }
+                else { crate::cache_peer::agent(pid, edition).is_ok() }
+            }
+            _ => true,
+        }
+    }
+
+    /// Stamps every request of one connection with its caller's kernel identity and
+    /// charges it to that caller's rate. `discovery_edition` names the edition whose service
+    /// identity is stamped on a discovery channel.
+    fn identified(
+        handler: Arc<Handler>,
+        callers: Arc<Callers>,
+        caller: String,
+        handle: Handle,
+        discovery_edition: Option<&'static str>,
+    ) -> Arc<Handler> {
+        Arc::new(move |home, mut request| {
+            if !callers.allow(&caller) {
+                return Err("IPC request rate exceeded".into());
+            }
+            // handle_limit has read the complete frame before this callback.
+            // Always revert inside the query before entering product code.
+            let principal = pipe_client_identity(handle)?;
+            let object=request.as_object_mut().ok_or("IPC object required")?;
+            let caller=object.get_mut("caller").and_then(Value::as_object_mut).ok_or("IPC caller absent")?;
+            caller.insert("system".into(),json!(principal == "S-1-5-18"));
+            if let Some(edition)=discovery_edition {
+                caller.insert("service_sid".into(),json!(crate::cache_peer::service_sid(edition)?));
+            }
+            // The account comes from the same kernel token as the SID, never from a
+            // process id the client could have recycled.
+            caller.insert("user".into(),json!(sid_account(&principal).unwrap_or_default()));
+            caller.insert("sid".into(),json!(principal));
+            handler(home, request)
+        })
+    }
+
+    pub fn serve(
+        home: &Path,
+        channel: &str,
+        access: Access,
+        stop: Arc<AtomicBool>,
+        handler: Arc<Handler>,
+    ) -> Result<()> {
+        let edition = if channel.ends_with("commercial") { "commercial" } else { "community" };
+        let descriptor = pipe_descriptor(channel, access, edition)?;
         let [protected, plain] = pipe_names(channel, access);
         let mut name = wide(&protected);
         let active = Arc::new(AtomicUsize::new(0));
         let callers: Arc<Callers> = Arc::default();
-        let create = |name: &[u16], first: bool| {
-            let sa = SecurityAttributes {
-                n_length: std::mem::size_of::<SecurityAttributes>() as u32,
-                security_descriptor: descriptor.0,
-                inherit_handle: 0,
-            };
-            let open_mode =
-                PIPE_ACCESS_DUPLEX | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
-            unsafe {
-                CreateNamedPipeW(
-                    name.as_ptr(),
-                    open_mode,
-                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                    PIPE_UNLIMITED_INSTANCES,
-                    BUFFER,
-                    BUFFER,
-                    0,
-                    &sa,
-                )
-            }
-        };
         // The name must never be left without an instance of ours: in that gap anyone
         // could create it first. Instances are therefore replaced while others are still
         // held, and only an instance created with FIRST_PIPE_INSTANCE starts again from
         // nothing (it can never join a squatter). Several listen at once: with a single
         // one, any local process connecting and closing in a loop kept taking it before
         // a browser relay could, and every browser of the machine failed closed.
-        const LISTENING: usize = 4;
         let mut pool: Vec<Handle> = Vec::new();
-        let protected_first = create(&name, true);
+        let protected_first = create_instance(&name, true, &descriptor);
         if protected_first != INVALID_HANDLE_VALUE {
             pool.push(protected_first);
         } else {
@@ -996,108 +1097,35 @@ mod windows {
         let mut squat_wait = std::time::Duration::from_secs(5);
         while !stop.load(Ordering::Acquire) {
             if pool.is_empty() {
-                let first = create(&name, true);
-                if first != INVALID_HANDLE_VALUE {
-                    pool.push(first);
-                    squat_wait = std::time::Duration::from_secs(5);
-                } else {
-                    // Another process already owns the pipe name (squatting). Never share it,
-                    // but never exit either: SCM gives up after three restarts, and a standard
-                    // user could keep every browser on the machine failing closed for a day.
-                    let error = unsafe { GetLastError() };
-                    crate::log::error(&format!("pipe name unavailable (OS {error}), held by process {}; retrying in {}s",
-                        squatter(&name).map_or_else(|| "unknown".into(), |pid| pid.to_string()), squat_wait.as_secs()));
-                    let resume = std::time::Instant::now() + squat_wait;
-                    while std::time::Instant::now() < resume && !stop.load(Ordering::Acquire) {
-                        thread::sleep(std::time::Duration::from_millis(200));
-                    }
+                let first = create_instance(&name, true, &descriptor);
+                if first == INVALID_HANDLE_VALUE {
+                    wait_for_name(&name, squat_wait, &stop);
                     squat_wait = (squat_wait * 2).min(std::time::Duration::from_secs(60));
                     continue;
                 }
+                pool.push(first);
+                squat_wait = std::time::Duration::from_secs(5);
             }
-            // Joins our own pipe: the instances already held keep the name alive.
-            while pool.len() < LISTENING {
-                let next = create(&name, false);
-                if next == INVALID_HANDLE_VALUE {
-                    break;
-                }
-                pool.push(next);
-            }
-            // The first instance with a peer, or one whose peer already left.
-            let mut ready = None;
-            for (index, &instance) in pool.iter().enumerate() {
-                let connected = unsafe { ConnectNamedPipe(instance, std::ptr::null_mut()) };
-                let error = if connected == 0 { unsafe { GetLastError() } } else { 0 };
-                if error == ERROR_PIPE_CONNECTED {
-                    ready = Some((index, true));
-                    break;
-                }
-                // The first nonblocking call can succeed while only marking the
-                // instance as listening. Only PIPE_CONNECTED proves a peer.
-                if connected != 0 || error == ERROR_PIPE_LISTENING {
-                    continue;
-                }
-                ready = Some((index, false));
-                break;
-            }
-            let Some((index, connected)) = ready else {
+            replenish(&mut pool, &name, &descriptor);
+            let Some((index, connected)) = first_ready(&pool) else {
                 thread::sleep(std::time::Duration::from_millis(5));
                 continue;
             };
             let handle = pool.swap_remove(index);
-            if !connected {
-                unsafe {
-                    DisconnectNamedPipe(handle);
-                    CloseHandle(handle);
-                }
-                continue;
-            }
-            let authenticated = match access {
-                Access::CacheBrowser | Access::UpdateAgent | Access::DiscoveryAgent => {
-                    let mut pid = 0;
-                    if unsafe { GetNamedPipeClientProcessId(handle, &mut pid) } == 0 { false }
-                    else if access == Access::CacheBrowser { crate::cache_peer::relay(pid, edition).is_ok() }
-                    else { crate::cache_peer::agent(pid, edition).is_ok() }
-                }
-                _ => true,
-            };
-            if !authenticated {
-                unsafe { DisconnectNamedPipe(handle); CloseHandle(handle); }
+            if !connected || !client_allowed(handle, access, edition) {
+                discard(handle);
                 continue;
             }
             let caller = caller_identity(handle);
             let connection_limit=if access==Access::DiscoveryAgent {1} else {MAX_CONNECTIONS};
             if active.load(Ordering::Acquire) >= connection_limit || !callers.admit(&caller) {
-                unsafe {
-                    DisconnectNamedPipe(handle);
-                    CloseHandle(handle);
-                }
+                discard(handle);
                 continue;
             }
             active.fetch_add(1, Ordering::AcqRel);
             let home = home.to_path_buf();
-            let original_handler = handler.clone();
-            let rate_callers = callers.clone();
-            let rate_caller = caller.clone();
-            let handler: Arc<Handler> = Arc::new(move |home, mut request| {
-                if !rate_callers.allow(&rate_caller) {
-                    return Err("IPC request rate exceeded".into());
-                }
-                // handle_limit has read the complete frame before this callback.
-                // Always revert inside the query before entering product code.
-                let principal = pipe_client_identity(handle)?;
-                let object=request.as_object_mut().ok_or("IPC object required")?;
-                let caller=object.get_mut("caller").and_then(Value::as_object_mut).ok_or("IPC caller absent")?;
-                caller.insert("system".into(),json!(principal == "S-1-5-18"));
-                if access==Access::DiscoveryAgent {
-                    caller.insert("service_sid".into(),json!(crate::cache_peer::service_sid(edition)?));
-                }
-                // The account comes from the same kernel token as the SID, never from a
-                // process id the client could have recycled.
-                caller.insert("user".into(),json!(sid_account(&principal).unwrap_or_default()));
-                caller.insert("sid".into(),json!(principal));
-                original_handler(home, request)
-            });
+            let discovery_edition = (access == Access::DiscoveryAgent).then_some(edition);
+            let handler = identified(handler.clone(), callers.clone(), caller.clone(), handle, discovery_edition);
             let active_clone = active.clone();
             let callers_clone = callers.clone();
             let connection_stop = stop.clone();
@@ -1113,9 +1141,105 @@ mod windows {
         Ok(())
     }
 
+    pub fn exchange_agent(channel: &str, edition: &str, request: &Value, timeout: std::time::Duration) -> Result<Value> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut stream = connect_until(channel, Access::Browser, deadline)?;
+        let mut pid = 0;
+        if unsafe { GetNamedPipeServerProcessId(stream.inner.0, &mut pid) } == 0 { return Err("agent process unavailable".into()); }
+        crate::cache_peer::agent(pid, edition)?;
+        stream.deadline = stream.deadline.min(deadline);
+        write_frame(&mut stream, request)?;
+        (crate::frame_limit(&mut stream,if request["op"]=="broker_cache_source"{2*1024*1024}else{1024*1024})?).ok_or_else(|| "agent response absent".into())
+    }
+    pub fn connect(channel: &str, access: Access) -> Result<DeadlineStream<ClientStream>> {
+        connect_until(channel, access, std::time::Instant::now() + std::time::Duration::from_secs(3))
+    }
+    /// Every instance taken by another client (a local process may connect and close in
+    /// a loop) or the name between two instances is not an absent agent: retried until
+    /// a bounded deadline, waiting for a free instance, before reporting unavailable.
+    fn open_instance(names: &[Vec<u16>; 2], deadline: std::time::Instant) -> Result<Handle> {
+        let open = |name: &[u16]| unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                CLIENT_ACCESS,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                // Identification, not impersonation: the server may learn who we are
+                // and may not act as us.
+                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                0,
+            )
+        };
+        loop {
+            if std::time::Instant::now() >= deadline {
+                return Err("agent pipe connection deadline exceeded".into());
+            }
+            let mut name = &names[0];
+            let mut handle = open(name);
+            let mut err = if handle == INVALID_HANDLE_VALUE { unsafe { GetLastError() } } else { 0 };
+            // The plain name only when no protected instance exists at all: a busy
+            // protected server is waited for, never traded for whoever holds the plain name.
+            if err == 2 {
+                name = &names[1];
+                handle = open(name);
+                err = if handle == INVALID_HANDLE_VALUE { unsafe { GetLastError() } } else { 0 };
+            }
+            if handle != INVALID_HANDLE_VALUE {
+                return Ok(handle);
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            // ERROR_FILE_NOT_FOUND: no instance at this instant; ERROR_PIPE_BUSY: all taken.
+            if left.is_zero() || !(err == ERROR_PIPE_BUSY || err == 2) {
+                if err == ERROR_PIPE_BUSY {
+                    return Err("CreateFileW agent pipe busy: win32=231, access=0x0012019b".into());
+                }
+                return Err(format!("CreateFileW agent pipe failed: win32={err}, access=0x0012019b").into());
+            }
+            if err == ERROR_PIPE_BUSY {
+                unsafe { WaitNamedPipeW(name.as_ptr(), (left.as_millis() as u32).clamp(1, NMPWAIT_TIMEOUT_MS)) };
+            } else {
+                thread::sleep(std::time::Duration::from_millis(20).min(left));
+            }
+        }
+    }
+    pub(super) fn connect_until(channel: &str, access: Access, deadline: std::time::Instant) -> Result<DeadlineStream<ClientStream>> {
+        let deadline = deadline.min(std::time::Instant::now() + std::time::Duration::from_secs(3));
+        let names = pipe_names(channel, access).map(|name| wide(&name));
+        let handle = open_instance(&names, deadline)?;
+        // Anti-squat: only trust a pipe served by a service account.
+        match server_is_trusted(handle, access) {
+            Ok(true) => {},
+            result => {
+                unsafe { CloseHandle(handle) };
+                return Err(result.err().unwrap_or_else(|| "agent pipe owner is not an authorized service account".into()));
+            }
+        }
+        // Every NetworkService service can own a pipe: one that created the name first
+        // (at boot, during a restart) would pass the owner check. The server must be the
+        // very process the service control manager runs for this channel.
+        if access == Access::Browser {
+            if let Some(service) = browser_service(channel) {
+                let mut pid = 0u32;
+                let served = unsafe { GetNamedPipeServerProcessId(handle, &mut pid) } != 0;
+                if !served || service_pid(service) != Some(pid) {
+                    unsafe { CloseHandle(handle) };
+                    return Err("agent pipe is not served by its service".into());
+                }
+            }
+        }
+        if unsafe { SetNamedPipeHandleState(handle, &PIPE_NOWAIT, std::ptr::null(), std::ptr::null()) } == 0 {
+            let error = unsafe { GetLastError() };
+            unsafe { CloseHandle(handle) };
+            return Err(format!("SetNamedPipeHandleState failed: win32={error}, mode=PIPE_NOWAIT").into());
+        }
+        Ok(DeadlineStream::new(ClientStream(handle), access, Arc::new(AtomicBool::new(false))))
+    }
+
     #[cfg(test)]
     mod pipe_tests {
         use super::*;
+        use super::super::{MAX_CONNECTIONS_PER_CALLER, frame};
         #[test]
         fn an_expired_connect_budget_is_refused_before_opening_a_pipe() {
             let result = connect_until("synthetic-expired-budget", Access::Browser, std::time::Instant::now());
@@ -1246,8 +1370,7 @@ mod windows {
                     let name = wide(name);
                     let handle = unsafe { CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
                         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT, 1, BUFFER, BUFFER, 0, std::ptr::null()) };
-                    let error = if handle == INVALID_HANDLE_VALUE { unsafe { GetLastError() } } else { unsafe { CloseHandle(handle) }; 0 };
-                    error
+                    if handle == INVALID_HANDLE_VALUE { unsafe { GetLastError() } } else { unsafe { CloseHandle(handle) }; 0 }
                 };
                 assert_eq!(create(&plain), 0, "the plain name is no longer creatable: the test proves nothing");
                 let refused = create(&protected);
@@ -1462,98 +1585,6 @@ mod windows {
             worker.join().unwrap();
         }
     }
-
-    pub fn exchange_agent(channel: &str, edition: &str, request: &Value, timeout: std::time::Duration) -> Result<Value> {
-        let deadline = std::time::Instant::now() + timeout;
-        let mut stream = connect_until(channel, Access::Browser, deadline)?;
-        let mut pid = 0;
-        if unsafe { GetNamedPipeServerProcessId(stream.inner.0, &mut pid) } == 0 { return Err("agent process unavailable".into()); }
-        crate::cache_peer::agent(pid, edition)?;
-        stream.deadline = stream.deadline.min(deadline);
-        write_frame(&mut stream, request)?;
-        (crate::frame_limit(&mut stream,if request["op"]=="broker_cache_source"{2*1024*1024}else{1024*1024})?).ok_or_else(|| "agent response absent".into())
-    }
-    pub fn connect(channel: &str, access: Access) -> Result<DeadlineStream<ClientStream>> {
-        connect_until(channel, access, std::time::Instant::now() + std::time::Duration::from_secs(3))
-    }
-    pub(super) fn connect_until(channel: &str, access: Access, deadline: std::time::Instant) -> Result<DeadlineStream<ClientStream>> {
-        let deadline = deadline.min(std::time::Instant::now() + std::time::Duration::from_secs(3));
-        let names = pipe_names(channel, access).map(|name| wide(&name));
-        let open = |name: &[u16]| unsafe {
-            CreateFileW(
-                name.as_ptr(),
-                CLIENT_ACCESS,
-                0,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                // Identification, not impersonation: the server may learn who we are
-                // and may not act as us.
-                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-                0,
-            )
-        };
-        // Every instance taken by another client (a local process may connect and close in
-        // a loop) or the name between two instances is not an absent agent: retried until
-        // a bounded deadline, waiting for a free instance, before reporting unavailable.
-        let handle = loop {
-            if std::time::Instant::now() >= deadline {
-                return Err("agent pipe connection deadline exceeded".into());
-            }
-            let mut name = &names[0];
-            let mut handle = open(name);
-            let mut err = if handle == INVALID_HANDLE_VALUE { unsafe { GetLastError() } } else { 0 };
-            // The plain name only when no protected instance exists at all: a busy
-            // protected server is waited for, never traded for whoever holds the plain name.
-            if err == 2 {
-                name = &names[1];
-                handle = open(name);
-                err = if handle == INVALID_HANDLE_VALUE { unsafe { GetLastError() } } else { 0 };
-            }
-            if handle != INVALID_HANDLE_VALUE {
-                break handle;
-            }
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            // ERROR_FILE_NOT_FOUND: no instance at this instant; ERROR_PIPE_BUSY: all taken.
-            if left.is_zero() || !(err == ERROR_PIPE_BUSY || err == 2) {
-                if err == ERROR_PIPE_BUSY {
-                    return Err("CreateFileW agent pipe busy: win32=231, access=0x0012019b".into());
-                }
-                return Err(format!("CreateFileW agent pipe failed: win32={err}, access=0x0012019b").into());
-            }
-            if err == ERROR_PIPE_BUSY {
-                unsafe { WaitNamedPipeW(name.as_ptr(), (left.as_millis() as u32).clamp(1, NMPWAIT_TIMEOUT_MS)) };
-            } else {
-                thread::sleep(std::time::Duration::from_millis(20).min(left));
-            }
-        };
-        // Anti-squat: only trust a pipe served by a service account.
-        match server_is_trusted(handle, access) {
-            Ok(true) => {},
-            result => {
-                unsafe { CloseHandle(handle) };
-                return Err(result.err().unwrap_or_else(|| "agent pipe owner is not an authorized service account".into()));
-            }
-        }
-        // Every NetworkService service can own a pipe: one that created the name first
-        // (at boot, during a restart) would pass the owner check. The server must be the
-        // very process the service control manager runs for this channel.
-        if access == Access::Browser {
-            if let Some(service) = browser_service(channel) {
-                let mut pid = 0u32;
-                let served = unsafe { GetNamedPipeServerProcessId(handle, &mut pid) } != 0;
-                if !served || service_pid(service) != Some(pid) {
-                    unsafe { CloseHandle(handle) };
-                    return Err("agent pipe is not served by its service".into());
-                }
-            }
-        }
-        if unsafe { SetNamedPipeHandleState(handle, &PIPE_NOWAIT, std::ptr::null(), std::ptr::null()) } == 0 {
-            let error = unsafe { GetLastError() };
-            unsafe { CloseHandle(handle) };
-            return Err(format!("SetNamedPipeHandleState failed: win32={error}, mode=PIPE_NOWAIT").into());
-        }
-        Ok(DeadlineStream::new(ClientStream(handle), access, Arc::new(AtomicBool::new(false))))
-    }
 }
 
 // -------------------------------- Unix ----------------------------------
@@ -1592,7 +1623,10 @@ pub(crate) fn private_unix_socket_options(fd:i32)->io::Result<()>{
 
 #[cfg(unix)]
 mod unix {
-    use super::*;
+    use super::{
+        Access, Arc, AtomicBool, AtomicUsize, Callers, ConnectionSlot, DeadlineStream, Handler, MAX_CONNECTIONS, Ordering, Path,
+        Result, UNKNOWN_CALLER, Value, io, json,
+    };
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
@@ -2000,7 +2034,7 @@ mod unix {
         #[cfg(not(target_os="macos"))]{
             length=std::mem::size_of_val(&value) as libc::socklen_t;
             if unsafe{libc::getsockopt(fd,libc::SOL_SOCKET,libc::SO_ACCEPTCONN,std::ptr::from_mut(&mut value).cast(),&mut length)}!=0
-                ||!socket_boolean(value,length as usize){return Err("activated IPC socket is not listening".into());}
+                ||!super::socket_boolean(value,length as usize){return Err("activated IPC socket is not listening".into());}
         }
         let mut address=unsafe{std::mem::zeroed::<libc::sockaddr_un>()};
         let mut length=std::mem::size_of_val(&address) as libc::socklen_t;

@@ -5,7 +5,7 @@ use milvago_browser_agent::{Envelope, State, Store, native::native_message, shad
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}},
     thread,
@@ -50,6 +50,25 @@ fn expired_local_cache_is_verified_but_expired_network_policy_is_refused() {
     assert!(shadow::cached(&state).is_err());
 }
 
+/// The route and body of one request.
+fn read_request(socket: &TcpStream) -> (String, Vec<u8>) {
+    let mut reader=BufReader::new(socket.try_clone().unwrap());
+    let mut line=String::new();
+    reader.read_line(&mut line).unwrap();
+    let route=line.split_whitespace().nth(1).unwrap().to_owned();
+    let mut length=0;
+    loop {
+        line.clear();reader.read_line(&mut line).unwrap();
+        if line=="\r\n" {break;}
+        if let Some((key,value))=line.split_once(':') {
+            if key.eq_ignore_ascii_case("content-length"){length=value.trim().parse().unwrap();}
+        }
+    }
+    assert!(length<=128*1024);
+    let mut body=vec![0;length];reader.read_exact(&mut body).unwrap();
+    (route, body)
+}
+
 #[test]
 fn running_agent_retains_encrypted_events_offline_and_recovers_without_restart() {
     let listener=TcpListener::bind("127.0.0.1:0").unwrap();
@@ -69,20 +88,7 @@ fn running_agent_retains_encrypted_events_offline_and_recovers_without_restart()
             };
             socket.set_nonblocking(false).unwrap();
             socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let mut reader=BufReader::new(socket.try_clone().unwrap());
-            let mut line=String::new();
-            reader.read_line(&mut line).unwrap();
-            let route=line.split_whitespace().nth(1).unwrap().to_owned();
-            let mut length=0;
-            loop {
-                line.clear();reader.read_line(&mut line).unwrap();
-                if line=="\r\n" {break;}
-                if let Some((key,value))=line.split_once(':') {
-                    if key.eq_ignore_ascii_case("content-length"){length=value.trim().parse().unwrap();}
-                }
-            }
-            assert!(length<=128*1024);
-            let mut body=vec![0;length];reader.read_exact(&mut body).unwrap();
+            let (route,body)=read_request(&socket);
             if matches!(route.as_str(),"/v4/policy"|"/v3/policy"){calls.fetch_add(1,Ordering::AcqRel);}
             // This fixture models a v3 server. Unsupported routes remain 404
             // during an outage, so the client exercises its real v3 fallback.

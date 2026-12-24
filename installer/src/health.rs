@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::configure::{FORCED, NATIVE_HOSTS, layout};
+use crate::configure::{FORCED, Layout, NATIVE_HOSTS, layout};
 use crate::browser_channel;
 
 /// The service, when installed, must run exactly this release's executable (which also
@@ -52,6 +52,90 @@ fn forcelist(vendor: &str) -> Vec<String> {
         .collect()
 }
 
+/// NetworkService and signed-in users may start the applier, nothing more.
+fn applier_permissions(applier: &Service) -> Result<()> {
+    let (mut network_start, mut authenticated_start) = (false, false);
+    for (sid, mask) in applier.allowed_aces()? {
+        match sid.as_str() {
+            "S-1-5-20" => { if mask != 16 { return fail("Excessive update applier permissions"); } network_start = true; }
+            "S-1-5-11" => { if mask != 16 { return fail("Excessive update applier permissions"); } authenticated_start = true; }
+            "S-1-5-18" | "S-1-5-32-544" => {}
+            _ => return fail("Unexpected update applier principal"),
+        }
+    }
+    if !network_start || !authenticated_start {
+        return fail("Update applier start permissions invalid");
+    }
+    Ok(())
+}
+
+fn native_registrations(l: &Layout) -> Result<()> {
+    for browser in NATIVE_HOSTS {
+        let wanted = l.install.join(if browser == "Mozilla" { "native-firefox.json" } else { "native-chromium.json" });
+        if win::reg_string(&format!(r"SOFTWARE\{browser}\NativeMessagingHosts\app.milvago.browser"), "").as_deref()
+            != Some(wanted.to_string_lossy().as_ref())
+        {
+            return fail("Native messaging registration mismatch");
+        }
+    }
+    Ok(())
+}
+
+fn native_manifest(l: &Layout, id: &str) -> Result<()> {
+    let manifest = json("Native messaging manifest mismatch", &text(&l.install.join("native-chromium.json"))?)?;
+    if manifest["allowed_origins"] != serde_json::json!(browser_channel::origins(id))
+        || manifest["path"].as_str() != Some(l.relay.to_string_lossy().as_ref())
+        || manifest["type"] != "stdio" || manifest["name"] != "app.milvago.browser" {
+        return fail("Native messaging manifest mismatch");
+    }
+    Ok(())
+}
+
+fn chromium_policies(id: &str, store_id: &str, update_url: &str) -> Result<()> {
+    for vendor in FORCED {
+        let target_id = browser_channel::for_vendor(vendor, id);
+        let url = if vendor == "Google\\Chrome" && !store_id.is_empty() { browser_channel::STORE_UPDATE_URL } else { update_url };
+        let entry = format!("{target_id};{url}");
+        if vendor == "Google\\Chrome" && !store_id.is_empty() && store_id != id
+            && forcelist(vendor).iter().any(|value| value.split(';').next() == Some(id)) {
+            return fail("Obsolete Chrome force-install policy remains");
+        }
+        if forcelist(vendor).iter().filter(|value| **value == entry).count() != 1 {
+            return fail("Extension force-install policy missing or duplicated");
+        }
+        let settings = format!(r"SOFTWARE\Policies\{vendor}\ExtensionSettings\{target_id}");
+        if win::reg_string(&settings, "installation_mode").as_deref() != Some("force_installed")
+            || win::reg_string(&settings, "update_url").as_deref() != Some(url)
+            || win::reg_dword(&settings, "override_update_url") != Some(1)
+        {
+            return fail("Extension update policy mismatch");
+        }
+    }
+    Ok(())
+}
+
+fn firefox_policies(l: &Layout, gecko: &str, local: &Value) -> Result<()> {
+    let firefox: Value = win::reg_multi_joined(r"SOFTWARE\Policies\Mozilla\Firefox", "ExtensionSettings")
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .ok_or(Failure { step: "Firefox installation policy mismatch", detail: String::new() })?;
+    let entry = &firefox[gecko];
+    if entry["installation_mode"] != "force_installed"
+        || entry["install_url"] != local["firefox_install_url"]
+        || entry["update_url"].as_str() != Some(format!("{}/ext/updates.json", local["firefox_origin"].as_str().unwrap_or_default()).as_str())
+    {
+        return fail("Firefox installation policy mismatch");
+    }
+    let certificate = l.install.join("extension-ca.cer");
+    let certificate_text = certificate.to_string_lossy().into_owned();
+    if !win::reg_string_values(r"SOFTWARE\Policies\Mozilla\Firefox\Certificates\Install").iter().any(|(_, value)| *value == certificate_text) {
+        return fail("Firefox local CA policy missing");
+    }
+    if !certificate.is_file() {
+        return fail("Firefox local CA file missing");
+    }
+    Ok(())
+}
+
 pub fn run(edition: &str) -> Result<String> {
     let deadline = Instant::now() + Duration::from_secs(120);
     let l = layout(edition)?;
@@ -85,18 +169,7 @@ pub fn run(edition: &str) -> Result<String> {
     if !config.account.eq_ignore_ascii_case("LocalSystem") || config.start != win::SERVICE_AUTO_START {
         return fail("Update applier configuration invalid");
     }
-    let (mut network_start, mut authenticated_start) = (false, false);
-    for (sid, mask) in applier.allowed_aces()? {
-        match sid.as_str() {
-            "S-1-5-20" => { if mask != 16 { return fail("Excessive update applier permissions"); } network_start = true; }
-            "S-1-5-11" => { if mask != 16 { return fail("Excessive update applier permissions"); } authenticated_start = true; }
-            "S-1-5-18" | "S-1-5-32-544" => {}
-            _ => return fail("Unexpected update applier principal"),
-        }
-    }
-    if !network_start || !authenticated_start {
-        return fail("Update applier start permissions invalid");
-    }
+    applier_permissions(&applier)?;
     // Registry value, never sc.exe's possibly localized text. 1 = unrestricted.
     if win::reg_dword(&format!(r"SYSTEM\CurrentControlSet\Services\{}", l.agent_service), "ServiceSidType") != Some(1) {
         return fail("Agent service SID type is not unrestricted");
@@ -130,22 +203,10 @@ pub fn run(edition: &str) -> Result<String> {
     if l.commercial && (health["collector_ready"] != true || health["filter_ready"] != true) {
         return fail("Enterprise service chain unavailable");
     }
-    for browser in NATIVE_HOSTS {
-        let wanted = l.install.join(if browser == "Mozilla" { "native-firefox.json" } else { "native-chromium.json" });
-        if win::reg_string(&format!(r"SOFTWARE\{browser}\NativeMessagingHosts\app.milvago.browser"), "").as_deref()
-            != Some(wanted.to_string_lossy().as_ref())
-        {
-            return fail("Native messaging registration mismatch");
-        }
-    }
+    native_registrations(&l)?;
     let id = text(&l.install.join("extension-id.txt"))?;
     let gecko = text(&l.install.join("extension-firefox-id.txt"))?;
-    let manifest = json("Native messaging manifest mismatch", &text(&l.install.join("native-chromium.json"))?)?;
-    if manifest["allowed_origins"] != serde_json::json!(browser_channel::origins(&id))
-        || manifest["path"].as_str() != Some(l.relay.to_string_lossy().as_ref())
-        || manifest["type"] != "stdio" || manifest["name"] != "app.milvago.browser" {
-        return fail("Native messaging manifest mismatch");
-    }
+    native_manifest(&l, &id)?;
     let state = l.state.to_string_lossy().into_owned();
     let origin = json("Registered deployment origin missing",
         &win::run("Registered deployment origin", &agent, &["installation-info", &state], remaining(deadline)?)?)?;
@@ -159,43 +220,8 @@ pub fn run(edition: &str) -> Result<String> {
         return fail("Embedded extension mismatch");
     }
     let url = format!("{}/ext/update.xml", local["origin"].as_str().unwrap_or_default());
-    for vendor in FORCED {
-        let target_id = browser_channel::for_vendor(vendor, &id);
-        let url = if vendor == "Google\\Chrome" && !store_id.is_empty() { browser_channel::STORE_UPDATE_URL } else { &url };
-        let entry = format!("{target_id};{url}");
-        if vendor == "Google\\Chrome" && !store_id.is_empty() && store_id != id
-            && forcelist(vendor).iter().any(|value| value.split(';').next() == Some(id.as_str())) {
-            return fail("Obsolete Chrome force-install policy remains");
-        }
-        if forcelist(vendor).iter().filter(|value| **value == entry).count() != 1 {
-            return fail("Extension force-install policy missing or duplicated");
-        }
-        let settings = format!(r"SOFTWARE\Policies\{vendor}\ExtensionSettings\{target_id}");
-        if win::reg_string(&settings, "installation_mode").as_deref() != Some("force_installed")
-            || win::reg_string(&settings, "update_url").as_deref() != Some(url)
-            || win::reg_dword(&settings, "override_update_url") != Some(1)
-        {
-            return fail("Extension update policy mismatch");
-        }
-    }
-    let firefox: Value = win::reg_multi_joined(r"SOFTWARE\Policies\Mozilla\Firefox", "ExtensionSettings")
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .ok_or(Failure { step: "Firefox installation policy mismatch", detail: String::new() })?;
-    let entry = &firefox[gecko.as_str()];
-    if entry["installation_mode"] != "force_installed"
-        || entry["install_url"] != local["firefox_install_url"]
-        || entry["update_url"].as_str() != Some(format!("{}/ext/updates.json", local["firefox_origin"].as_str().unwrap_or_default()).as_str())
-    {
-        return fail("Firefox installation policy mismatch");
-    }
-    let certificate = l.install.join("extension-ca.cer");
-    let certificate_text = certificate.to_string_lossy().into_owned();
-    if !win::reg_string_values(r"SOFTWARE\Policies\Mozilla\Firefox\Certificates\Install").iter().any(|(_, value)| *value == certificate_text) {
-        return fail("Firefox local CA policy missing");
-    }
-    if !certificate.is_file() {
-        return fail("Firefox local CA file missing");
-    }
+    chromium_policies(&id, &store_id, &url)?;
+    firefox_policies(&l, &gecko, &local)?;
     remaining(deadline)?;
     Ok("Local operational health verified".into())
 }
