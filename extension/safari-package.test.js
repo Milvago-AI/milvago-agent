@@ -7,7 +7,7 @@ const options=()=>({version:'1.2.3',minimumSafariVersion:'26.0'});
 test('Safari package source selects a persistent module page and the passive collector',()=>{
  const result=safariManifest(base,options());assert.equal(result.manifest_version,2);assert.equal(result.version,'1.2.3');
  assert.deepEqual(result.background,{scripts:['safari-entry.js'],type:'module',persistent:true});assert.equal(result.browser_specific_settings.safari.strict_min_version,'26.0');
- assert.deepEqual(result.content_scripts,[{matches:base.content_scripts[0].matches,js:['adapters.js','capture.js','safari-control.js','safari-capture.js'],run_at:'document_start',all_frames:false}]);
+ assert.deepEqual(result.content_scripts,[{matches:base.content_scripts[0].matches,js:['adapters.js','restored-view.js','capture.js','safari-control.js','safari-capture.js'],run_at:'document_start',all_frames:false}]);
  assert.equal(result.browser_action.default_popup,'safari-popup.html');assert.equal(result.permissions.includes('webRequest'),true);
 });
 test('Safari package source never inherits privileged scripts identities updates or external callers',()=>{

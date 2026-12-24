@@ -621,5 +621,11 @@ fn inspect_request_inner(policy: &crate::shadow::ShadowPolicy, request: &Value, 
             if request["check_model"] == true {
                 enterprise::check_model(policy, request, provider, _lease_authorized, &mut inspection)?;
             }
-    Ok(serde_json::to_value(inspection)?)
+    if request["restoration"].is_null() { return Ok(serde_json::to_value(inspection)?); }
+    let restoration = serde_json::from_value(request["restoration"].clone())?;
+    let masked = milvago_browser_engine::restoration::renumber(text, &mut inspection, &restoration, |value| crate::sha256_hex(value))
+        .map_err(std::io::Error::other)?;
+    let mut reply = serde_json::to_value(inspection)?;
+    if !masked.is_empty() { reply["masked"] = serde_json::to_value(masked)?; }
+    Ok(reply)
 }

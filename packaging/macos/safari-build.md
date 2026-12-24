@@ -27,8 +27,8 @@ Safari input applies to both architectures; their artifact receipts retain their
 own target and binary hash. The worker neither enforces global release uniqueness
 nor authorizes a caller to rewrite reservations.
 
-The phase has exactly 36 files: the Safari executable, byte-identical embedded and
-external Info, the manifest and 31 frozen extension assets, the exact sandbox/App
+The phase has exactly 38 files: the Safari executable, byte-identical embedded and
+external Info, the manifest and 33 frozen extension assets, the exact sandbox/App
 Group entitlement request, and `UNSIGNED_SAFARI_EXTENSION_PHASE.json`. The bundle
 is staged below `Safari/Milvago Safari.appex/Contents/`; it still needs to be
 assembled into the verified containing application. Assets are re-derived from

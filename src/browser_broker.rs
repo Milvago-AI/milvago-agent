@@ -51,6 +51,8 @@ pub struct Request {
     #[serde(default)]
     pub observation: Option<bool>,
     #[serde(default)]
+    pub restoration: Option<Value>,
+    #[serde(default)]
     pub platform_id: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
@@ -165,6 +167,10 @@ fn decode(value: &Value) -> Result<(Request, String, Value)> {
                 .as_deref()
                 .ok_or("delivery identity missing")?,
         )?;
+    }
+    // Values go back to a draft being checked, never with an answer or a submission.
+    if request.restoration.is_some() && (request.op != "browser_inspect" || request.observation == Some(true)) {
+        return Err("browser restoration refused".into());
     }
     if inspect {
         if !request.provider.as_deref().is_some_and(crate::domain_ok)
@@ -869,7 +875,7 @@ pub mod macos {
         // A fresh challenge keeps two identical refused drafts two distinct attempts.
         let challenge = [uuid::Uuid::new_v4().into_bytes(), uuid::Uuid::new_v4().into_bytes()].concat();
         let mut body = json!({"protocol":PROTOCOL,"op":op,"tool":"safari","challenge":STANDARD.encode(challenge)});
-        for key in ["provider", "text", "upload", "observation", "event", "delivery_id", "approval_id"] {
+        for key in ["provider", "text", "upload", "observation", "restoration", "event", "delivery_id", "approval_id"] {
             if let Some(value) = request.get(key) { body[key] = value.clone(); }
         }
         let raw = zeroize::Zeroizing::new(serde_json::to_vec(&body)?);
@@ -891,7 +897,7 @@ pub mod macos {
         let policy = policy(&state)?;
         let (reply, changed) = match parsed.request.op.as_str() {
             "browser_policy" => (json!({"ok":true, "policy":crate::native::browser_policy(&policy),
-                                      "online":state.shadow_online}), false),
+                                      "online":state.shadow_online,"restoration":true}), false),
             "browser_catalog" => (crate::detection::browser(&state), false),
             "browser_inspect" => {
                 let reply = inspect(&parsed, &pin, &policy)?;
@@ -977,7 +983,7 @@ impl Parsed {
 impl Request {
     pub fn inspection(&self) -> Value {
         json!({"op":"inspect","tool":self.tool,"provider":self.provider,"text":self.text,"upload":self.upload,
-        "observation":self.observation.unwrap_or(false),"check_model":self.check_model.unwrap_or(false),"platform_id":self.platform_id,"model":self.model})
+        "observation":self.observation.unwrap_or(false),"check_model":self.check_model.unwrap_or(false),"platform_id":self.platform_id,"model":self.model,"restoration":self.restoration})
     }
 }
 pub fn signed(

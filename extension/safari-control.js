@@ -4,7 +4,7 @@
  const REQUEST='milvago-page-request',VERDICT='milvago-page-verdict',PING='milvago-page-ping',PONG='milvago-page-pong';
  const RELOAD='Extension mise à jour : rechargez la page pour envoyer.',HELD=64;
  // Only questions are asked twice: a submission or a confirmation has effects.
- const REPEATABLE=new Set(['inspect','paste','request']),SENDS=new Set(['inspect','submit','paste']);
+ const REPEATABLE=new Set(['inspect','paste','request','restored']),SENDS=new Set(['inspect','submit','paste']);
  function create(document,location,send){
   const win=document.defaultView;let phase='waiting',binding,running=null;const held=[];
   function answer(id,allow){document.dispatchEvent(new win.CustomEvent(VERDICT,{detail:JSON.stringify({id,allow})}));}

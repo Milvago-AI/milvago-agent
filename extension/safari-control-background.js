@@ -1,5 +1,6 @@
 import {eventForPolicy,trustedProvider} from './policy.js';
 import {networkPlatform,requestDecision,exactTextDigest,textDigest,lineParts} from './model-access.js';
+import {restoredValues} from './restored-values.js';
 import {wireFacts} from './detection.js';
 // Safari's counterpart of the approvals kept by background.js. The page is persistent
 // here, so nothing is written to storage and a restart drops every approval.
@@ -22,6 +23,8 @@ function requestBody(body){
  return {error:'unreadable'};
 }
 export function safariControl(api,native,detection){
+ // The agent and this extension ship in the same application: no older agent to spare here.
+ const restored=restoredValues(api);
  const approvals=new Map(),pending=new Map(),confirmed=new Map(),told=new Map(),bindings=new WeakMap();
  // Renewing a lease changes the snapshot object, not what was inspected.
  function bindingOf(snapshot){
@@ -45,7 +48,9 @@ export function safariControl(api,native,detection){
  async function inspect(message,context,upload){
   const {sender,snapshot,rpc}=context;
   if(!bounded(message.text)||typeof upload!=='boolean'){return {ok:false};}
-  const reply=await rpc('safari_inspect',{provider:trustedProvider(sender.url),text:message.text,upload,...(message.observation===true?{observation:true}:{})});
+  const restoration=message.observation===true?undefined:await restored.request(message,sender,snapshot.policy);
+  const reply=await rpc('safari_inspect',{provider:trustedProvider(sender.url),text:message.text,upload,...(restoration?{restoration}:{}),...(message.observation===true?{observation:true}:{})});
+  await restored.absorb(reply,message,sender,snapshot.policy);
   if(message.observation!==true&&reply.confirmation===true){
    if(!uuid(reply.dlp_receipt)){throw refused();}
    remember(pending,reply.dlp_receipt,{...place(sender,snapshot),expires:Date.now()+REVIEW_MS});
@@ -56,7 +61,7 @@ export function safariControl(api,native,detection){
  async function paste(message,context){
   const text=typeof message.text==='string'?message.text.replaceAll(/\r\n?/g,'\n'):null;
   if(!bounded(text)){return {ok:false,reason:'Le texte collé dépasse la limite du contrôle local. Collez-le en plusieurs fois.'};}
-  const reply=await inspect({text},context,false);
+  const reply=await inspect({type:'paste',text,restoration:message.restoration},context,false);
   if(reply.ok!==true||!['observe','review','block','redirect'].includes(reply.action)||typeof reply.text!=='string'){return {ok:false};}
   if(['block','redirect'].includes(reply.action)){return reply;}
   const labels=(Array.isArray(reply.labels)?reply.labels:[]).filter(label=>typeof label==='string'&&LABEL.test(label)).slice(0,16);
@@ -100,6 +105,7 @@ export function safariControl(api,native,detection){
    context.check();
    approve(sender,snapshot,{...textFields(message.text),parts:lineParts(message.text)},'send');
    if(message.upload){for(const file of files){approve(sender,snapshot,{name:file.name,size:file.size},'file');}}
+   await restored.commit(message,sender,policy);
    return {ok:true,authority:snapshot.authority,action:reply.action,text:reply.text,durable:reply.durable,recording_required:reply.recording_required,delivery_id};
   }finally{if(recording){detection.releaseSubmit(delivery_id);}}
  }
@@ -142,6 +148,7 @@ export function safariControl(api,native,detection){
   }};
   switch(message.type){
    case 'inspect':return inspect(message,context,message.upload);
+   case 'restored':{const values=await restored.values(message,sender,snapshot.policy);check();return {ok:true,values};}
    case 'paste':return paste(message,context);
    case 'paste-confirm':return confirmPaste(message,context);
    case 'dlp-confirmed':return decide(message,context,true);

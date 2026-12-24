@@ -166,3 +166,16 @@ test('no draft is inspected while the page guard is absent',async()=>{
  page.win.document.addEventListener('milvago-page-ping',()=>page.win.document.dispatchEvent(new page.win.CustomEvent('milvago-page-pong')));
  assert.equal((await page.capture()({type:'inspect',text:'x',upload:false})).ok,true);
 });
+
+test('a masked value comes back to the page only once sent, and only to it',async()=>{
+ const page=await background(policy(),()=>({ok:true,action:'review',text:'Pay [CODE]',labels:['custom'],masked:[{token:'[CODE]',value:'synthetic-7731'}]}));
+ const restoration={url:sender().url,chat:D,fresh:false,seen:[]};
+ const checked=await page.ask({type:'inspect',text:'Pay synthetic-7731',upload:false,restoration});
+ assert.equal(checked.text,'Pay [CODE]');assert.equal(checked.masked,undefined);
+ assert.ok(page.calls.find(call=>call.op==='safari_inspect').restoration.from>0);
+ assert.deepEqual((await page.ask({type:'restored',restoration})).values,[]);
+ assert.equal((await page.ask({type:'submit',text:'Pay [CODE]',upload:false,restoration,event:{kind:'prompt',action:'observed',characters:10,labels:[],url:sender().url}})).ok,true);
+ assert.deepEqual((await page.ask({type:'restored',restoration})).values,[{token:'[CODE]',value:'synthetic-7731'}]);
+ assert.deepEqual((await page.ask({type:'restored',restoration:{...restoration,url:'https://claude.ai/'}})).values,[]);
+ assert.ok(!JSON.stringify(page.calls.filter(call=>call.op!=='safari_inspect')).includes('7731'));
+});

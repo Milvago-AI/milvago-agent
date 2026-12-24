@@ -262,7 +262,7 @@ test('Safari background local policy renewal never waits for a stalled catalog r
  while(!entered){await tick();}const fresh=policy();fresh.revision=2;f.policy=fresh;const renewed=await f.controller.refresh();assert.equal(renewed.policy.revision,2);release();await settled(f);
 });
 test('Safari background dynamic and existing tab injection both select the compatible Safari collector',async()=>{
- const f=fixture({scripting:true});await bound(f);await settled(f);assert.ok(f.scripts.length>=2);for(const files of f.scripts){assert.deepEqual(files,['adapters.js','capture.js','safari-control.js','safari-capture.js']);}
+ const f=fixture({scripting:true});await bound(f);await settled(f);assert.ok(f.scripts.length>=2);for(const files of f.scripts){assert.deepEqual(files,['adapters.js','restored-view.js','capture.js','safari-control.js','safari-capture.js']);}
 });
 test('Safari background an enrollment change during a browser document proof refuses the stale request',async()=>{
  let release,entered=false;const gate=new Promise(resolve=>{release=resolve;});const f=fixture({frameHook:async()=>{entered=true;await gate;}});assert.equal(await f.controller.ready,true);

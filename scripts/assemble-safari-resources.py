@@ -21,7 +21,7 @@ import xml.etree.ElementTree as ET
 
 ASSETS = (
     'safari-entry.js', 'safari-background.js', 'safari-transport.js', 'safari-policy.js', 'safari-documents.js', 'safari-capture.js',
-    'capture.js', 'safari-control.js', 'safari-control-background.js', 'safari-page-guard.js',
+    'restored-values.js', 'restored-view.js', 'capture.js', 'safari-control.js', 'safari-control-background.js', 'safari-page-guard.js',
     'detection-runtime.js', 'detection.js', 'detection-factory.js', 'broker.js', 'policy.js', 'model-access.js', 'model-rules.js', 'adapters.js',
     'safari-popup.html', 'safari-popup.js', 'safari-popup-status.js', 'popup.css', 'brand.css', 'appearance.js',
     'blocked.html', 'blocked.js', 'milvago-symbol-256.png', 'milvago-logo-horizontal-inverse.svg', 'milvago-logo-horizontal-mono-black.svg', 'Inter-latin.woff2', 'Inter-OFL.txt',

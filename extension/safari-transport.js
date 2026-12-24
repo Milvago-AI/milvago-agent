@@ -86,7 +86,7 @@ export function safariTransport(api,{monotonic=()=>performance.now(),wall=()=>Da
     event_receipt:['op','tool','authority','delivery_id'],
     event_complete:['op','tool','authority','delivery_id','completion'],
     detector_health:['op','tool','authority','batch'],
-    safari_inspect:['op','tool','authority','provider','text','upload','observation'],
+    safari_inspect:['op','tool','authority','provider','text','upload','observation','restoration'],
     safari_submit:['op','tool','authority','provider','text','upload','event','delivery_id','approval_id'],
     safari_confirm:['op','tool','authority','delivery_id'],
     safari_cancelled:['op','tool','authority','delivery_id'],

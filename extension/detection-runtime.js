@@ -212,8 +212,8 @@ export function detectionRuntime(api,bridge,tool,getPolicy,waitPolicy=async()=>g
    if(ids.length){await api.scripting.unregisterContentScripts({ids});}
    const builtins=new Set(api.runtime.getManifest().content_scripts.flatMap(s=>s.matches));
    const matches=catalog?.providers.flatMap(p=>[...p.domains,...p.aliases].map(d=>'https://'+d+'/*')).filter(m=>!builtins.has(m))||[];
-   if(matches.length){await api.scripting.registerContentScripts([{id:'milvago-detection-catalog',matches,js:tool==='safari'?['adapters.js','capture.js','safari-control.js','safari-capture.js']:['adapters.js','capture.js'],runAt:'document_start',allFrames:false,persistAcrossSessions:false}]);}
-   registeredRevision=revision;for(const tab of await api.tabs.query({})){if(A.resolve(tab.url)){await api.scripting.executeScript({target:{tabId:tab.id},files:tool==='safari'?['adapters.js','capture.js','safari-control.js','safari-capture.js']:['adapters.js','capture.js']}).catch(()=>{});}}
+   if(matches.length){await api.scripting.registerContentScripts([{id:'milvago-detection-catalog',matches,js:tool==='safari'?['adapters.js','restored-view.js','capture.js','safari-control.js','safari-capture.js']:['adapters.js','restored-view.js','capture.js'],runAt:'document_start',allFrames:false,persistAcrossSessions:false}]);}
+   registeredRevision=revision;for(const tab of await api.tabs.query({})){if(A.resolve(tab.url)){await api.scripting.executeScript({target:{tabId:tab.id},files:tool==='safari'?['adapters.js','restored-view.js','capture.js','safari-control.js','safari-capture.js']:['adapters.js','restored-view.js','capture.js']}).catch(()=>{});}}
    try{await api.storage.session?.set({detectionScripts:revision});}catch{/* unavailable: the next start injects again */}
   }
  }

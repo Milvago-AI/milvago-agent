@@ -3,7 +3,7 @@
 const permissions=['nativeMessaging','storage','alarms','declarativeNetRequestWithHostAccess','webRequest','webNavigation','tabs','scripting','https://*/*'];
 export const safariAssets=Object.freeze([
  'safari-entry.js','safari-background.js','safari-transport.js','safari-policy.js','safari-documents.js','safari-capture.js',
- 'capture.js','safari-control.js','safari-control-background.js','safari-page-guard.js',
+ 'restored-values.js','restored-view.js','capture.js','safari-control.js','safari-control-background.js','safari-page-guard.js',
  'detection-runtime.js','detection.js','detection-factory.js','broker.js','policy.js','model-access.js','model-rules.js','adapters.js',
  'safari-popup.html','safari-popup.js','safari-popup-status.js','popup.css','brand.css','appearance.js',
  'blocked.html','blocked.js','milvago-symbol-256.png','milvago-logo-horizontal-inverse.svg','milvago-logo-horizontal-mono-black.svg','Inter-latin.woff2','Inter-OFL.txt',
@@ -41,7 +41,7 @@ export function safariManifest(base,options){
   browser_specific_settings:{safari:{strict_min_version:version(options.minimumSafariVersion,true)}},
   browser_action:{default_popup:'safari-popup.html',default_title:base.name,default_icon:'milvago-symbol-256.png'},
   icons:{256:'milvago-symbol-256.png'},
-  content_scripts:[{matches,js:['adapters.js','capture.js','safari-control.js','safari-capture.js'],run_at:'document_start',all_frames:false}],
+  content_scripts:[{matches,js:['adapters.js','restored-view.js','capture.js','safari-control.js','safari-capture.js'],run_at:'document_start',all_frames:false}],
   web_accessible_resources:['blocked.html','milvago-logo-horizontal-inverse.svg','milvago-logo-horizontal-mono-black.svg','Inter-latin.woff2'],
   content_security_policy:"default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'",
  };

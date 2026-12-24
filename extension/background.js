@@ -3,6 +3,7 @@ import {detectionRuntime} from './detection-runtime.js';
 import {trustedProvider,networkRules,validPolicy,browserLease,eventForPolicy,detectTool} from './policy.js';
 import {apiHosts,hostOf,networkPlatform,ownedPlatform,requestDecision,requestModel,modelDecision,contentControl,ruleFor,exactTextDigest,textDigest,lineParts,PART_LINES,bytesDigest,promptShaped} from './model-access.js';
 import {wireFacts,headerModel,headerModelScope,headerModelProvider,sessionBeacon,beaconHeaders} from './detection.js';
+import {restoredValues} from './restored-values.js';
 import {modelObservation,keptWhenSealed,blockedTab} from './model-rules.js';
 const api=globalThis.browser||chrome,host='app.milvago.browser';
 const tool=detectTool(globalThis.navigator);
@@ -59,6 +60,8 @@ const decisions=new Map(),reported=new Set();
 // its text, never the text (`textDigest`).
 // A picked file lives as long as a paste: a provider may send it inline with the message, minutes later.
 const APPROVAL_MS=10000,FILE_APPROVAL_MS=30*60*1000,PASTE_APPROVAL_MS=30*60*1000,REVIEW_MS=10*60*1000,APPROVALS_PER_TAB=32,APPROVAL_TABS=64;
+// An older agent refuses the question: asked only once this one said it answers it.
+const restored=restoredValues(api);let restoring_values=false;
 const LIFETIME={send:APPROVAL_MS,file:FILE_APPROVAL_MS,paste:PASTE_APPROVAL_MS};
 const approvals=new Map(),approved=new Map(),policyBindings=new WeakMap();
 const bindingFor=active=>active&&policyBindings.get(active);
@@ -612,7 +615,7 @@ async function updatePolicy(run){
  // Bind custody to the authenticated installation and the entire enforcement
  // configuration. Numeric revisions alone can coincide across installations.
  policyBindings.set(leased,exactTextDigest(JSON.stringify([guardedAnswer.authority,answer.policy.version,answer.policy.revision,answer.policy.config])));
- policy=leased;transientFailures=0;
+ policy=leased;transientFailures=0;restoring_values=!guardedAnswer.legacy&&guardedAnswer.reply.restoration===true;void restored.sweep(policy);
  // Every approval was inspected under the revision it names: none survives a new one.
  if(previousPolicy&&!samePolicyIdentity(previousPolicy,policy)){approvals.clear();pendingConfirmations.clear();confirmedReceipts.clear();persist();}
  await within(detection.refresh(),CATALOG_MS).catch(()=>{});live();
@@ -698,7 +701,7 @@ async function inspectMessage(message,sender,provider,active){
     }
     // DOM inspection cannot authorize a model. Under restrictions, network control
     // remains the authority; the native result keeps other content controls active.
-    const modelCheck=modelObservation===true&&message.check_model===true;const fields={text:message.text,provider,upload:message.upload,tool,...(message.observation===true?{observation:true}:{}),...(modelCheck?{platform_id:globalThis.MilvagoAdapters.resolve(sender.url).id,check_model:true,...(typeof message.model==='string'?{model:message.model}:{})}:{})};const legacy={op:'inspect',text:message.text,provider,tool,upload:message.upload,...(modelCheck?{platform_id:globalThis.MilvagoAdapters.resolve(sender.url).id,check_model:true,...(typeof message.model==='string'?{model:message.model}:{})}:{})};const response=await guarded('browser_inspect',fields,legacy);adopt(response);if(!policyUnchanged(active)){throw new Error('inspection policy changed');}if(message.observation!==true){rememberPendingConfirmation(response.reply,sender);}return response.reply;
+    const modelCheck=modelObservation===true&&message.check_model===true;const restoration=restoring_values&&message.observation!==true?await restored.request(message,sender,active):undefined;const fields={text:message.text,provider,upload:message.upload,tool,...(message.observation===true?{observation:true}:{}),...(restoration?{restoration}:{}),...(modelCheck?{platform_id:globalThis.MilvagoAdapters.resolve(sender.url).id,check_model:true,...(typeof message.model==='string'?{model:message.model}:{})}:{})};const legacy={op:'inspect',text:message.text,provider,tool,upload:message.upload,...(modelCheck?{platform_id:globalThis.MilvagoAdapters.resolve(sender.url).id,check_model:true,...(typeof message.model==='string'?{model:message.model}:{})}:{})};const response=await guarded('browser_inspect',fields,legacy);adopt(response);await restored.absorb(response.reply,message,sender,active);if(!policyUnchanged(active)){throw new Error('inspection policy changed');}if(message.observation!==true){rememberPendingConfirmation(response.reply,sender);}return response.reply;
 }
 // A paste is inspected before the page receives it. Longer than one inspection, it is cut into pieces
 // the agent accepts (32 KiB each): at line breaks, and a line longer than one piece after a blank, or
@@ -729,8 +732,8 @@ function pieces(text){
 }
 // A stretch boundary that never splits a surrogate pair.
 const low=(text,at)=>at>0&&at<text.length&&/[\uDC00-\uDFFF]/.test(text[at]);
-async function inspectPiece(text,sender,provider,active,state){
- const answer=await inspectMessage({text,upload:false},sender,provider,active);
+async function inspectPiece(text,sender,provider,active,state,restoration){
+ const answer=await inspectMessage({type:'paste',text,upload:false,restoration},sender,provider,active);
  if(!answer?.ok||!['observe','review','block','redirect'].includes(answer.action)||typeof answer.text!=='string'){return {stop:{ok:false,...(typeof answer?.reason==='string'?{reason:answer.reason}:{})}};}
  if(['block','redirect'].includes(answer.action)){return {stop:answer};}
  if(answer.action==='review'){state.action='review';}
@@ -743,12 +746,12 @@ async function pasteMessage(message,sender,provider,active){
  if(typeof message.text!=='string'||utf8(message.text)>PASTE_LIMIT){return refused;}
  if(active.version>=4&&active.config.dlp_control?.enabled===true&&utf8(message.text)>PIECE){return refused;}
  const parts=pieces(message.text.replaceAll(/\r\n?/g,'\n')),state={action:'observe',labels:new Set(),receipts:new Set(),reasons:new Set()},outputs=[];
- for(const part of parts){const read=await inspectPiece(part.text,sender,provider,active,state);if(read.stop){return read.stop;}outputs.push(read.text);}
+ for(const part of parts){const read=await inspectPiece(part.text,sender,provider,active,state,message.restoration);if(read.stop){return read.stop;}outputs.push(read.text);}
  let text=outputs[0];
  for(let i=1;i<outputs.length;i++){
   let from=Math.max(0,text.length-SEAM),to=Math.min(outputs[i].length,SEAM);
   if(low(text,from)){from--;}if(low(outputs[i],to)){to++;}
-  const read=await inspectPiece(text.slice(from)+parts[i].sep+outputs[i].slice(0,to),sender,provider,active,state);if(read.stop){return read.stop;}
+  const read=await inspectPiece(text.slice(from)+parts[i].sep+outputs[i].slice(0,to),sender,provider,active,state,message.restoration);if(read.stop){return read.stop;}
   text=text.slice(0,from)+read.text+outputs[i].slice(to);
  }
  if(!policyUnchanged(active)){return {ok:false};}
@@ -819,6 +822,7 @@ async function submitMessage(message,sender,provider,active){
     // The text files of a validated selection, by name and size: the provider declares them so when it uploads them.
     if(message.upload){for(const file of message.files||[]){if(!approve(sender,platform,{name:file.name,size:file.size},'file',active)){return {ok:false};}}}
    }
+   await restored.commit(message,sender,active);
    return {ok:true,authority:result.authority,mode,remaining_ms:mode==='grace'?Math.floor(remaining()):0,action:reply.action,text:reply.text,durable:reply.durable,recording_required:reply.recording_required,delivery_id:reply.delivery_id};
    }finally{if(recording){detection.releaseSubmit(delivery_id);}}
 }
@@ -848,6 +852,7 @@ api.runtime.onMessage.addListener((message,sender,respond)=>{
   if(message?.type==='dlp-cancelled'&&globalThis.MilvagoAdapters.RECEIPT_ID.test(message.receipt||'')){pendingConfirmations.delete(message.receipt);confirmedReceipts.delete(message.receipt);return (await guarded('browser_cancelled',{tool,delivery_id:message.receipt},null)).reply;}
   if(message?.type==='submit'){return submitMessage(message,sender,provider,active);}
   if(message?.type==='paste'){return pasteMessage(message,sender,provider,active);}
+  if(message?.type==='restored'){return {ok:true,values:await restored.values(message,sender,active)};}
   if(message?.type==='paste-confirm'){return confirmPaste(message,sender);}
   if(message?.type==='event'){return eventMessage(message,sender,active);}
   return {ok:false};

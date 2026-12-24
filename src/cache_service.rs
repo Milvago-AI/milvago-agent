@@ -627,13 +627,13 @@ impl Authority {
                 let r = response.as_ref().ok_or("agent unavailable")?;
                 Ok((
                     mode,
-                    json!({"ok":true,"policy":r["policy"],"online":r["online"]}),
+                    json!({"ok":true,"policy":r["policy"],"online":r["online"],"restoration":true}),
                 ))
             }
             "browser_policy" => {
                 Ok((
                     mode,
-                    json!({"ok":true,"policy":crate::native::browser_policy(&policy),"online":false}),
+                    json!({"ok":true,"policy":crate::native::browser_policy(&policy),"online":false,"restoration":true}),
                 ))
             }
             // Common policy/clock/revocation checks and queue maintenance above

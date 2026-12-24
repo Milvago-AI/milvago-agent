@@ -128,7 +128,7 @@ fn prepare(data:&[u8],uid:u32,user:Option<String>)->crate::Result<Value>{
         "event_complete"=>&["op","tool","delivery_id","completion","caller","browser_authority"],
         "detector_health"=>&["op","tool","batch","caller","browser_authority"],
         // Page control: the decisions are the managed browsers' own, the enforcement is not.
-        "safari_inspect" if cfg!(feature="safari-page-control")=>&["op","tool","caller","browser_authority","provider","text","upload","observation"],
+        "safari_inspect" if cfg!(feature="safari-page-control")=>&["op","tool","caller","browser_authority","provider","text","upload","observation","restoration"],
         "safari_submit" if cfg!(feature="safari-page-control")=>&["op","tool","caller","browser_authority","provider","text","upload","event","delivery_id","approval_id"],
         "safari_confirm"|"safari_cancelled" if cfg!(feature="safari-page-control")=>&["op","tool","caller","browser_authority","delivery_id"],
         // Safari cannot claim request custody from an unsupported BlockingResponse
