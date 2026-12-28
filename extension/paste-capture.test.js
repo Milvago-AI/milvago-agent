@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {webcrypto,createHash} from 'node:crypto';
 import {JSDOM} from 'jsdom';
-import fileListUtils from 'jsdom/lib/generated/idl/utils.js';
+import fileListUtils from 'jsdom/lib/generated/idl/webidl2js-api.js';
 import './adapters.js';
 import './capture.js';
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));

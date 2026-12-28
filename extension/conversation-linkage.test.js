@@ -9,7 +9,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
-import fileListUtils from 'jsdom/lib/generated/idl/utils.js';
+import fileListUtils from 'jsdom/lib/generated/idl/webidl2js-api.js';
 import { webcrypto } from 'node:crypto';
 // The content script reads its API namespace once, at load.
 globalThis.chrome = { storage: { local: { async get() { return {}; }, async set() {} } } };

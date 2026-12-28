@@ -3,7 +3,7 @@ import {webcrypto} from 'node:crypto';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {JSDOM} from 'jsdom';
-import fileListUtils from 'jsdom/lib/generated/idl/utils.js';
+import fileListUtils from 'jsdom/lib/generated/idl/webidl2js-api.js';
 import './adapters.js';
 import './capture.js';
 import {eventForPolicy,networkRules,providers} from './policy.js';
