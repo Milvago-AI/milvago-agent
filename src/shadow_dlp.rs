@@ -80,7 +80,8 @@ pub fn enqueue_native(state: &mut crate::State,tool:&str,inspection:&milvago_bro
     if !journal(&policy)||!trace.valid()||policy.config["dlp_fingerprint"]!=trace.fingerprint {return Err("DLP journal refused".into());}
     let provider=super::cli_provider(tool).ok_or("unsupported native DLP tool")?;
     let retained=policy.config["collection"]["enabled"]==true&&policy.config["collection"]["store_content"]==true;
-    let mut event:ShadowEvent=serde_json::from_value(json!({"id":uuid::Uuid::new_v4(),"occurred_at":milvago_browser_agent::Timestamp::now(),"kind":"prompt","provider":provider,"source":"native","tool":tool,"action":if inspection.action=="block"{"blocked"}else{"observed"},"characters":characters,"labels":inspection.labels,"policy_revision":policy.revision}))?;
+    let occurred_at=milvago_browser_agent::Timestamp::now();
+    let mut event:ShadowEvent=serde_json::from_value(json!({"id":crate::fact_id(occurred_at),"occurred_at":occurred_at,"kind":"prompt","provider":provider,"source":"native","tool":tool,"action":if inspection.action=="block"{"blocked"}else{"observed"},"characters":characters,"labels":inspection.labels,"policy_revision":policy.revision}))?;
     event.dlp=Some(trace);
     if retained{event.prompt=Some(inspection.text.clone());}
     let size=super::fit_event(&mut event)?;crate::config::current().queue.check(state,1,size)?;

@@ -117,7 +117,7 @@ export function detectionRuntime(api,bridge,tool,getPolicy,waitPolicy=async()=>g
   const time=new Date(at).toISOString();if(!health.start){health.start=time;health.authority=authority;health.revision=observedRevision;health.state=observedState;}health.end=time;
  }
  async function count(id,key,observedRevision,observedState,authority){if(observedRevision===undefined){observedRevision=revision;}if(observedState===undefined){observedState=catalogState;}const at=Date.now();if(authority===undefined){authority=await authorityReader();}return change(()=>{noteAuthority(authority);observe(at,observedRevision,observedState,authority);if(!health.providers[id]&&Object.keys(health.providers).length>=128){throw new Error('detector health providers full');}const row=health.providers[id]||={provider:id,navigations:0,prompts_network:0,prompts_dom:0,responses_dom:0,candidates:0};row[key]=Math.min(1e6,row[key]+1);});}
- const receiptID=value=>typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-58][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+ const receiptID=value=>typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-578][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 
  function metadata(event){
   // This is the only persistent event projection in the browser. Neither content,

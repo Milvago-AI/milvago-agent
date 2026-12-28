@@ -958,6 +958,14 @@ export async function candidateSignals(details,catalog){
  const {body}=await decodeBody(details);if(!body||Array.isArray(body)||typeof body!=='object'){return [];}
  const keys=catalog?.heuristics?.keys||['messages','prompt','model','input'];return keys.filter(k=>Object.hasOwn(body,k)).length>=2?['json_keys']:[];
 }
+// A capture's identity starts with its date (UUIDv7). It is created once, before the entry is stored,
+// and a retry reuses it. A clock no UUID can carry gives an undated one: the capture is never lost.
+export function newDeliveryIdentity(now){
+ const id=crypto.randomUUID();
+ if(!Number.isSafeInteger(now)||now<0||now>0xffffffffffff){return id;}
+ const date=now.toString(16).padStart(12,'0');
+ return `${date.slice(0,8)}-${date.slice(8)}-7${id.slice(15)}`;
+}
 // Content fingerprints exist only in memory. Durable entries contain metadata
 // and a stable delivery identity, so a lost receipt can be retried unchanged.
 export class Fusion {
@@ -993,7 +1001,7 @@ export class Fusion {
  }
  async addPending({event,identity,digest,source,immediate,authority,deliveryId,now}){
   if(this.pending.length>=128){throw new Error('Pending detection queue full');}
-  const entry={id:deliveryId||crypto.randomUUID(),event:structuredClone(event),authority,identity,digest,source,at:now,attempted:false};
+  const entry={id:deliveryId||newDeliveryIdentity(now),event:structuredClone(event),authority,identity,digest,source,at:now,attempted:false};
   await this.commit([...this.pending,entry]);
   if(immediate){await this.deliver(entry);}
   return entry.id;
@@ -1002,7 +1010,7 @@ export class Fusion {
   if(immediate===undefined){immediate=false;}
   if(authority===undefined){authority=null;}
   return this.run(async()=>{
-   if(deliveryId!==undefined&&!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-58][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(deliveryId)){throw new Error('Invalid capture delivery identity');}
+   if(deliveryId!==undefined&&!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-578][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(deliveryId)){throw new Error('Invalid capture delivery identity');}
    const existing=deliveryId&&this.pending.find(p=>p.id===deliveryId);
    if(existing){return this.deliverExisting(existing,event,identity,source,immediate,authority);}
    const now=this.clock();
@@ -1013,7 +1021,7 @@ export class Fusion {
  }
  prepare(event,identity,authority=null){return this.run(async()=>{
   if(this.pending.length>=128){throw new Error('Pending detection queue full');}
-  const entry={id:crypto.randomUUID(),event:structuredClone(event),authority,identity,digest:null,source:'dom',at:this.clock(),attempted:true,submission:true};
+  const now=this.clock(),entry={id:newDeliveryIdentity(now),event:structuredClone(event),authority,identity,digest:null,source:'dom',at:now,attempted:true,submission:true};
   await this.commit([...this.pending,entry]);this.inflight.add(entry.id);return entry.id;
  });}
  acknowledge(id){return this.run(async()=>{await this.commit(this.pending.filter(p=>p.id!==id));this.inflight.delete(id);});}
@@ -1025,7 +1033,7 @@ export class Fusion {
   for(const id of this.inflight){if(!identities.has(id)){this.inflight.delete(id);}}
  });}
  resume(event,identity,id,authority=null){return this.run(async()=>{
-  if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-58][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)){throw new Error('Invalid delivery receipt');}
+  if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-578][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)){throw new Error('Invalid delivery receipt');}
   let entry=this.pending.find(p=>p.id===id);if(entry&&entry.authority!==authority){throw new Error('Pending receipt authority changed');}
   if(!entry){if(this.pending.length>=128){throw new Error('Pending detection queue full');}entry={id,event:structuredClone(event),authority,identity,digest:null,source:'network',at:this.clock(),attempted:true};await this.commit([...this.pending,entry]);}
   if(this.inflight.has(id)){throw new Error('Submission still in flight');}

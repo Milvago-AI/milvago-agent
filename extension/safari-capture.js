@@ -4,7 +4,7 @@
  const USER='[data-message-author-role="user"],[data-message-role="user"],[data-testid="user-message"]';
  const MAX_TEXT=32768,MAX_TURNS=8,MAX_NODES=16,MAX_JOBS=8,TURN_MS=30000,RESPONSE_MS=210000;
  const transcriptUUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
- const uuid=value=>typeof value==='string'&&value.length===36&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-58][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+ const uuid=value=>typeof value==='string'&&value.length===36&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-578][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
  function start(document,location,send){
   const win=document.defaultView,A=()=>globalThis.MilvagoAdapters,encoder=new TextEncoder();
   if(!win||!A()?.resolve(location.href)){return null;}

@@ -1,5 +1,5 @@
 const LIMIT_MS=8000,FRAME_LIMIT=128*1024,MAX_ACTIVE=8;
-const AUTHORITY=/^[0-9a-f]{64}$/,UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-58][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const AUTHORITY=/^[0-9a-f]{64}$/,UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-578][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const validAuthority=value=>typeof value==='string'&&value.length===64&&AUTHORITY.test(value);
 const validUUID=value=>typeof value==='string'&&value.length===36&&UUID.test(value);
 let active=0;

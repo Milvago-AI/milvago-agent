@@ -2002,3 +2002,76 @@ fn managed_browser_block_is_attributed_only_after_commit() -> crate::Result<()> 
     }
     Ok(())
 }
+
+fn dated_token(age: Duration) -> uuid::Uuid {
+    crate::fact_id(Timestamp::now() - age)
+}
+
+#[test]
+fn a_dated_delivery_names_its_fact_only_for_a_server_that_announced_it() {
+    let (journal, _, fixture, _) = prepared();
+    let old = shadow::cached(&fixture).unwrap();
+    let mut new = old.clone();
+    new.config["ingestion"] = json!({"delivery_intent":1,"fact_identity":2});
+    let token = dated_token(Duration::seconds(2));
+    let parsed = broker::parse(&event_for_principal("S-1-5-21-101", token, 1)).unwrap();
+    let mut queue = broker::Queue::default();
+    let id = queue.admit(&journal, &new, &parsed).unwrap();
+    let event = &queue.pending[0].event;
+    assert_eq!((event.delivery_intent, event.delivery_format), (Some(token), Some(2)));
+    assert_eq!(id.as_bytes()[..6], token.as_bytes()[..6]);
+    assert_eq!(id.get_version_num(), 8);
+    // The same delivery keeps its identity, even once its receipt is gone.
+    assert_eq!(queue.admit(&journal, &new, &parsed).unwrap(), id);
+    assert_eq!(broker::Queue::default().admit(&journal, &new, &parsed).unwrap(), id);
+    // Another account cannot take it.
+    let other = broker::parse(&event_for_principal("S-1-5-21-202", token, 1)).unwrap();
+    assert_ne!(queue.admit(&journal, &new, &other).unwrap(), id);
+    // The completion repeats the token. The browser cannot supply one.
+    let named = broker::parse(&completion_request(token, json!({"model":"m"}), "S-1-5-21-101")).unwrap();
+    let mut completion = shadow::ShadowCompletion::parse_for(uuid::Uuid::nil(), &json!({"model":"m"})).unwrap();
+    queue.bind_completion(&journal, &named, id, &mut completion).unwrap();
+    assert_eq!((completion.id, completion.delivery_intent, completion.delivery_format), (id, Some(token), Some(2)));
+    shadow::ShadowCompletion::parse(&serde_json::to_value(&completion).unwrap()).unwrap();
+    for forged in [json!({"model":"m","delivery_intent":token}), json!({"model":"m","delivery_format":2})] {
+        assert!(shadow::ShadowCompletion::parse_for(id, &forged).is_err());
+    }
+    // An older server, an undated token, or a date the server would refuse: undated identity, nothing lost.
+    for (policy, token) in [(&old, token), (&new, uuid::Uuid::new_v4()),
+        (&new, dated_token(Duration::minutes(-10))), (&new, dated_token(Duration::days(400)))] {
+        let parsed = broker::parse(&event_for_principal("S-1-5-21-101", token, 1)).unwrap();
+        let mut queue = broker::Queue::default();
+        let id = queue.admit(&journal, policy, &parsed).unwrap();
+        let event = &queue.pending[0].event;
+        assert_eq!((event.delivery_intent, event.delivery_format), (None, None));
+        assert_ne!(id.as_bytes()[..6], token.as_bytes()[..6]);
+        let mut completion = shadow::ShadowCompletion::parse_for(id, &json!({"model":"m"})).unwrap();
+        queue.bind_completion(&journal, &parsed, id, &mut completion).unwrap();
+        assert!(completion.delivery_intent.is_none());
+    }
+    for field in ["delivery_intent", "delivery_format"] {
+        let mut forged = parsed.clone();
+        forged.request.event.as_mut().unwrap()[field] = json!(token);
+        assert!(broker::Queue::default().admit(&journal, &new, &forged).is_err());
+    }
+}
+
+#[test]
+fn a_fact_sent_twice_by_the_service_is_acknowledged_and_kept_once() {
+    let (journal, _, fixture, _) = prepared();
+    let mut policy = shadow::cached(&fixture).unwrap();
+    policy.config["ingestion"] = json!({"fact_identity":2});
+    let mut state = fixture;
+    let mut queue = broker::Queue::default();
+    let token = dated_token(Duration::seconds(1));
+    queue.admit(&journal, &policy, &broker::parse(&event_request(token, 3)).unwrap()).unwrap();
+    let event = queue.pending[0].event.clone();
+    let installation = uuid::Uuid::new_v4().to_string();
+    for sequence in [1, 2] {
+        let request = json!({"caller":{"system":true},"installation":installation,"sequence":sequence,"event":event});
+        assert_eq!(broker::receive(&mut state, &request).0.unwrap()["durable"], true);
+        assert_eq!(state.shadow_queue.len(), 1, "sequence {sequence}");
+    }
+    assert_eq!(state.shadow_queue[0].delivery_intent, Some(token));
+    assert_eq!(state.shadow_queue[0].delivery_format, Some(2));
+}

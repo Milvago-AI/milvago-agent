@@ -845,6 +845,14 @@ pub fn cached_policy(state: &State) -> Result<Policy> {
         Timestamp::now(),
     )
 }
+/// A fact's identity starts with its date, so the server's registry grows in order.
+/// Created once, before the fact is stored: a retry sends the stored identity.
+pub(crate) fn fact_id(at: Timestamp) -> Uuid {
+    // The UUID carries 48 bits of milliseconds; a clock set before 1970 has no such form.
+    u64::try_from(at.timestamp_millis()).ok().filter(|millis| *millis < 1 << 48).map_or_else(Uuid::new_v4, |millis| {
+        Uuid::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, millis / 1000, (millis % 1000) as u32 * 1_000_000))
+    })
+}
 pub fn enqueue(state: &mut State, provider: &str, characters: u32) -> Result<Uuid> {
     if !domain_ok(provider) || characters > 1_000_000 {
         return Err("invalid browser event".into());
@@ -858,10 +866,11 @@ pub fn enqueue(state: &mut State, provider: &str, characters: u32) -> Result<Uui
     } else {
         "observed"
     };
-    let id = Uuid::new_v4();
+    let occurred_at = Timestamp::now();
+    let id = fact_id(occurred_at);
     let event = Event {
         id,
-        occurred_at: Timestamp::now(),
+        occurred_at,
         provider: provider.to_string(),
         action: action.to_string(),
         source: "browser".to_string(),
