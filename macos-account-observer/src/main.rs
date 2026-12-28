@@ -1,10 +1,35 @@
 //! Qualification tool only. No account, password or installation mutation.
+// The creation half of the shared account file is deliberately unused here.
+#![allow(dead_code)]
 use std::io::Read;
 use serde::Deserialize;
 use serde_json::{Value,json};
 mod extension_update{
     #[cfg(feature="commercial")]pub const EDITION:&str="commercial";
     #[cfg(not(feature="commercial"))]pub const EDITION:&str="community";
+}
+type Result<T,E=Box<dyn std::error::Error+Send+Sync>>=std::result::Result<T,E>;
+// The shared file also holds the installer's account creation. These stand-ins
+// let it compile here; nothing in this tool calls the creation path.
+#[derive(Clone,Copy,PartialEq,Eq)]
+struct Account{uid:u32,gid:u32,user_record:uuid::Uuid,group_record:uuid::Uuid}
+impl Account{
+    fn installed(_uid:u32)->Result<Self>{Err("observation only".into())}
+    fn validate(self)->Result<()>{
+        if self.uid==0||self.gid==0||self.uid>i32::MAX as u32||self.gid>i32::MAX as u32
+            ||self.user_record.is_nil()||self.user_record==uuid::Uuid::max()||self.group_record.is_nil()||self.group_record==uuid::Uuid::max()
+            ||self.user_record==self.group_record{return Err("invalid account".into());}Ok(())
+    }
+}
+mod account_create{
+    use super::{Account,Result};
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    pub(super) enum Presence{Empty,Group,Complete}
+    pub(super) trait Backend{
+        fn inspect(&mut self,account:Account)->Result<Presence>;
+        fn create_group(&mut self,account:Account)->Result<()>;
+        fn create_user(&mut self,account:Account)->Result<()>;
+    }
 }
 #[path="../../src/proxy/install_macos_account.rs"]
 mod account;
