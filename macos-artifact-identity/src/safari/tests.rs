@@ -93,7 +93,7 @@ impl Drop for DeltaFixture{fn drop(&mut self){std::fs::remove_dir_all(&self.root
 }
 #[test]fn safari_delta_refuses_cross_aliases_missing_fds_and_changed_expected_parts(){
     let mut f=DeltaFixture::new(ARM);assert!(f.compare());let(a,b)=f.descriptors();
-    for i in 0..2+SAFARI_RESOURCE_COUNT{let mut alias=b;alias[i]=a[i];assert!(!f.compare_fds(&a,&alias));let mut missing=a;missing[i]=-1;assert!(!f.compare_fds(&missing,&b));}
+    for i in 0..2+SAFARI_RESOURCE_COUNT{let mut alias=b;alias[i]=a[i];assert!(!f.compare_fds(&a,&alias));let mut missing=a;missing[i] = -1;assert!(!f.compare_fds(&missing,&b));}
     let original=f.before.clone();for i in 0..1+SAFARI_RESOURCE_COUNT{let target=if i==0{&mut f.before.info}else{&mut f.before.resources[i-1]};*target=part(target.bytes(),46);assert!(!f.compare());f.before=original.clone();}
     let original=f.after.clone();for which in 0..3{f.after=original.clone();match which{0=>f.after.safari.profile=4,1=>f.after.safari.count=2,_=>f.after.safari.cpus[0]=0};assert!(!f.compare());}f.after=original;assert!(f.compare());
     f.output[1+SAFARI_RESOURCE_COUNT].set_len(99).unwrap();assert!(!f.compare());
