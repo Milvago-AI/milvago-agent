@@ -463,7 +463,8 @@ pub mod macos {
         let identity = state.managed_browser.as_ref().ok_or("missing browser identity")?;
         if identity.receipts.len() > MAX_EVENTS { return Err("invalid receipt ring".into()); }
         let item = identity.receipts.iter().find(|row| row.key == key);
-        if item.is_some_and(|row| row.principal != parsed.principal || row.id != stable_id(key)) {
+        if item.is_some_and(|row| row.principal != parsed.principal
+            || (row.id != stable_id(key) && fact_intent(key, parsed, row.id).is_none())) {
             return Err("browser receipt mismatch".into());
         }
         Ok(item)
@@ -489,10 +490,6 @@ pub mod macos {
             if old.hash != hash { return Err("delivery reused with different content".into()); }
             return Ok((old.id, false));
         }
-        let id = stable_id(&key);
-        if state.shadow_queue.iter().any(|e| e.id == id) {
-            return Err("delivery already queued without receipt".into());
-        }
         let catalog = state.detection.revision;
         let mut event = match trace {
             Some(trace) => crate::shadow::dlp_transport::event(policy, catalog, input, trace)?,
@@ -502,7 +499,11 @@ pub mod macos {
             || event.catalog_revision.is_some_and(|r| r > catalog) {
             return Err("browser event provenance mismatch".into());
         }
-        event.id = id;
+        name_fact(&mut event, &key, parsed, policy);
+        let id = event.id;
+        if state.shadow_queue.iter().any(|e| e.id == id) {
+            return Err("delivery already queued without receipt".into());
+        }
         event.user = Some(parsed.user.clone());
         let size = crate::shadow::fit_event(&mut event)?;
         crate::shadow::discard_under_policy(state, Some(policy));
@@ -846,7 +847,8 @@ pub mod macos {
                 let Some(row) = receipt(state, &key, parsed)? else {
                     return Ok((json!({"ok":true,"applied":false}), false));
                 };
-                let completion = ShadowCompletion::parse_for(row.id, fields)?;
+                let mut completion = ShadowCompletion::parse_for(row.id, fields)?;
+                completion.bind(fact_intent(&key, parsed, row.id));
                 crate::shadow::discard_under_policy(state, Some(policy));
                 let applied = crate::shadow::complete(state, completion)?;
                 Ok((json!({"ok":true,"applied":applied}), applied))
@@ -1072,6 +1074,31 @@ fn stable_id(key: &str) -> uuid::Uuid {
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     uuid::Uuid::from_bytes(bytes)
 }
+/// The identity of a delivery whose token carries a date, with that token. The date comes
+/// first; the rest still binds the installation and the account, as in `stable_id`.
+fn dated_id(key: &str, parsed: &Parsed) -> Option<(uuid::Uuid, uuid::Uuid)> {
+    let intent = uuid::Uuid::parse_str(parsed.request.delivery_id.as_deref()?).ok()
+        .filter(|id| id.get_version_num() == 7 && id.get_variant() == uuid::Variant::RFC4122)?;
+    let mut bytes = *stable_id(key).as_bytes();
+    bytes[..6].copy_from_slice(&intent.as_bytes()[..6]);
+    Some((uuid::Uuid::from_bytes(bytes), intent))
+}
+/// Names a fact after its delivery. A server that does not announce dated identities, or
+/// would refuse this date (the clock was corrected since), still gets the undated one.
+fn name_fact(event: &mut ShadowEvent, key: &str, parsed: &Parsed, policy: &ShadowPolicy) {
+    let dated = dated_id(key, parsed).filter(|(_, intent)| {
+        let millis = (intent.as_u128() >> 80) as i64;
+        let age = event.occurred_at.timestamp_millis() - millis;
+        policy.config["ingestion"]["fact_identity"] == 2 && (-60_000..=365 * 86_400_000).contains(&age)
+    });
+    event.id = dated.map_or_else(|| stable_id(key), |(id, _)| id);
+    event.delivery_intent = dated.map(|(_, intent)| intent);
+    event.delivery_format = dated.map(|_| 2);
+}
+/// The token a completion must repeat, when the fact it names has a dated identity.
+fn fact_intent(key: &str, parsed: &Parsed, id: uuid::Uuid) -> Option<uuid::Uuid> {
+    dated_id(key, parsed).filter(|(dated, _)| *dated == id).map(|(_, intent)| intent)
+}
 fn delivery_key(journal: &Journal, parsed: &Parsed) -> Result<String> {
     Ok(cache::hash(&serde_json::to_vec(&json!([
         journal.pin.installation,
@@ -1115,6 +1142,12 @@ impl Queue {
         self.validate()?;
         let key = delivery_key(journal, parsed)?;
         Ok(self.receipts.iter().find(|r| r.key == key).map(|r| r.id))
+    }
+    /// Names the fact a completion is about, once `completed` found it.
+    pub(crate) fn bind_completion(&self, journal: &Journal, parsed: &Parsed, id: uuid::Uuid, completion: &mut ShadowCompletion) -> Result<()> {
+        completion.id = id;
+        completion.bind(fact_intent(&delivery_key(journal, parsed)?, parsed, id));
+        Ok(())
     }
     /// Complete an event still awaiting delivery, where it stands. Nothing extra
     /// travels, and an outage does not lose what the request said.
@@ -1200,7 +1233,7 @@ impl Queue {
             .as_ref()
             .ok_or("browser event absent")?;
         let event = crate::shadow::browser_event(policy, journal.catalog_revision, input.clone())?;
-        self.admit_event(journal, parsed, input, event)
+        self.admit_event(journal, policy, parsed, input, event)
     }
     /// Admit only an event prepared by the privileged main agent. Browser input
     /// remains the receipt/deduplication payload; the prepared value is a separate
@@ -1208,6 +1241,7 @@ impl Queue {
     pub fn admit_prepared(
         &mut self,
         journal: &Journal,
+        policy: &ShadowPolicy,
         parsed: &Parsed,
         event: ShadowEvent,
     ) -> Result<uuid::Uuid> {
@@ -1223,11 +1257,12 @@ impl Queue {
         {
             return Err("prepared browser event invalid".into());
         }
-        self.admit_event(journal, parsed, input, event)
+        self.admit_event(journal, policy, parsed, input, event)
     }
     fn admit_event(
         &mut self,
         journal: &Journal,
+        policy: &ShadowPolicy,
         parsed: &Parsed,
         input: &Value,
         mut event: ShadowEvent,
@@ -1251,7 +1286,7 @@ impl Queue {
             return Err("browser queue full".into());
         }
         event.user = Some(parsed.user.clone());
-        event.id = stable_id(&key);
+        name_fact(&mut event, &key, parsed, policy);
         let id = event.id;
         let sequence = self
             .sequence
@@ -1441,6 +1476,11 @@ fn receive_health(state: &mut crate::State, request: &Value, batch: &Value,
 /// Queues one event the current policy still collects.
 fn queue_event(state: &mut crate::State, policy: &ShadowPolicy, event: &mut ShadowEvent, owner: String, changed: &mut bool) -> Result<()> {
     let id = event.id;
+    // A delivery sent again after its receipt was forgotten. The first fact stays; refusing
+    // the second forever would wedge the head of the machine-wide SYSTEM queue.
+    if state.shadow_queue.iter().any(|queued| queued.id == id) {
+        return Ok(());
+    }
     let occurred = event.occurred_at;
     let user = event.user.clone();
     let revision = event.policy_revision;
@@ -1462,7 +1502,7 @@ fn queue_event(state: &mut crate::State, policy: &ShadowPolicy, event: &mut Shad
     }
     let mut input = serde_json::to_value(&*event)?;
     let obj = input.as_object_mut().ok_or("invalid broker event")?;
-    for key in ["id", "occurred_at", "user", "dlp"] {
+    for key in ["id", "occurred_at", "user", "dlp", "delivery_intent", "delivery_format"] {
         obj.remove(key);
     }
     *changed = true;
@@ -1478,9 +1518,6 @@ fn queue_event(state: &mut crate::State, policy: &ShadowPolicy, event: &mut Shad
     prepared.dlp=event.dlp.clone();
     let size=crate::shadow::fit_event(&mut prepared)?;
     crate::config::current().queue.check(state,1,size)?;
-    if state.shadow_queue.iter().any(|queued| queued.id == id) {
-        return Err("browser queue identity collision".into());
-    }
     let generated=prepared.id;
     state.shadow_queue.push(prepared);
     let received = state
@@ -1489,6 +1526,8 @@ fn queue_event(state: &mut crate::State, policy: &ShadowPolicy, event: &mut Shad
         .find(|e| e.id == generated)
         .ok_or("broker event not queued")?;
     received.id = id;
+    received.delivery_intent = event.delivery_intent;
+    received.delivery_format = event.delivery_format;
     received.occurred_at = occurred;
     received.user = user;
     received.policy_revision = revision;

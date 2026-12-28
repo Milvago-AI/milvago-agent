@@ -681,7 +681,7 @@ impl Authority {
         let Some(id) = self.stored.queue.completed(&self.stored.journal, parsed)? else {
             return Ok(json!({"ok":true,"applied":false}));
         };
-        completion.id = id;
+        self.stored.queue.bind_completion(&self.stored.journal, parsed, id, &mut completion)?;
         // An attempted handoff may already be durable remotely even when
         // its ACK was lost. Never promise enrichment or forward it early.
         if self.stored.queue.pending.iter().any(|pending|pending.event.id==id&&(pending.principal.is_empty()||pending.transfer_started)) {
@@ -804,15 +804,15 @@ impl Authority {
             .restrict(Some(policy), self.stored.journal.generation);
         let id = if let Some(trace) = dlp {
             let prepared=Self::prepare_local_event(policy,self.stored.journal.catalog_revision,event.clone(),Some(trace),exchange)?;
-            self.stored.queue.admit_prepared(&grant.journal,&custody,prepared)?
+            self.stored.queue.admit_prepared(&grant.journal,&grant.policy,&custody,prepared)?
         } else if let Some(response) = &grant.response {
             let prepared = self.prepare_connected_event(&custody, response, exchange)?;
-            self.stored.queue.admit_prepared(&grant.journal, &custody, prepared)?
+            self.stored.queue.admit_prepared(&grant.journal, &grant.policy, &custody, prepared)?
         } else {
             {
                 let input=custody.request.event.clone().ok_or("submission event absent")?;
                 let prepared=Self::prepare_local_event(policy,grant.journal.catalog_revision,input,None,exchange)?;
-                self.stored.queue.admit_prepared(&grant.journal,&custody,prepared)?
+                self.stored.queue.admit_prepared(&grant.journal,&grant.policy,&custody,prepared)?
             }
         };
         self.save()?;
@@ -871,7 +871,7 @@ impl Authority {
             custody.request.delivery_id=Some(uuid::Uuid::new_v4().to_string());
             custody.request.event=Some(input.clone());
             let event=Self::prepare_local_event(&grant.policy,self.stored.journal.catalog_revision,input,Some(trace),exchange)?;
-            let id=self.stored.queue.admit_prepared(&grant.journal,&custody,event)?;
+            let id=self.stored.queue.admit_prepared(&grant.journal,&grant.policy,&custody,event)?;
             self.save()?;
             reply["dlp_recorded"]=json!(true);
             reply["id"]=json!(id);
@@ -902,7 +902,7 @@ impl Authority {
         let input=json!({"source":"browser","tool":parsed.request.tool,"provider":pending.provider,"kind":"prompt","action":"observed","characters":0,"characters_known":false,"labels":pending.labels});
         let mut custody=parsed.clone();custody.request.op="browser_event".into();custody.request.event=Some(input.clone());
         let event=Self::prepare_local_event(&grant.policy,self.stored.journal.catalog_revision,input,Some(trace),exchange)?;
-        let id=self.stored.queue.admit_prepared(&grant.journal,&custody,event)?;self.save()?;
+        let id=self.stored.queue.admit_prepared(&grant.journal,&grant.policy,&custody,event)?;self.save()?;
         Ok(json!({"ok":true,"applied":true,"id":id}))
     }
     fn catalog(&self, parsed: &crate::browser_broker::Parsed, grant: &Grant,
@@ -939,12 +939,12 @@ impl Authority {
             .restrict(Some(&grant.policy), self.stored.journal.generation);
         let id = if let Some(response) = &grant.response {
             let prepared = self.prepare_connected_event(parsed, response, exchange)?;
-            self.stored.queue.admit_prepared(&grant.journal, parsed, prepared)?
+            self.stored.queue.admit_prepared(&grant.journal, &grant.policy, parsed, prepared)?
         } else {
             {
                 let input=parsed.request.event.clone().ok_or("browser event absent")?;
                 let prepared=Self::prepare_local_event(&grant.policy,grant.journal.catalog_revision,input,None,exchange)?;
-                self.stored.queue.admit_prepared(&grant.journal,parsed,prepared)?
+                self.stored.queue.admit_prepared(&grant.journal,&grant.policy,parsed,prepared)?
             }
         };
         self.save()?;

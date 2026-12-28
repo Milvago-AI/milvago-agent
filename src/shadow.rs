@@ -64,6 +64,8 @@ fn valid_queued_event(event: &ShadowEvent) -> bool {
         && event.session.as_deref().is_none_or(valid_session)
         && event.user.as_deref().is_none_or(|u| u.len() <= 128 && u.trim() == u && !u.chars().any(char::is_control))
         && event.dlp.as_ref().is_none_or(|t|t.valid())
+        && capture_valid(event.id, event.delivery_intent, event.delivery_format)
+        && (event.delivery_intent.is_none() || event.source == "browser")
         && event.policy_revision > 0
         && event.files.len() <= 20
         && (event.files.is_empty() || event.kind == "prompt")
@@ -74,6 +76,17 @@ fn valid_queued_event(event: &ShadowEvent) -> bool {
 pub const QUEUE_BYTES_LIMIT: usize = 8 * 1024 * 1024;
 const EVENT_BYTES_LIMIT: usize = 96 * 1024;
 // Count serialized bytes without allocating another plaintext copy of message bodies.
+/// A dated identity (format 2) and the browser's delivery token name one capture: the
+/// server refuses either alone, and compares both when a fact is sent again.
+fn capture_valid(id: Uuid, intent: Option<Uuid>, format: Option<u8>) -> bool {
+    match (intent, format) {
+        (None, None) => true,
+        (Some(intent), Some(2)) => id.get_version_num() == 8 && intent.get_version_num() == 7
+            && id.get_variant() == uuid::Variant::RFC4122 && intent.get_variant() == uuid::Variant::RFC4122
+            && id.as_bytes()[..6] == intent.as_bytes()[..6],
+        _ => false,
+    }
+}
 pub fn serialized_size<T: Serialize + ?Sized>(value: &T) -> Result<usize> {
     struct Counter(usize);
     impl std::io::Write for Counter {
@@ -123,6 +136,10 @@ pub struct ShadowPolicy {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_intent: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_format: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dlp: Option<dlp_transport::Trace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -879,12 +896,15 @@ pub fn enqueue_refusal(state: &mut State, tool: &str, text: &str, characters: u3
         return Err("collection is disabled".into());
     }
     service(&p, provider)?;
-    let id = Uuid::new_v4();
+    let occurred_at = Timestamp::now();
+    let id = crate::fact_id(occurred_at);
     let mut event = ShadowEvent {
+        delivery_intent: None,
+        delivery_format: None,
         dlp: None,
         id,
         kind: "prompt".into(),
-        occurred_at: Timestamp::now(),
+        occurred_at,
         provider: provider.into(),
         source: "native".into(),
         tool: tool.into(),
@@ -1023,12 +1043,13 @@ fn inspect_content(p: &ShadowPolicy, event: &mut ShadowEvent) -> Result<()> {
 pub(crate) fn browser_event(p: &ShadowPolicy, catalog_revision: u64, mut input: Value) -> Result<ShadowEvent> {
     if !p.config["collection"]["enabled"].as_bool().unwrap_or(false) { return Err("collection is disabled".into()); }
     let object = input.as_object_mut().ok_or("event must be an object")?;
-    if object.contains_key("dlp") || object.contains_key("id") || object.contains_key("occurred_at") {
+    if ["dlp", "id", "occurred_at", "delivery_intent", "delivery_format"].iter().any(|key| object.contains_key(*key)) {
         return Err("event identity is assigned locally".into());
     }
-    let id = Uuid::new_v4();
+    let occurred_at = Timestamp::now();
+    let id = crate::fact_id(occurred_at);
     object.insert("id".into(), json!(id));
-    object.insert("occurred_at".into(), json!(Timestamp::now()));
+    object.insert("occurred_at".into(), json!(occurred_at));
     object.insert("policy_revision".into(), json!(p.revision));
     let mut event: ShadowEvent = serde_json::from_value(input)?;
     // One vocabulary for acceptance and for liveness: a browser the agent reports as
@@ -1137,6 +1158,10 @@ pub struct ShadowCompletion {
     #[serde(default)]
     pub id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_intent: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_format: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
@@ -1162,11 +1187,16 @@ impl ShadowCompletion {
     /// is stamped here, never accepted from the caller.
     pub fn parse_for(id: Uuid, value: &Value) -> Result<Self> {
         let mut completion = Self::read(value)?;
-        if !completion.id.is_nil() {
+        if !completion.id.is_nil() || completion.delivery_intent.is_some() || completion.delivery_format.is_some() {
             return Err("completion identity refused".into());
         }
         completion.id = id;
         Ok(completion)
+    }
+    /// The server completes a dated fact only when its delivery token comes along.
+    pub(crate) fn bind(&mut self, intent: Option<Uuid>) {
+        self.delivery_intent = intent;
+        self.delivery_format = intent.map(|_| 2);
     }
     /// Read a completion already bound to an event identity, between the privileged
     /// service and the agent.
@@ -1174,6 +1204,9 @@ impl ShadowCompletion {
         let completion = Self::read(value)?;
         if completion.id.is_nil() {
             return Err("completion identity missing".into());
+        }
+        if !capture_valid(completion.id, completion.delivery_intent, completion.delivery_format) {
+            return Err("completion identity refused".into());
         }
         Ok(completion)
     }
@@ -1384,6 +1417,8 @@ impl SentFields {
         let decision = !self.decision && event.decision_reason.is_some();
         let change = ShadowCompletion {
             id: event.id,
+            delivery_intent: event.delivery_intent,
+            delivery_format: event.delivery_format,
             model: event.model.as_ref().filter(|_| !self.model).cloned(),
             effort: event.effort.as_ref().filter(|_| !self.effort).cloned(),
             conversation_id: event.conversation_id.as_ref().filter(|_| !self.conversation).cloned(),
@@ -1405,6 +1440,19 @@ fn flush_tracking(state: &mut State, receipt: &mut DeliveryReceipt) -> Result<us
         crate::log::warn(&format!("completion delivery deferred: {e}"));
     }
     events
+}
+/// Sets aside the events the server refused for good, and only events of this batch.
+fn quarantine_refused(state: &mut State, batch: &[ShadowEvent], raw: &[u8], error: &str, reason: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Rejected { error: String, rejected_ids: Vec<Uuid> }
+    if raw.len() > 16384 { return false; }
+    let Ok(rejected) = serde_json::from_slice::<Rejected>(raw) else { return false };
+    let offered: HashSet<_> = batch.iter().map(|event| event.id).collect();
+    let named = rejected.error == error && !rejected.rejected_ids.is_empty()
+        && rejected.rejected_ids.len() <= batch.len()
+        && rejected.rejected_ids.iter().all(|id| offered.contains(id));
+    if named { quarantine(state, &rejected.rejected_ids, reason); }
+    named
 }
 fn flush_events(state: &mut State, sent: &mut HashMap<Uuid, SentFields>) -> Result<usize> {
     let policy = cached(state);
@@ -1446,6 +1494,11 @@ fn flush_events(state: &mut State, sent: &mut HashMap<Uuid, SentFields>) -> Resu
         return Err("installation authorization refused".into());
     }
     if response.status().as_u16() == 409 {
+        let mut raw = Vec::new();
+        response.take(16385).read_to_end(&mut raw)?;
+        if quarantine_refused(state, &batch, &raw, "event_identity_conflict", "server_identity_conflict") {
+            return Err("event identity conflict; valid events retained".into());
+        }
         let _ = refresh(state);
         discard_unpermitted(state);
         return Err("content policy changed; refreshed for retry".into());
@@ -1453,18 +1506,7 @@ fn flush_events(state: &mut State, sent: &mut HashMap<Uuid, SentFields>) -> Resu
     if response.status().as_u16() == 400 {
         let mut raw = Vec::new();
         response.take(16385).read_to_end(&mut raw)?;
-        if raw.len() <= 16384 {
-            #[derive(Deserialize)]
-            struct Rejected { error: String, rejected_ids: Vec<Uuid> }
-            if let Ok(rejected) = serde_json::from_slice::<Rejected>(&raw) {
-                let offered: HashSet<_> = batch.iter().map(|event| event.id).collect();
-                if rejected.error == "invalid_event" && !rejected.rejected_ids.is_empty()
-                    && rejected.rejected_ids.len() <= batch.len()
-                    && rejected.rejected_ids.iter().all(|id| offered.contains(id)) {
-                    quarantine(state, &rejected.rejected_ids, "server_invalid_event");
-                }
-            }
-        }
+        quarantine_refused(state, &batch, &raw, "invalid_event", "server_invalid_event");
         return Err("event batch rejected; valid events retained".into());
     }
     let response = response.error_for_status()?;
@@ -1523,6 +1565,103 @@ mod delivery_tests {
         json!({"kind":"prompt","provider":"chatgpt.com","source":"browser",
             "tool":"chrome","action":"observed","characters":6,"labels":[],
             "prompt":"sample"})
+    }
+
+    // A fact the browser named with a dated token, as the privileged service hands it over.
+    fn dated(state: &mut State) -> Uuid {
+        enqueue_browser(state, event()).unwrap();
+        let fact = state.shadow_queue.last_mut().unwrap();
+        let token = crate::fact_id(Timestamp::now());
+        let mut bytes = *token.as_bytes();
+        bytes[6] = (bytes[6] & 0x0f) | 0x80;
+        fact.id = Uuid::from_bytes(bytes);
+        fact.delivery_intent = Some(token);
+        fact.delivery_format = Some(2);
+        fact.id
+    }
+
+    #[test]
+    fn a_dated_fact_keeps_its_token_across_a_lost_answer_and_its_completion_repeats_it() {
+        let home = tempfile::tempdir().unwrap();
+        let mut state = authorized();
+        let id = dated(&mut state);
+        let token = json!(state.shadow_queue[0].delivery_intent);
+        for answered in [false, true] {
+            let (expected, callback_home) = (token.clone(), home.path().to_path_buf());
+            let (url, server) = http(move |body| {
+                let sent = &body["events"][0];
+                assert_eq!((&sent["id"], &sent["delivery_intent"], &sent["delivery_format"]), (&json!(id), &expected, &json!(2)));
+                if !answered { return (503, json!({})); }
+                // The model is only known once the request is on its way.
+                let store = Store::open(&callback_home).unwrap();
+                let mut pending = store.load().unwrap();
+                assert!(complete(&mut pending, ShadowCompletion::parse_for(id, &json!({"model":"late"})).unwrap()).unwrap());
+                store.save(&pending).unwrap();
+                (200, json!({"accepted_ids":[id]}))
+            });
+            state.server_url = url;
+            Store::open(home.path()).unwrap().save(&state).unwrap();
+            assert_eq!(flush_home(home.path(), false, time::Duration::ZERO).is_ok(), answered);
+            server.join().unwrap();
+            state = Store::open(home.path()).unwrap().load().unwrap();
+        }
+        let (url, server) = http(move |body| {
+            assert_eq!(body["completions"], json!([{"id":id,"delivery_intent":token,"delivery_format":2,"model":"late"}]));
+            (200, json!({"applied_ids":[id]}))
+        });
+        state.server_url = url;
+        assert_eq!(flush(&mut state).unwrap(), 0);
+        server.join().unwrap();
+        assert!(state.shadow_completions.is_empty());
+    }
+
+    #[test]
+    fn an_identity_conflict_sets_aside_only_the_facts_this_batch_offered() {
+        for mode in 0..5 {
+            let mut state = authorized();
+            let first = dated(&mut state);
+            let second = enqueue_browser(&mut state, event()).unwrap();
+            let refused = match mode {
+                0 => json!([first]), 1 => json!([]), 2 => json!([Uuid::new_v4()]),
+                3 => json!([first, Uuid::new_v4()]), _ => json!({"image":"synthetic"}),
+            };
+            let (url, server) = http(move |_| (409, json!({"error":"event_identity_conflict","rejected_ids":refused})));
+            state.server_url = url;
+            assert!(flush(&mut state).is_err());
+            server.join().unwrap();
+            let left: Vec<_> = state.shadow_queue.iter().map(|event| event.id).collect();
+            assert_eq!(left, if mode == 0 { vec![second] } else { vec![first, second] }, "mode {mode}");
+            assert_eq!(state.rejected_events.len(), usize::from(mode == 0));
+        }
+    }
+
+    #[test]
+    fn a_dated_identity_without_its_token_never_leaves() {
+        for mode in 0..6 {
+            let mut state = authorized();
+            dated(&mut state);
+            let fact = &mut state.shadow_queue[0];
+            match mode {
+                0 => fact.delivery_intent = None,
+                1 => fact.delivery_format = None,
+                2 => fact.delivery_format = Some(3),
+                3 => fact.delivery_intent = Some(Uuid::new_v4()),
+                4 => fact.id = Uuid::new_v4(),
+                _ => fact.source = "native".into(),
+            }
+            assert!(!valid_queued_event(fact), "mode {mode}");
+        }
+    }
+
+    #[test]
+    fn a_fact_identity_carries_its_date_whatever_the_clock_says() {
+        for millis in [0, 1, 1_645_557_742_123, 253_402_300_799_000] {
+            let id = crate::fact_id(Timestamp::from_millis(millis).unwrap());
+            assert_eq!((id.get_version_num(), (id.as_u128() >> 80) as i64), (7, millis));
+        }
+        assert_eq!(crate::fact_id(Timestamp::from_millis(-1).unwrap()).get_version_num(), 4);
+        let at = Timestamp::now();
+        assert_eq!((0..4096).map(|_| crate::fact_id(at)).collect::<HashSet<_>>().len(), 4096);
     }
 
     #[test]
