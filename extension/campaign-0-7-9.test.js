@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {webcrypto,createHash} from 'node:crypto';
 import {JSDOM} from 'jsdom';
-import fileListUtils from 'jsdom/lib/generated/idl/utils.js';
+import fileListUtils from 'jsdom/lib/generated/idl/webidl2js-api.js';
 let receipt=null;
 globalThis.browser={runtime:{id:'synthetic-extension',onMessage:{addListener(fn){if(fn.length===3){receipt=fn;}},removeListener(){}}}};
 await import('./adapters.js');await import('./capture.js');

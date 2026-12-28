@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {webcrypto} from 'node:crypto';
 import {JSDOM} from 'jsdom';
-import fileListUtils from 'jsdom/lib/generated/idl/utils.js';
+import fileListUtils from 'jsdom/lib/generated/idl/webidl2js-api.js';
 import {eventForPolicy} from './policy.js';
 globalThis.browser={runtime:{id:'synthetic-extension',onMessage:{addListener(){},removeListener(){}}},storage:{local:{get:async()=>({}),set:async()=>{}}}};
 await import('./adapters.js');await import('./capture.js');
