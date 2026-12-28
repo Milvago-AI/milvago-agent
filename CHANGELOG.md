@@ -6,10 +6,20 @@ All notable changes to this repository are recorded here. The format follows
 
 ## [Unreleased]
 
-## [0.7.44] - not yet released
+## [0.7.48] - not yet released
 
-The Community release is prepared for agent and extension version `0.7.44`; it has
-not been published. Earlier local qualification versions are not reused for these bytes.
+### Added
+
+- The browser extension shows the original value again, highlighted, where a reply repeats a
+  value Milvago masked before sending.
+
+### Fixed
+
+- The closed macOS file lists know every file of the Safari extension.
+
+## [0.7.44] - 2026-11-04
+
+Agent and extension share version `0.7.44`. Earlier local qualification versions are not reused for these bytes.
 
 ### Added
 

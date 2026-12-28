@@ -58,7 +58,7 @@ and what you expected. For anything with a security dimension, follow `SECURITY.
 
 ## Release version
 
-The release pipeline is prepared but has not published `v0.7.44`. Agent and browser extension
-Community artifacts share version `0.7.44` across all supported browsers. The pipeline
+The latest published release is `0.7.44`; `0.7.48` is prepared and not published yet. Agent and
+browser extension Community artifacts share version `0.7.48` across all supported browsers. The pipeline
 signs the Windows and Linux packages with Ed25519; the Windows MSI has no Authenticode publisher
 signature yet.

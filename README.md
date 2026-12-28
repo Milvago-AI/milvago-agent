@@ -72,8 +72,8 @@ The agent then carries no extension of its own.
 
 Signed packages (CRX, Mozilla-signed XPI) and installers (MSI, Linux archives) are produced by
 the release pipeline and are not built from this repository. The prepared release uses common
-Community agent and extension version `0.7.44` across all supported browsers; it has not
-been published yet.
+Community agent and extension version `0.7.48` across all supported browsers; it has not
+been published yet. The latest published release is `0.7.44`.
 
 ## Repository layout
 
