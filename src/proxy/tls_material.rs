@@ -1,5 +1,6 @@
 //! Installed, host-scoped identities. This never creates a CA, modifies trust,
 //! or borrows the extension's loopback identity for interception.
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 use super::{policy::VerifiedInputs,transport::{InboundIdentity,UpstreamTrust},custody::Scope};
 use crate::protected_unix::Directory;
 use serde::{Deserialize,Serialize};

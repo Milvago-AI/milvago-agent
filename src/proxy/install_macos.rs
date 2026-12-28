@@ -1,6 +1,6 @@
 //! Root installation transactions and retained identity for lifecycle operations.
 use crate::{Result,State,bootstrap::InstallerProvision,macos_proxy_binding::Binding,installation_binding::Binding as Enrollment};
-use aes_gcm::{Aes256Gcm,Nonce,aead::{Aead,KeyInit,Payload}};
+use aes_gcm::{Aes256Gcm,aead::{Aead,KeyInit,Payload}};
 use base64::{Engine as _,engine::general_purpose::{STANDARD,URL_SAFE_NO_PAD}};
 use std::{fs::File,time::Instant};
 use zeroize::{Zeroize,Zeroizing};
@@ -247,7 +247,7 @@ impl Identity{
         let state_record=registration.record("state.bin",crate::STATE_LIMIT,true)?;
         let raw=state_record.bytes();if raw.len()<29||raw[0]!=1{return Err(refused());}
         let cipher=Aes256Gcm::new_from_slice(key_record.bytes()).map_err(|_|refused())?;
-        let plaintext=Zeroizing::new(cipher.decrypt(Nonce::from_slice(&raw[1..13]),Payload{msg:&raw[13..],aad:crate::AAD}).map_err(|_|refused())?);
+        let plaintext=Zeroizing::new(cipher.decrypt((&raw[1..13]).try_into().map_err(|_|refused())?,Payload{msg:&raw[13..],aad:crate::AAD}).map_err(|_|refused())?);
         let state=PrivateState(serde_json::from_slice(&plaintext)?);
         let mut source=Self{recovery,withdrawn:false,public,installation,registration,_enrollment_lock,_state_lock,runtime_record,provision_record,key_record,state_record,
             provision,state,account,machine,runtime_binding,origin:None,started,operation_limit,initial:None};source.check()?;

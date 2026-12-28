@@ -5,6 +5,10 @@
 //! Building this module alone must never advertise an enforcement capability or
 //! register a listener. Activation belongs to the verified adapter lifecycle.
 
+// Shipped on macOS only; the other builds compile it for its tests. Unused code
+// is therefore judged on the macOS build, where the warning stays on.
+#![cfg_attr(any(test, not(target_os = "macos")), allow(dead_code))]
+
 pub use milvago_proxy_core as custody;
 pub use milvago_proxy_inspection as inspection;
 pub use milvago_proxy_transport as transport;

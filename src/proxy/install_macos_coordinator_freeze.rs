@@ -1,9 +1,10 @@
 //! Root-only migration prerequisite. No Provider, account or trust cleanup.
 use super::*;
-use crate::proxy::{lifecycle_service::Pins,service_jobs::{Bundle,CoordinatorJob},service_launchd::Node};
+use crate::proxy::{lifecycle_service::Pins,service_jobs::{Bundle,CoordinatorJob}};
 use files::coordinator_freeze as storage;
 #[path="install_macos_coordinator_migrate.rs"]
 mod migration;
+#[cfg_attr(target_os = "macos", allow(unused_imports))]
 pub(super) use migration::{migrate,repair};
 #[cfg(target_os="macos")]
 pub(super) use migration::{installed_migrate,installed_repair};

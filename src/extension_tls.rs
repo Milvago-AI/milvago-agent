@@ -383,6 +383,7 @@ mod tests {
         let first = prepare(a.path()).unwrap();
         assert_eq!(prepare(a.path()).unwrap(), first);
         assert_ne!(prepare(b.path()).unwrap()["ca_sha256"], first["ca_sha256"]);
+        #[cfg_attr(not(windows), allow(unused_variables))]
         let identity = load(a.path()).unwrap();
         assert!(server_config(a.path()).is_ok());
         #[cfg(windows)]

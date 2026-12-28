@@ -93,14 +93,14 @@ impl Owner{
     }
     fn fault(&self){self.gate.close_replies();self.faulted.store(true,Ordering::Release);self.state.fetch_or(1,Ordering::AcqRel);}
     fn invalidate(&self){
-        if self.state.fetch_update(Ordering::AcqRel,Ordering::Acquire,|old|old.checked_add(2).map(|n|n|1)).is_err(){self.fault();}
+        if self.state.try_update(Ordering::AcqRel,Ordering::Acquire,|old|old.checked_add(2).map(|n|n|1)).is_err(){self.fault();}
     }
     /// Called under existing Store locks too: no owner/configuration lock wait.
     /// Mark notification in progress before enqueue, then invalidate before
     /// releasing it. A suspended producer cannot leave an observer reopened.
     fn notify(&self,notice:Notice){self.notify_queued(notice,||{});}
     fn notify_queued(&self,notice:Notice,after_queue:impl FnOnce()){
-        if self.notifying.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1)).is_err(){self.fault();return;}
+        if self.notifying.try_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1)).is_err(){self.fault();return;}
         let _notifying=Notifying(self);
         // An unclassified notice never preserves a response. The actual
         // post-save production path below supplies verified continuity.
@@ -109,7 +109,7 @@ impl Owner{
         after_queue();self.invalidate();
     }
     fn notify_verified_online(&self,state:&crate::State){
-        if self.notifying.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1)).is_err(){self.fault();return;}
+        if self.notifying.try_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1)).is_err(){self.fault();return;}
         let _notifying=Notifying(self);
         let continuity=(||->crate::Result<()>{
             let current=self.gate.candidate()?;

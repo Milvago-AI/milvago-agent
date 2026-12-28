@@ -43,7 +43,7 @@ impl bootstrap::Host for &mut BootstrapHost{
             let key=fs::read(registration.join("state.key"))?;let raw=fs::read(registration.join("state.bin"))?;
             if raw.len()>29{
                 let cipher=Aes256Gcm::new_from_slice(&key).unwrap();
-                let plain=cipher.decrypt(Nonce::from_slice(&raw[1..13]),Payload{msg:&raw[13..],aad:crate::AAD}).unwrap();
+                let plain=cipher.decrypt((&raw[1..13]).try_into().unwrap(),Payload{msg:&raw[13..],aad:crate::AAD}).unwrap();
                 let state:State=serde_json::from_slice(&plain).unwrap();
                 if state.shadow_policy.is_some()&&state.detection.envelope.is_some(){
                     self.complete+=1;

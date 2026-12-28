@@ -1,6 +1,5 @@
 // Real Linux protected filesystem and transaction boundaries. Only native
 // launchctl, Security, host identity and Mach are fixture substitutions.
-use base64::Engine as _;
 include!("install_macos_discovery_quota_tests.rs");
 #[derive(serde::Serialize,serde::Deserialize)]
 #[serde(deny_unknown_fields)]

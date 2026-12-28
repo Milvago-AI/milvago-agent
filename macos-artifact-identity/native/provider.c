@@ -40,7 +40,7 @@ static int tree_valid(int root,const int fds[17],int signed_tree){
             ||held.st_dev!=top.st_dev||held.st_uid!=geteuid()||(held.st_mode&07777)!=(i<8?0700:0600)
             ||(i<8?!S_ISDIR(held.st_mode):(!S_ISREG(held.st_mode)||held.st_nlink!=1||held.st_size<1||(uint64_t)held.st_size>limits[i]))
             ||(i<8&&!inventory(fds[i],i,signed_tree)))return 0;
-        for(int j=0;j<i;j++){if(!present(j,signed_tree))continue;struct stat other;if(fstat(fds[j],&other)||other.st_dev==held.st_dev&&other.st_ino==held.st_ino)return 0;}
+        for(int j=0;j<i;j++){if(!present(j,signed_tree))continue;struct stat other;if(fstat(fds[j],&other)||(other.st_dev==held.st_dev&&other.st_ino==held.st_ino))return 0;}
     }
     return 1;
 }

@@ -1,7 +1,7 @@
 //! Per-request authenticated host scanner. All installation handles close
 //! before the result is encoded or delivered by the isolated worker.
 use super::*;
-use crate::proxy::{discovery_service as wire,lifecycle_service,service_jobs::{Bundle,CoordinatorJob},service_launchd::Node};
+use crate::proxy::{discovery_service as wire,lifecycle_service,service_jobs::{Bundle,CoordinatorJob}};
 use network_coordinator::Inspector;
 use files::discovery_quota as quota;
 pub(super) trait Scanner{

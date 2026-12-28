@@ -1,6 +1,7 @@
 //! Receive a closed candidate stream into the fixed private incoming tree.
 //! Only native observations, not the transport hashes, admit its receipt.
 use super::*;
+#[cfg_attr(target_os = "macos", allow(unused_imports))]
 use files::release_store::{Layout,Parts,Tree,WitnessFormat};
 use release_packet::{Packet,Reader};
 use release_staging::Observation;

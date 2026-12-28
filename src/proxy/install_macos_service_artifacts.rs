@@ -4,7 +4,7 @@ use super::*;
 use crate::protected_unix::Directory;
 use milvago_macos_artifact_identity::{ExpectedInstalledBinary,inspect_installed_binary};
 use sha2::{Digest,Sha256};
-use std::{os::unix::fs::{FileExt,MetadataExt},time::Duration};
+use std::os::unix::fs::{FileExt,MetadataExt};
 type Stamp=(u64,u64,u32,u32,u32,u64,u64,i64,i64,i64,i64);
 fn stamp(m:&std::fs::Metadata)->Stamp{(m.dev(),m.ino(),m.uid(),m.gid(),m.mode(),m.nlink(),m.len(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec())}
 fn time(started:BootstrapBudget)->Result<()>{started.check()}

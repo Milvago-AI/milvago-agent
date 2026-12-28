@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use std::{ffi::OsString, fs, io, path::PathBuf};
 
+#[cfg_attr(not(windows), allow(dead_code))]
 const SERVICE_NAME: &str = "Milvago Agent Logger Community";
 const CHANNEL: &str = "browser";
 

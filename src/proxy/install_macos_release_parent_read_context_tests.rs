@@ -115,7 +115,7 @@ fn macos_parent_context_root_new_policy_or_tls_artifacts_cannot_be_adopted(){
 #[test]#[ignore="isolated malformed or uncovered selected hosts refuse before Go without retaining descriptors"]
 fn macos_parent_context_root_invalid_scope_capture_closes_readers(){
     let cases=vec![vec!["b.example.com".into(),"a.example.com".into()],vec!["a.example.com".into();2],vec!["*.example.com".into()],vec!["outside.example.com".into()],(0..33).map(|i|format!("{i:02}.example.com")).collect()];
-    for hosts in cases{let(f,locks,parent,view,swap)=parent_context_fixture_capture(true,None,|f,source,op,observation,publication|{
+    for hosts in cases{let(_f,locks,parent,view,swap)=parent_context_fixture_capture(true,None,|f,source,op,observation,publication|{
         let current=source.runtime_binding.replacement().unwrap().requests().unwrap().1;let expected=source.runtime_binding.successor_requirements(&current).unwrap();let before=parent_jobs_fds(f);
         assert!(release_parent::metadata::capture_read_context(source,op,&expected,observation,publication,|_|Ok(hosts),&||Ok(())).is_err());assert_eq!(parent_jobs_fds(f),before);source.check().unwrap();
     });parent_code_close(locks,parent,view,swap);}

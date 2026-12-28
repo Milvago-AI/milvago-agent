@@ -155,13 +155,13 @@ fn macos_release_metadata_root_job_sync_failure_keeps_owned_locator_for_rollback
 }
 #[test]#[ignore="isolated changed native user GUID/GID never rebinds an existing namespace to a recycled account"]
 fn macos_release_metadata_root_recycled_user_or_group_is_refused_without_reclaim(){
-    for which in 0..2{let(f,locks,mut swap,before)=release_metadata_fixture();swap.prepare_service_metadata(&||Ok(()),&||Ok(())).unwrap();let changed=crate::proxy::review_user::Identity::fixture(2000,if which==0{REVIEW_GID}else{REVIEW_GID+1},if which==0{23}else{21});
+    for which in 0..2{let(_f,locks,mut swap,before)=release_metadata_fixture();swap.prepare_service_metadata(&||Ok(()),&||Ok(())).unwrap();let changed=crate::proxy::review_user::Identity::fixture(2000,if which==0{REVIEW_GID}else{REVIEW_GID+1},if which==0{23}else{21});
         assert!(swap.prepare_review_metadata(changed.clone(),&|_|Ok(changed.clone()),&||Ok(()),&||Ok(())).is_err());swap.rollback(&||Ok(()),&||Ok(())).unwrap();release_binary_unchanged(&before);release_binary_close(swap,locks);
     }
 }
 #[test]#[ignore="isolated identity drift after preparation blocks all metadata moves"]
 fn macos_release_metadata_root_user_drift_after_prepare_prevents_application(){
-    let(f,locks,mut swap,before)=release_metadata_fixture();release_metadata_prepare_layouts(&mut swap).unwrap();let changed=crate::proxy::review_user::Identity::fixture(2000,REVIEW_GID,23);
+    let(_f,locks,mut swap,before)=release_metadata_fixture();release_metadata_prepare_layouts(&mut swap).unwrap();let changed=crate::proxy::review_user::Identity::fixture(2000,REVIEW_GID,23);
     assert!(swap.apply_layout_metadata(&|u|Ok(if u==2000{changed.clone()}else{review_identity(u)}),&||Ok(()),&||Ok(())).is_err());swap.rollback(&||Ok(()),&||Ok(())).unwrap();release_binary_unchanged(&before);release_binary_close(swap,locks);
 }
 #[test]#[ignore="isolated replaced delegated lock is rejected without reclaiming or resetting it"]

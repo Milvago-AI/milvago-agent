@@ -1,5 +1,6 @@
 //! Factory observations of immutable signed executable artifacts, never live-process
 //! authority, source provenance, notarization or permission to sign or install.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 use std::{ffi::CString,path::Path};
 mod correspondence;
 mod verifier;

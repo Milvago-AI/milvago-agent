@@ -1,6 +1,7 @@
 //! Fresh fixed directory transaction. It does not prepare an account or service.
 use super::*;
 use serde::{Deserialize,Serialize};
+#[cfg_attr(target_os = "macos", allow(unused_imports))]
 use std::time::{Duration,Instant};
 
 const LOCK:&str=".milvago-directories.lock";

@@ -13,7 +13,7 @@ use crate::protected_unix::Directory;
 type DataDirectory=Directory;
 #[cfg(windows)]
 use crate::cache_windows::service_state::ServiceStateDirectory as DataDirectory;
-use aes_gcm::{Aes256Gcm, Nonce, aead::{Aead, KeyInit, Payload}};
+use aes_gcm::{Aes256Gcm, aead::{Aead, KeyInit, Payload}};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 use super::super::lifecycle::{CurrentCandidate,LoadedInstalled};
@@ -137,7 +137,7 @@ fn decode_bound_source(directory:Arc<DataDirectory>,lock:std::fs::File,key:&[u8]
     if key.len()!=32{return Err("proxy state key is invalid".into());}
     if encrypted.len()<29||encrypted[0]!=1{return Err("proxy state format is invalid".into());}
     let cipher=Aes256Gcm::new_from_slice(key).map_err(|_|"proxy state key is invalid")?;
-    let plain=Zeroizing::new(cipher.decrypt(Nonce::from_slice(&encrypted[1..13]),
+    let plain=Zeroizing::new(cipher.decrypt((&encrypted[1..13]).try_into().map_err(|_|"proxy state nonce is invalid")?,
         Payload{msg:&encrypted[13..],aad:crate::AAD}).map_err(|_|"proxy state integrity check failed")?);
     let decoded:State=serde_json::from_slice(&plain)?;
     if decoded.pending_installation.is_some()||decoded.pending_reinstallation.is_some()
@@ -166,7 +166,7 @@ impl LockedState{
         let plaintext=Zeroizing::new(serde_json::to_vec(&self.decoded)?);
         if plaintext.len()>crate::STATE_LIMIT-64{return Err("proxy state is full".into());}
         let mut nonce=[0;12];crate::fill_random(&mut nonce);
-        let sealed=self.cipher.encrypt(Nonce::from_slice(&nonce),Payload{msg:&plaintext,aad:crate::AAD}).map_err(|_|"proxy state encryption failed")?;
+        let sealed=self.cipher.encrypt((&nonce).try_into().map_err(|_|"proxy state nonce is invalid")?,Payload{msg:&plaintext,aad:crate::AAD}).map_err(|_|"proxy state encryption failed")?;
         let mut output=Vec::with_capacity(13+sealed.len());output.push(1);output.extend_from_slice(&nonce);output.extend(sealed);
         #[cfg(unix)]
         self.directory.replace_existing_private("state.bin",&output,crate::STATE_LIMIT)?;

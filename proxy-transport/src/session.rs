@@ -19,7 +19,7 @@ impl SessionBudget {
         Ok(Self(Arc::new(Budget { limit, held: AtomicUsize::new(0) })))
     }
     pub fn reserve(&self) -> Result<SessionSlot, SessionError> {
-        self.0.held.fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| (held < self.0.limit).then_some(held + 1))
+        self.0.held.try_update(Ordering::AcqRel, Ordering::Acquire, |held| (held < self.0.limit).then_some(held + 1))
             .map_err(|_| SessionError::Capacity)?;
         Ok(SessionSlot(self.0.clone()))
     }

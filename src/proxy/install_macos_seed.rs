@@ -1,7 +1,7 @@
 //! A fresh service identity is a positive projection, never a copy of root State.
 use super::{Source,PrivateState,refused};
 use crate::{Result,State};
-use aes_gcm::{Aes256Gcm,Nonce,aead::{Aead,KeyInit,Payload}};
+use aes_gcm::{Aes256Gcm,aead::{Aead,KeyInit,Payload}};
 use zeroize::Zeroizing;
 
 pub(super) fn prepare(source:&Source)->Result<(Zeroizing<Vec<u8>>,Zeroizing<Vec<u8>>)>{
@@ -13,7 +13,7 @@ pub(super) fn prepare(source:&Source)->Result<(Zeroizing<Vec<u8>>,Zeroizing<Vec<
     if key.as_slice()==source.key_record.bytes(){return Err(refused());}
     let mut nonce=[0u8;12];crate::fill_random(&mut nonce);
     let cipher=Aes256Gcm::new_from_slice(&key).map_err(|_|refused())?;
-    let encrypted=cipher.encrypt(Nonce::from_slice(&nonce),Payload{msg:&plain,aad:crate::AAD}).map_err(|_|refused())?;
+    let encrypted=cipher.encrypt((&nonce).try_into().map_err(|_|refused())?,Payload{msg:&plain,aad:crate::AAD}).map_err(|_|refused())?;
     let mut data=Zeroizing::new(Vec::with_capacity(13+encrypted.len()));
     data.push(1);data.extend_from_slice(&nonce);data.extend_from_slice(&encrypted);
     source.check()?;Ok((key,data))

@@ -1,5 +1,7 @@
 //! Linux export retains its existing schema and platform-specific authority.
+#[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
 pub(crate) use crate::installation_binding::{Binding,LIMIT,origin};
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) const EXPORT_ROOT:&str="/var/lib/milvago-proxy";
 #[cfg(test)]
 use base64::{Engine as _,engine::general_purpose::STANDARD};

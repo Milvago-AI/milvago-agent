@@ -1,4 +1,5 @@
 //! Root-only immutable enrollment records. No path or filename comes from IPC.
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 use crate::{Result,protected_unix::{self,Directory,Leaf}};
 use std::{fs::{File,Metadata},io::{Read,Write},os::{fd::{AsRawFd,FromRawFd,IntoRawFd},unix::fs::MetadataExt},path::{Path,PathBuf}};
 #[path="install_macos_review_profiles_files.rs"]

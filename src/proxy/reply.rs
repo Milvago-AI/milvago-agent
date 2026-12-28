@@ -17,7 +17,7 @@ pub(super) struct Control{epoch:AtomicU64,faulted:AtomicBool,stamp:Mutex<Option<
 impl Control{
     pub(super) fn new()->Self{Self{epoch:AtomicU64::new(1),faulted:AtomicBool::new(false),stamp:Mutex::new(None)}}
     pub(super) fn close(&self){
-        if self.epoch.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1)).is_err(){self.faulted.store(true,Ordering::Release);}
+        if self.epoch.try_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1)).is_err(){self.faulted.store(true,Ordering::Release);}
     }
     fn live(&self,epoch:u64)->bool{!self.faulted.load(Ordering::Acquire)&&!self.stamp.is_poisoned()&&self.epoch.load(Ordering::Acquire)==epoch}
     #[cfg(test)]

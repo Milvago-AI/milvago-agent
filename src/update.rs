@@ -170,6 +170,7 @@ fn boot_registry(marker: &str, create: bool) -> Result<bool> {
     unsafe { RegCloseKey(handle); }
     Ok(true)
 }
+#[cfg_attr(not(windows), allow(dead_code))]
 fn boot_marker() -> Result<String> {
     #[cfg(windows)]
     {
@@ -1533,6 +1534,7 @@ pub(crate) use macos::verify_apple_assessment;
 #[cfg(any(all(target_os="macos",feature="portable-proxy"),all(test,unix)))]
 pub(crate) use macos::confirm_native_campaign;
 #[cfg(any(all(target_os="macos",feature="portable-proxy"),all(test,unix)))]
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub(crate) use macos::copy_verified as copy_verified_package;
 
 #[cfg(target_os = "macos")]

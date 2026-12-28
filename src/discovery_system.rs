@@ -543,6 +543,7 @@ fn append_guest_http(args: &mut Vec<String>, paths: &[String], offset: u32) -> R
     Ok(())
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn virtualbox_guest_arguments(
     vm: &str,
     user: &str,
@@ -883,6 +884,7 @@ impl Reader for NativeReader {
             &operation,
             Query::HyperVGuest { .. } | Query::VMwareGuest { .. }
         );
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let (mut command, _lease) = query(operation)?;
         #[cfg(windows)]
         if vbox {

@@ -176,6 +176,7 @@ pub(super) fn installed()->Result<()> {
         if unsafe{libc::getuid()}!=0||unsafe{libc::geteuid()}!=0{return Err(denied());}
         let path=std::path::Path::new("/Library/Application Support/Milvago").join(crate::extension_update::EDITION);
         let public=RootDirectory::open(&path,false)?;let uid=crate::proxy::runtime::read_client(public.directory())?.service_uid();
+        #[cfg_attr(target_os = "macos", allow(unused_mut))]
         let mut observe=||->Result<(Account,String)>{budget.check()?;let account=Account::installed(uid)?;
             let machine=format!("macos|{}",crate::macos::platform_uuid().ok_or_else(denied)?);budget.check()?;Ok((account,machine))};
         let(account,machine)=observe()?;

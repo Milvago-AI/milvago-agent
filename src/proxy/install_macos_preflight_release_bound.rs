@@ -1,6 +1,7 @@
 //! Current Root expectations under the retained administrative identity. Nothing
 //! here reconstructs an active Source or renews the original operation lease.
 use super::super::{Expected,Facts,service_check};
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 use super::super::super::{Identity,Anchor,Account,BootstrapBudget,Result,refused,tls_policy,tls_renewal,service_artifacts};
 use crate::proxy::{policy::{BindingRef,VerifiedInputs},service_check::ReleaseRequest,service_release_read::Snapshot};
 use std::time::Instant;

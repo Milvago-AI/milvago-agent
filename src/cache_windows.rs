@@ -4,6 +4,7 @@ use std::{ffi::c_void, fs::{self, File, OpenOptions}, io::Read, path::{Path, Pat
 use std::os::windows::{fs::{OpenOptionsExt, MetadataExt}, io::AsRawHandle};
 use std::os::windows::{ffi::{OsStrExt,OsStringExt},io::FromRawHandle};
 use crate::windows_source::Access;
+#[cfg_attr(not(feature = "portable-proxy"), allow(dead_code))]
 #[path="windows_state.rs"]
 pub(crate) mod service_state;
 #[repr(C)] struct AceHeader { kind:u8, flags:u8, size:u16 }
@@ -106,6 +107,7 @@ fn verify_security_mode(handle:isize,kind:i32,access:Access,installer:bool)->Res
     if status!=0{return Err("cache ownership or ACL rejected".into())}
     verify_descriptor_mode(owner,dacl,access,installer)
 }
+#[cfg(test)]
 fn verify_descriptor(owner:*mut c_void,dacl:*mut c_void,private:bool,installer:bool)->Result<()>{
     verify_descriptor_mode(owner,dacl,if private{Access::Private}else{Access::Public},installer)
 }

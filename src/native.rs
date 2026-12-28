@@ -443,6 +443,7 @@ pub fn browser_caller(args: &[String]) -> bool {
 pub(crate) fn inspect_request(policy: &crate::shadow::ShadowPolicy, request: &Value) -> Result<Value> {
     inspect_request_inner(policy,request,false)
 }
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn inspect_authorized_request(policy: &crate::shadow::ShadowPolicy, request: &Value) -> Result<Value> {
     inspect_request_inner(policy,request,true)
 }

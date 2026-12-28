@@ -30,7 +30,7 @@ fn cap(deadline:IoDeadline)->io::Result<IoDeadline>{
 struct Slot(Arc<AtomicUsize>);
 impl Slot{
     fn reserve(count:&Arc<AtomicUsize>)->io::Result<Self>{
-        count.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<MAX_CONNECTIONS).then_some(n+1)).map_err(|_|io::Error::from(io::ErrorKind::WouldBlock))?;
+        count.try_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<MAX_CONNECTIONS).then_some(n+1)).map_err(|_|io::Error::from(io::ErrorKind::WouldBlock))?;
         Ok(Self(count.clone()))
     }
 }
@@ -348,6 +348,7 @@ mod native{
     }
 }
 #[cfg(target_os="macos")]
+#[cfg_attr(target_os = "macos", allow(unused_imports))]
 pub use native::{AgentConnection,ReviewCandidate,ReviewConnection,Server,connect};
 
 #[cfg(test)]

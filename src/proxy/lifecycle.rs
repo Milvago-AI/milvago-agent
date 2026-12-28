@@ -71,12 +71,12 @@ pub(crate) struct Lifecycle{
 }
 impl Lifecycle{
     pub(crate) fn new()->Result<Self,Error>{
-        let id=NEXT_ID.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(1)).map_err(|_|Error::Exhausted)?;
+        let id=NEXT_ID.try_update(Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(1)).map_err(|_|Error::Exhausted)?;
         Ok(Self{id,refresh:Mutex::new(()),writers:AtomicUsize::new(0),revocation:AtomicU64::new(0),faulted:AtomicBool::new(false),admission:AtomicU64::new(0),replies:Arc::new(reply::Control::new()),
             state:RwLock::new(State{epoch:0,current:None,floors:None,revoked_generation:None})})
     }
     fn publishing(&self)->Result<Publishing<'_>,Error>{
-        self.writers.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1)).map_err(|_|{self.replies.close();self.admission.store(0,Ordering::Release);self.faulted.store(true,Ordering::Release);Error::Exhausted})?;
+        self.writers.try_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1)).map_err(|_|{self.replies.close();self.admission.store(0,Ordering::Release);self.faulted.store(true,Ordering::Release);Error::Exhausted})?;
         Ok(Publishing{writers:&self.writers,faulted:&self.faulted,replies:&self.replies,admission:&self.admission})
     }
     fn available(&self)->bool{!self.faulted.load(Ordering::Acquire)&&!self.refresh.is_poisoned()&&self.writers.load(Ordering::Acquire)==0}
@@ -198,7 +198,7 @@ impl Lifecycle{
     pub(crate) fn revoke(&self)->Result<(),Error>{
         self.replies.close();self.admission.store(0,Ordering::Release);
         let _publishing=self.publishing()?;
-        self.revocation.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1)).map_err(|_|{self.faulted.store(true,Ordering::Release);Error::Exhausted})?;
+        self.revocation.try_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1)).map_err(|_|{self.faulted.store(true,Ordering::Release);Error::Exhausted})?;
         let mut state=self.state.write().map_err(|_|Error::Unavailable)?;
         state.current=None;state.epoch=state.epoch.checked_add(1).ok_or(Error::Exhausted)?;
         if let Some(generation)=state.floors.as_ref().map(|floor|floor.generation()){

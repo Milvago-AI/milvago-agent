@@ -1,10 +1,11 @@
 //! Versioned native-messaging relay. It never owns machine credentials.
 use milvago_browser_agent::{Result,frame,write_frame};
-use serde_json::{Value,json};
-use std::{io,time::{Duration,Instant}};
+use serde_json::json;
+use std::{io,time::Duration};
 #[cfg(windows)]
-fn cache_request(edition:&str,request:&Value)->Result<Value>{
+fn cache_request(edition:&str,request:&serde_json::Value)->Result<serde_json::Value>{
     use milvago_browser_agent::{cache_service,ipc,update};
+    use std::time::Instant;
     if request["protocol"]!=2||request["op"]!="browser_request"{return Err("browser broker operation refused".into())}
     update::wake_applier(edition)?;
     let until=Instant::now()+Duration::from_secs(5);

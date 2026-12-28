@@ -24,11 +24,11 @@ fn quota_consume<T>(identity:&Identity,initial:&dq::Initialization,envelope:&cra
     let closed=marker.close().and(intent.close());let value=result?;closed?;value.finish()
 }
 fn quota_plain(f:&Fixture,identity:&Identity,initial:&dq::Initialization)->serde_json::Value{
-    use aes_gcm::{Aes256Gcm,Nonce,aead::{Aead,KeyInit,Payload}};
+    use aes_gcm::{Aes256Gcm,aead::{Aead,KeyInit,Payload}};
     let init=serde_json::to_value(initial).unwrap();let binding:[u8;32]=serde_json::from_value(init["binding"].clone()).unwrap();
     let bytes=fs::read(f.installation().join(dq::CURRENT)).unwrap();
     let aad=[b"milvago.macos.host-discovery-quota.aead.v1".as_slice(),&binding].concat();
-    let plaintext=Aes256Gcm::new_from_slice(identity.key_record.bytes()).unwrap().decrypt(Nonce::from_slice(&bytes[1..13]),Payload{msg:&bytes[13..],aad:&aad}).unwrap();
+    let plaintext=Aes256Gcm::new_from_slice(identity.key_record.bytes()).unwrap().decrypt((&bytes[1..13]).try_into().unwrap(),Payload{msg:&bytes[13..],aad:&aad}).unwrap();
     serde_json::from_slice(&plaintext).unwrap()
 }
 fn quota_stop_after(f:&Fixture,phase:&str,seen:&Cell<usize>,fired:&Cell<bool>,initial:&[u8])->Result<()>{

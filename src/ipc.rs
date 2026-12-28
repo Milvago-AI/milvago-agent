@@ -1607,6 +1607,7 @@ mod windows {
 
 // -------------------------------- Unix ----------------------------------
 #[cfg(any(target_os="macos",all(test,unix)))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn private_unix_connect_until(path:&Path,deadline:std::time::Instant)->io::Result<std::os::unix::net::UnixStream>{
     unix::connect_unix_until(path,deadline)
 }
@@ -1645,6 +1646,7 @@ mod unix {
         Access, Arc, AtomicBool, AtomicUsize, Callers, ConnectionSlot, DeadlineStream, Handler, MAX_CONNECTIONS, Ordering, Path,
         Result, UNKNOWN_CALLER, Value, io, json,
     };
+    #[cfg_attr(target_os = "macos", allow(unused_imports))]
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;

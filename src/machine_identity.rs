@@ -6,7 +6,7 @@ use zeroize::Zeroizing;
 
 #[cfg(unix)]
 use aes_gcm::{
-    Aes256Gcm, Nonce,
+    Aes256Gcm,
     aead::{Aead, KeyInit, Payload},
 };
 
@@ -213,7 +213,7 @@ fn seal_with(cipher: &Aes256Gcm, raw: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
     let mut encoded = nonce.to_vec();
     encoded.extend(
         cipher
-            .encrypt(Nonce::from_slice(&nonce), Payload { msg: raw, aad })
+            .encrypt((&nonce).try_into()?, Payload { msg: raw, aad })
             .map_err(|_| "device key protection failed")?,
     );
     Ok(encoded)
@@ -226,7 +226,7 @@ fn open_with(cipher: &Aes256Gcm, wrapped: &[u8], aad: &[u8]) -> Result<Vec<u8>> 
     }
     cipher
         .decrypt(
-            Nonce::from_slice(&wrapped[..12]),
+            (&wrapped[..12]).try_into()?,
             Payload {
                 msg: &wrapped[12..],
                 aad,

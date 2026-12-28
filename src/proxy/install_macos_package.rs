@@ -1,6 +1,6 @@
 //! Deliver a retained first-install package after bootstrap and before finalization.
 //! Package bytes confer no authority: the enrolled release and native readers do.
-use super::super::{Source,Account,ComponentBudget,Instant,binary_source,service_artifacts,files,refused};
+use super::super::{Source,Account,ComponentBudget,binary_source,service_artifacts,files,refused};
 use super::{RootDirectory,Record};
 use crate::{Result,protected_unix};
 use std::fs::File;

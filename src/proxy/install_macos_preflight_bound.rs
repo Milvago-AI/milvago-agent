@@ -2,9 +2,9 @@
 //! existing service-authority digests cross into a freshly execed process.
 use super::{Expected,Request,Facts,service_check};
 use crate::proxy::service_check::JobState;
-use super::super::{Source,Account,Result,Record,RootDirectory,candidate,refused,tls_policy,tls_renewal,service_artifacts,components};
+use super::super::{Source,Account,Result,Record,candidate,refused,tls_policy,tls_renewal};
 use crate::proxy::policy::{BindingRef,VerifiedInputs};
-use std::time::{Duration,Instant};
+use std::time::Instant;
 
 #[derive(Clone,Copy)]
 struct Budget{started:super::super::BootstrapBudget,policy:tls_policy::Budget}
@@ -157,11 +157,12 @@ pub(in crate::proxy::policy::installation) fn perform(
 pub(in crate::proxy::policy::installation) struct Native;
 #[cfg(target_os="macos")]
 impl Inspector for Native{
-    fn observe(&mut self,source:&Source,jobs:JobState,guard:&mut dyn FnMut()->Result<()>,action:&mut dyn FnMut()->Result<()>)->Result<()>{components::verify_existing(source,jobs,guard,action)}
+    fn observe(&mut self,source:&Source,jobs:JobState,guard:&mut dyn FnMut()->Result<()>,action:&mut dyn FnMut()->Result<()>)->Result<()>{super::super::components::verify_existing(source,jobs,guard,action)}
 }
 #[cfg(target_os="macos")]
 impl Launcher for Native{
     fn check(&mut self,source:&Source,request:&Request,guard:&mut dyn FnMut()->Result<()>)->Result<()>{
+        use super::super::service_artifacts;
         let binaries=source.runtime_binding.installed_binaries()?;let expected=&binaries[0];
         let historical = source.runtime_binding.version() != env!("CARGO_PKG_VERSION");
         crate::proxy::install_operation::check_service(request,historical.then_some(expected),|file|{

@@ -1,6 +1,6 @@
 //! Root-private enrollment Store, with nonblocking locks and retained descriptors.
 use super::*;
-use aes_gcm::{Aes256Gcm,Nonce,aead::{Aead,KeyInit,Payload}};
+use aes_gcm::{Aes256Gcm,aead::{Aead,KeyInit,Payload}};
 
 fn optional(parent:&RootDirectory,name:&'static str,limit:usize)->Result<Option<Record>>{
     match parent.directory.open_regular(name,limit,true){
@@ -40,7 +40,7 @@ pub(super) fn load<'a>(parent:&'a RootDirectory,create:bool,lease:&impl Fn()->Re
         Some(record)=>{
             let bytes=record.bytes();if bytes.len()<29||bytes[0]!=1{return Err(refused());}
             let cipher=Aes256Gcm::new_from_slice(key.bytes()).map_err(|_|refused())?;
-            let plain=Zeroizing::new(cipher.decrypt(Nonce::from_slice(&bytes[1..13]),Payload{msg:&bytes[13..],aad:crate::AAD}).map_err(|_|refused())?);
+            let plain=Zeroizing::new(cipher.decrypt((&bytes[1..13]).try_into().map_err(|_|refused())?,Payload{msg:&bytes[13..],aad:crate::AAD}).map_err(|_|refused())?);
             super::super::PrivateState(serde_json::from_slice(&plain)?)
         },
     };
@@ -80,7 +80,7 @@ impl Registration<'_>{
         if plain.len()>crate::STATE_LIMIT-64{return Err(refused());}
         let mut nonce=[0u8;12];crate::fill_random(&mut nonce);
         let cipher=Aes256Gcm::new_from_slice(self.key.bytes()).map_err(|_|refused())?;
-        let encrypted=cipher.encrypt(Nonce::from_slice(&nonce),Payload{msg:&plain,aad:crate::AAD}).map_err(|_|refused())?;
+        let encrypted=cipher.encrypt((&nonce).try_into().map_err(|_|refused())?,Payload{msg:&plain,aad:crate::AAD}).map_err(|_|refused())?;
         let mut bytes=Zeroizing::new(Vec::with_capacity(13+encrypted.len()));bytes.push(1);bytes.extend_from_slice(&nonce);bytes.extend_from_slice(&encrypted);
         if self.state_record.is_some(){
             self.parent.directory.replace_existing_private_leased("state.bin",&bytes,crate::STATE_LIMIT,

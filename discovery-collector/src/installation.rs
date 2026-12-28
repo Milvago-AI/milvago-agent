@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 const MAX_PACKAGES: usize = 5000;
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct DpkgPage {
     packages: Vec<String>,
     saturated: bool,
@@ -92,6 +93,7 @@ pub fn dpkg_status(bytes: &[u8], budget: &Budget<'_>) -> Result<Vec<String>, &'s
     dpkg_page(bytes, budget, 1).map(|page| page.packages)
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn project_dpkg(snapshot: &mut Snapshot, packages: Result<DpkgPage, &'static str>) {
     let status = match packages {
         Ok(page) => {

@@ -30,7 +30,7 @@ struct Quota(AtomicUsize);
 impl Quota{
     fn new()->Arc<Self>{Arc::new(Self(AtomicUsize::new(0)))}
     fn reserve(self:&Arc<Self>)->Result<Slot,Error>{
-        self.0.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<LIMIT).then_some(n+1)).map_err(|_|Error::Capacity)?;
+        self.0.try_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<LIMIT).then_some(n+1)).map_err(|_|Error::Capacity)?;
         Ok(Slot(self.clone()))
     }
 }
@@ -142,6 +142,7 @@ pub(in crate::proxy) mod reviews;
 #[cfg(target_os="macos")]
 pub(in crate::proxy) mod flows;
 #[cfg(target_os="macos")]
+#[cfg_attr(target_os = "macos", allow(unused_imports))]
 pub(in crate::proxy) use flows::{FlowBroker,AcceptedChannel};
 
 fn rejected_message(error:&Error)->bool{
@@ -209,6 +210,7 @@ mod native{
 }
 
 #[cfg(target_os="macos")]
+#[cfg_attr(target_os = "macos", allow(unused_imports))]
 pub(in crate::proxy) use native::{Broker,DecisionWait,Reviewed};
 
 #[cfg(test)]

@@ -30,13 +30,13 @@ struct Publishing<'a>(&'a AtomicUsize);
 impl Drop for Publishing<'_> { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); } }
 impl Authority {
     pub fn new() -> Result<Self, Failure> {
-        let id = NEXT_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
+        let id = NEXT_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
             .map_err(|_| Failure::InspectionUnavailable)?;
         Ok(Self { id, writers: AtomicUsize::new(0), state: RwLock::new(State { epoch: 0, current: None }) })
     }
 
     fn publishing(&self) -> Result<Publishing<'_>, Failure> {
-        self.writers.fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| value.checked_add(1))
+        self.writers.try_update(Ordering::AcqRel, Ordering::Acquire, |value| value.checked_add(1))
             .map_err(|_| Failure::InspectionUnavailable)?;
         Ok(Publishing(&self.writers))
     }

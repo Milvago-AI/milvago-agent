@@ -1,5 +1,6 @@
 //! Private successor role: authenticate live parent/self, retain the original
 //! locks and recheck the old installation. No active state or quota is written.
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 use super::*;
 
 #[cfg(target_os="macos")]
