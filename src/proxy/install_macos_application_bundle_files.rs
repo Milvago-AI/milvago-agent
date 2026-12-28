@@ -1,7 +1,7 @@
 //! Fresh fixed composite tree. Interrupted or uncertain state is never adopted.
 use super::*;
 use super::super::application_bundle::{Input,Part,Boundary};
-use milvago_macos_artifact_identity::{ExpectedInstalledApplication,ApplicationNode,ApplicationsParentObservation,inspect_applications_parent};
+use milvago_macos_artifact_identity::{APPLICATION_FILES,APPLICATION_NODES,ExpectedInstalledApplication,ApplicationNode,ApplicationsParentObservation,inspect_applications_parent};
 use serde::Serialize;
 use sha2::{Digest,Sha256};
 use std::os::unix::fs::FileExt;
@@ -77,10 +77,10 @@ impl Applications{
 struct Tree{root:File,files:Vec<File>,nodes:Vec<Metadata>,directory:Metadata,layout:Vec<ApplicationNode>,edition:u32,stage:String,app:String,phase:Phase,started:super::super::BootstrapBudget}
 impl Tree{
     fn name(&self)->&str{if self.phase==Phase::Pending{&self.stage}else{&self.app}}
-    fn check(&self,parent:&Applications,parts:&[Part;53])->Result<()>{
+    fn check(&self,parent:&Applications,parts:&[Part;APPLICATION_FILES])->Result<()>{
         time(self.started)?;parent.check()?;named(&parent.file,self.name(),&self.root)?;
         if identity(&self.directory)!=identity(&protected_unix::acl_metadata(&self.root)?){return Err(refused());}flag(&self.root,if self.phase==Phase::Sealed{2}else{0})?;
-        let fds:Vec<_>=self.files.iter().map(AsRawFd::as_raw_fd).collect();if fds.len()!=78{return Err(refused());}
+        let fds:Vec<_>=self.files.iter().map(AsRawFd::as_raw_fd).collect();if fds.len()!=APPLICATION_NODES{return Err(refused());}
         let valid=unsafe{match self.phase{Phase::Sealed=>mlv_application_installed_tree_valid(self.root.as_raw_fd(),self.edition,fds.as_ptr()),Phase::Moving=>mlv_application_moving_tree_valid(self.root.as_raw_fd(),self.edition,fds.as_ptr()),_=>mlv_application_staged_tree_valid(self.root.as_raw_fd(),self.edition,fds.as_ptr())}};
         if valid!=1{return Err(refused());}
         for(i,file)in self.files.iter().enumerate(){let m=protected_unix::acl_metadata(file)?;if identity(&m)!=identity(&self.nodes[i])||m.dev()!=self.directory.dev(){return Err(refused());}flag(file,0)?;
@@ -115,8 +115,8 @@ fn copy(parent:&File,node:&ApplicationNode,part:Part,input:&impl Input,started:s
 pub(in crate::proxy::policy::installation) struct Published{tree:Tree,intent:Record,completion:std::sync::OnceLock<Record>,destination:Destination}
 impl Published{
     fn check_completion(&self,installation:&RootDirectory)->Result<()>{if let Some(record)=self.completion.get(){record.check_bytes(installation)?;}Ok(())}
-    pub(in crate::proxy::policy::installation) fn check(&self,parent:&Applications,installation:&RootDirectory,parts:&[Part;53])->Result<()>{installation.check()?;self.intent.check(installation)?;self.check_completion(installation)?;self.tree.check(parent,parts)}
-    pub(in crate::proxy::policy::installation) fn complete(&self,parent:&Applications,installation:&RootDirectory,parts:&[Part;53],mut guard:impl FnMut()->Result<()>)->Result<()>{
+    pub(in crate::proxy::policy::installation) fn check(&self,parent:&Applications,installation:&RootDirectory,parts:&[Part;APPLICATION_FILES])->Result<()>{installation.check()?;self.intent.check(installation)?;self.check_completion(installation)?;self.tree.check(parent,parts)}
+    pub(in crate::proxy::policy::installation) fn complete(&self,parent:&Applications,installation:&RootDirectory,parts:&[Part;APPLICATION_FILES],mut guard:impl FnMut()->Result<()>)->Result<()>{
         guard()?;self.check(parent,installation,parts)?;let complete=installation.create(self.destination.complete(),&serde_json::to_vec(&Completion{schema:2,intent_sha256:crate::sha256_hex(self.intent.bytes()),directory:Node::of_file(&self.tree.root)?,nodes:self.tree.files.iter().map(Node::of_file).collect::<std::io::Result<Vec<_>>>()?})?,0o600)?;complete.durable(installation)?;self.completion.set(complete).map_err(|_|refused())?;
         #[cfg(test)]fault(Fault::ApplicationComplete)?;
         guard()?;self.check(parent,installation,parts)?;self.check_completion(installation)?;guard()?;self.check(parent,installation,parts)
@@ -124,11 +124,11 @@ impl Published{
     pub(in crate::proxy::policy::installation) fn close(self)->Result<()>{let a=self.tree.close();let b=self.intent.close();let c=self.completion.into_inner().map(Record::close).transpose().map(|_|());a.and(b).and(c)}
 }
 #[allow(clippy::too_many_arguments)]
-pub(in crate::proxy::policy::installation) fn publish(parent:&Applications,installation:&RootDirectory,source:[u8;32],expected:&ExpectedInstalledApplication,input:&mut impl Input,parts:&[Part;53],started:impl Into<super::super::BootstrapBudget>,
+pub(in crate::proxy::policy::installation) fn publish(parent:&Applications,installation:&RootDirectory,source:[u8;32],expected:&ExpectedInstalledApplication,input:&mut impl Input,parts:&[Part;APPLICATION_FILES],started:impl Into<super::super::BootstrapBudget>,
     guard:impl FnMut()->Result<()>,lease:impl FnMut(Boundary)->Result<()>,staged:impl FnMut()->Result<()>)->Result<Published>{
     publish_into(parent,installation,source,expected,input,parts,started.into(),guard,lease,staged,Destination::Initial)
 }
-fn publish_into(parent:&Applications,installation:&RootDirectory,source:[u8;32],expected:&ExpectedInstalledApplication,input:&mut impl Input,parts:&[Part;53],started:super::super::BootstrapBudget,
+fn publish_into(parent:&Applications,installation:&RootDirectory,source:[u8;32],expected:&ExpectedInstalledApplication,input:&mut impl Input,parts:&[Part;APPLICATION_FILES],started:super::super::BootstrapBudget,
     mut guard:impl FnMut()->Result<()>,mut lease:impl FnMut(Boundary)->Result<()>,mut staged:impl FnMut()->Result<()>,destination:Destination)->Result<Published>{
     started.check()?;
     let stage=expected.staging_path().file_name().ok_or_else(refused)?.to_str().ok_or_else(refused)?.to_owned();
@@ -137,7 +137,7 @@ fn publish_into(parent:&Applications,installation:&RootDirectory,source:[u8;32],
     if source==[0;32]||!installation.private||installation.has_entry(destination.intent())?||installation.has_entry(destination.complete())?||parent.present(&stage)?||parent.present(&app)?{return Err(refused());}
     lease(Boundary::Progress)?;let intent=installation.create(destination.intent(),&serde_json::to_vec(&Intent{schema:1,operation:uuid::Uuid::new_v4(),source,parts_sha256:crate::sha256_hex(&serde_json::to_vec(&parts.to_vec())?)})?,0o600)?;intent.durable(installation)?;
     #[cfg(test)]fault(Fault::ApplicationIntent)?;
-    guard()?;input.check()?;let root=mkdir(&parent.file,&stage)?;let layout=expected.nodes().map_err(|_|refused())?;let mut files:Vec<File>=Vec::with_capacity(78);
+    guard()?;input.check()?;let root=mkdir(&parent.file,&stage)?;let layout=expected.nodes().map_err(|_|refused())?;let mut files:Vec<File>=Vec::with_capacity(APPLICATION_NODES);
     for node in &layout{guard()?;input.check()?;intent.check(installation)?;named(&parent.file,&stage,&root)?;let directory=node.parent().map_or(&root,|p|&files[p]);
         files.push(if let Some(file)=node.file(){copy(directory,node,parts[file.index()],input,started,&mut lease)?}else{mkdir(directory,node.name())?});}
     // All content writers are already closed. Directory permission changes

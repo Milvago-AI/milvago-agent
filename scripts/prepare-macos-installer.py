@@ -29,8 +29,9 @@ def module(name, filename):
 packet = module('installer_packet', 'pack-macos-release.py')
 resources = module('installer_resources', 'assemble-safari-resources.py')
 TARGETS = ('aarch64-apple-darwin', 'x86_64-apple-darwin')
-EXECUTABLES = (0, 1, 3, 4, 8, 20, 51)
-PLISTS = (2, 7, 19, 50)
+SEAL = 21 + len(packet.ASSETS)  # Safari resource seal, just before the provider files
+EXECUTABLES = (0, 1, 3, 4, 8, 20, SEAL + 2)
+PLISTS = (2, 7, 19, SEAL + 1)
 
 
 def require(value):
@@ -50,16 +51,16 @@ destination = packet.installer_destination
 def inspect_candidate(candidate, edition, release, target):
     """Format/consistency checks only. Native signature inspection remains mandatory."""
     sizes = [record[1].st_size for record in candidate.files]
-    require(sum(sizes[7:]) <= 128 * 1024 * 1024 and sum(sizes[21:49]) <= 16 * 1024 * 1024)
+    require(sum(sizes[7:]) <= 128 * 1024 * 1024 and sum(sizes[21:SEAL]) <= 16 * 1024 * 1024)
     for index in PLISTS:
         require(sizes[index] <= 65536)
-    for index in (5, 6, 10, 49, 58, 59):
+    for index in (5, 6, 10, SEAL, SEAL + 9, SEAL + 10):
         require(sizes[index] <= 2 * 1024 * 1024)
-    for index in (9, 57):
+    for index in (9, SEAL + 8):
         require(sizes[index] <= 128 * 1024)
-    for index in (*range(11, 19), *range(53, 57)):
+    for index in (*range(11, 19), *range(SEAL + 4, SEAL + 8)):
         require(sizes[index] <= 65536)
-    require(sizes[52] <= 8192)
+    require(sizes[SEAL + 3] <= 8192)
     cpu = 0x0100000C if target == TARGETS[0] else 0x01000007
     for index in EXECUTABLES:
         header = os.pread(candidate.files[index][0], 32, 0)

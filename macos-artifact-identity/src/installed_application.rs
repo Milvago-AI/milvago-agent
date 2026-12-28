@@ -36,16 +36,23 @@ impl ExpectedInstalledApplication{
     pub fn executable_sha256(&self)->[[u8;32];3]{self.native.roles.each_ref().map(|e|e.sha256)}
     pub fn staging_path(&self)->std::path::PathBuf{Path::new("/Applications").join(if self.native.roles[0].edition==0{".milvago-community-application.pending"}else{".milvago-commercial-application.pending"})}
     pub fn nodes(&self)->Result<Vec<ApplicationNode>,Error>{
-        let mut nodes=Vec::with_capacity(78);let mut file=0;
-        for index in 0..78{let(parent,name,maximum)=node(self.native.roles[0].edition,index)?;
+        let mut nodes=Vec::with_capacity(APPLICATION_NODES);let mut file=0;
+        for index in 0..APPLICATION_NODES as u32{let(parent,name,maximum)=node(self.native.roles[0].edition,index)?;
             if (parent<0&&index!=0)||(parent>=0&&parent as u32>=index){return Err(Error::Expected);}
             let part=if maximum==0{None}else{let value=ApplicationFile::from_index(file)?;file+=1;Some(value)};
             nodes.push(ApplicationNode{parent:if parent<0{None}else{Some(parent as usize)},name,file:part});
         }
-        if file!=53{return Err(Error::Expected);}Ok(nodes)
+        if file!=APPLICATION_FILES as u32{return Err(Error::Expected);}Ok(nodes)
     }
     fn name(&self)->&'static str{if self.native.roles[0].edition==0{"Milvago Community.app"}else{"Milvago Enterprise.app"}}
 }
+
+/// Nodes and files of the delivered application, with its stapled ticket.
+pub const APPLICATION_NODES:usize=50+crate::SAFARI_RESOURCE_COUNT;
+pub const APPLICATION_FILES:usize=25+crate::SAFARI_RESOURCE_COUNT;
+/// File indices of the Safari resources, then of the app, Safari and provider executables.
+pub const APPLICATION_RESOURCES:std::ops::Range<usize>=14..14+crate::SAFARI_RESOURCE_COUNT;
+pub const APPLICATION_EXECUTABLES:[usize;3]=[1,13,16+crate::SAFARI_RESOURCE_COUNT];
 
 /// Closed layout information, not an observation or a caller-supplied recipe.
 pub struct ApplicationNode{parent:Option<usize>,name:String,file:Option<ApplicationFile>}
@@ -60,15 +67,15 @@ impl ApplicationNode{
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct ApplicationFile(u32);
 impl ApplicationFile{
-    pub const ALL:[Self;53]={let mut all=[Self(0);53];let mut i=0;while i<53{all[i]=Self(i as u32);i+=1;}all};
-    pub fn from_index(index:u32)->Result<Self,Error>{if index<53{Ok(Self(index))}else{Err(Error::Expected)}}
+    pub const ALL:[Self;APPLICATION_FILES]={let mut all=[Self(0);APPLICATION_FILES];let mut i=0;while i<APPLICATION_FILES{all[i]=Self(i as u32);i+=1;}all};
+    pub fn from_index(index:u32)->Result<Self,Error>{if index<APPLICATION_FILES as u32{Ok(Self(index))}else{Err(Error::Expected)}}
     pub fn index(self)->usize{self.0 as usize}
     pub fn relative_path(self,edition:Edition)->Result<std::path::PathBuf,Error>{
         let edition=if edition==Edition::Community{0}else{1};let mut index=file_node(self)?.0;let mut names=Vec::new();
         loop{let(parent,name,_)=node(edition,index)?;names.push(name);if parent<0{break;}if parent as u32>=index{return Err(Error::Expected);}index=parent as u32;}
         Ok(names.into_iter().rev().collect())
     }
-    pub fn installed_mode(self)->u32{if matches!(self.0,1|13|44){0o755}else{0o644}}
+    pub fn installed_mode(self)->u32{if APPLICATION_EXECUTABLES.contains(&self.index()){0o755}else{0o644}}
     pub fn maximum_bytes(self)->Result<u64,Error>{Ok(file_node(self)?.1)}
 }
 fn node(edition:u32,index:u32)->Result<(i32,String,u64),Error>{
@@ -79,7 +86,7 @@ fn node(edition:u32,index:u32)->Result<(i32,String,u64),Error>{
     if name.is_empty()||name.contains('/')||matches!(name.as_str(),"."|".."){return Err(Error::Expected);}Ok((parent,name,limit))
 }
 fn file_node(file:ApplicationFile)->Result<(u32,u64),Error>{
-    let mut found=0;for index in 0..78{let(_,_,limit)=node(0,index)?;if limit!=0{if found==file.0{return Ok((index,limit));}found+=1;}}
+    let mut found=0;for index in 0..APPLICATION_NODES as u32{let(_,_,limit)=node(0,index)?;if limit!=0{if found==file.0{return Ok((index,limit));}found+=1;}}
     Err(Error::Expected)
 }
 fn admit_application(expected:&ExpectedInstalledApplication,facts:[NativeObservation;3])->Result<(),Error>{
@@ -93,15 +100,15 @@ fn admit_application(expected:&ExpectedInstalledApplication,facts:[NativeObserva
 #[derive(Default)]
 pub struct ApplicationSourcePart{bytes:u64,sha256:[u8;32]}
 impl ApplicationSourcePart{pub fn bytes(&self)->u64{self.bytes}pub fn sha256(&self)->&[u8;32]{&self.sha256}}
-fn admit_parts(expected:&ExpectedInstalledApplication,parts:&[ApplicationSourcePart;53])->Result<(),Error>{
+fn admit_parts(expected:&ExpectedInstalledApplication,parts:&[ApplicationSourcePart;APPLICATION_FILES])->Result<(),Error>{
     let mut total=0u64;let mut resources=0u64;
     for(file,part)in ApplicationFile::ALL.into_iter().zip(parts){
         if part.bytes==0||part.bytes>file_node(file)?.1||part.sha256==[0;32]{return Err(Error::Snapshot);}
         total=total.checked_add(part.bytes).ok_or(Error::Snapshot)?;
-        if (14..=41).contains(&file.index()){resources+=part.bytes;}
+        if APPLICATION_RESOURCES.contains(&file.index()){resources+=part.bytes;}
     }
     if total>LIMIT||resources>16*1024*1024{return Err(Error::Snapshot);}
-    for(i,index)in [1,13,44].into_iter().enumerate(){if parts[index].bytes!=expected.native.roles[i].bytes||parts[index].sha256!=expected.native.roles[i].sha256{return Err(Error::Snapshot);}}
+    for(i,index)in APPLICATION_EXECUTABLES.into_iter().enumerate(){if parts[index].bytes!=expected.native.roles[i].bytes||parts[index].sha256!=expected.native.roles[i].sha256{return Err(Error::Snapshot);}}
     Ok(())
 }
 struct Delivery{
@@ -227,10 +234,10 @@ pub fn inspect_applications_parent()->Result<ApplicationsParentObservation,Error
     #[cfg(target_os="macos")]{let mut handle=std::ptr::null_mut();native_result(unsafe{mlv_identity_applications_parent_open(&mut handle)})?;Ok(ApplicationsParentObservation{handle:Some(std::ptr::NonNull::new(handle).ok_or(Error::Snapshot)?)})}
     #[cfg(not(target_os="macos"))]{Err(Error::Unavailable)}
 }
-pub struct ApplicationSourceObservation{inner:Delivery,parts:[ApplicationSourcePart;53]}
+pub struct ApplicationSourceObservation{inner:Delivery,parts:[ApplicationSourcePart;APPLICATION_FILES]}
 impl ApplicationSourceObservation{
     pub fn matches(&self,expected:&ExpectedInstalledApplication)->bool{self.inner.expected==*expected}
-    pub fn parts(&self)->&[ApplicationSourcePart;53]{&self.parts}
+    pub fn parts(&self)->&[ApplicationSourcePart;APPLICATION_FILES]{&self.parts}
     pub fn check(&self)->Result<(),Error>{self.inner.check()}
     pub fn revalidate(&mut self)->Result<(),Error>{self.inner.revalidate()}
     pub fn close(self)->Result<(),Error>{self.inner.close()}
@@ -253,12 +260,12 @@ pub fn inspect_application_source(expected:&ExpectedInstalledApplication)->Resul
     #[cfg(not(target_os="macos"))]{let _=expected;Err(Error::Unavailable)}
 }
 
-/// All 53 files and their original native descriptors at one private release
+/// All files and their original native descriptors at one private release
 /// location. This is not the active application or a factory signing capture.
 pub struct ReleaseApplicationObservation{inner:ApplicationSourceObservation,location:ReleaseLocation}
 impl ReleaseApplicationObservation{
     pub fn matches(&self,expected:&ExpectedInstalledApplication,location:&ReleaseLocation)->bool{self.inner.matches(expected)&&self.location==*location}
-    pub fn parts(&self)->&[ApplicationSourcePart;53]{self.inner.parts()}
+    pub fn parts(&self)->&[ApplicationSourcePart;APPLICATION_FILES]{self.inner.parts()}
     pub fn check(&self)->Result<(),Error>{self.inner.check()}
     pub fn revalidate(&mut self)->Result<(),Error>{self.inner.revalidate()}
     pub fn read(&self,file:ApplicationFile,offset:u64,bytes:&mut[u8])->Result<usize,Error>{self.inner.read(file,offset,bytes)}
@@ -288,7 +295,7 @@ mod release_tests{
             let e=ExpectedInstalledApplication::new(edition,"AAAAAAAAAA","9.99.2",&"11".repeat(32),Architecture::Arm64,std::array::from_fn(|i|CapturedReviewPart::new(4096,&hex(&[i as u8+1;32])).unwrap()),[[7;20],[8;20]],[[9;20],[10;20],[11;20]],[7;20]).unwrap();
             for stage in [ReleaseStage::Source,ReleaseStage::Staging]{
                 let location=ReleaseLocation::new("12345678-1234-4234-9234-123456789abc",stage).unwrap();
-                assert_eq!(e.release_path(&location).unwrap(),location.path(edition).unwrap().join(e.name()));assert_eq!(e.nodes().unwrap().len(),78);
+                assert_eq!(e.release_path(&location).unwrap(),location.path(edition).unwrap().join(e.name()));assert_eq!(e.nodes().unwrap().len(),APPLICATION_NODES);
                 assert_ne!(e.release_path(&location).unwrap(),e.path());assert_ne!(e.release_path(&location).unwrap(),e.source_path());assert_ne!(e.release_path(&location).unwrap(),e.staging_path());
                 #[cfg(not(target_os="macos"))]assert!(matches!(inspect_release_application(&e,&location),Err(Error::Unavailable)));
             }

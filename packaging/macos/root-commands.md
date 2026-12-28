@@ -49,7 +49,7 @@ retry behavior and limits. None authorizes a different executable or release.
 `prepare-macos-campaign` takes no arguments or input. On an enrolled Mac it
 reads the service’s staged offer and confirms the offer and the signed runtime
 with the enrolled server. It verifies the package under the enrolled Developer
-ID team, checks the Apple Installer receipt and imports the 60 payload files
+ID team, checks the Apple Installer receipt and imports the 66 payload files
 for this Mac’s architecture. The maintenance job uses the executable preparation
 receipt to decide when to run this work. Service activation still requires a
 subsequent release transition.
@@ -134,11 +134,11 @@ records expected candidate metadata without installing or executing it.
 packet from stdin. It creates the fixed private source tree, validates every
 file and the native signed artifacts, then records the imported receipt required
 by staging. Its [release contract](release-transition.md) defines the closed
-60-file format, original budgets, refusal of partial imports and complete retries.
+66-file format, original budgets, refusal of partial imports and complete retries.
 
 `stage-macos-release-transition` takes no arguments or stdin. It combines the
 retained admission, independent native input/output readers and the private
-60-file copier, then records a durable complete staging receipt. Complete
+66-file copier, then records a durable complete staging receipt. Complete
 retries validate the original objects and repeat durability barriers. Partial
 or unreceipted trees are preserved and refused. The same [release contract](release-transition.md)
 describes its bounds and the packaging, active-selection and handoff work

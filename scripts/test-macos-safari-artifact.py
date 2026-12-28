@@ -8,6 +8,8 @@ HERE=Path(__file__).parent
 def module(name,path):
     spec=importlib.util.spec_from_file_location(name,path);value=importlib.util.module_from_spec(spec);spec.loader.exec_module(value);return value
 b=module('safari_entry_resources',HERE/'assemble-safari-resources.py')
+RESOURCES=1+len(b.ASSETS)  # and the manifest
+PROVIDER=13+RESOURCES  # first provider file of the application payload
 a=module('safari_entry_artifact',HERE/'macos-artifact.py')
 e=module('safari_entry_trace',HERE/'macos-safari-artifact.py')
 parser=argparse.ArgumentParser()
@@ -41,11 +43,11 @@ class CapturePart(ctypes.Structure):
 
 
 class NativeUnsignedSafari(ctypes.Structure):
-    _fields_=[('info',CapturePart),('executable',CapturePart),('resources',CapturePart*28)]
+    _fields_=[('info',CapturePart),('executable',CapturePart),('resources',CapturePart*RESOURCES)]
 
 
 class NativeSignedSafari(ctypes.Structure):
-    _fields_=[('safari',NativeExpected),('info',CapturePart),('seal',CapturePart),('resources',CapturePart*28),('pins_size',ctypes.c_uint32),('pins_bytes',ctypes.c_uint8*16384)]
+    _fields_=[('safari',NativeExpected),('info',CapturePart),('seal',CapturePart),('resources',CapturePart*RESOURCES),('pins_size',ctypes.c_uint32),('pins_bytes',ctypes.c_uint8*16384)]
 
 
 class NativeUnsignedProvider(ctypes.Structure):
@@ -108,7 +110,7 @@ class NativeReader:
         assert 64<=len(before)<len(after)<=128*1024*1024
         # Resource bytes and signature allocation below are synthetic. Only
         # the unsigned executable comes from the real Safari cross-link.
-        resources=[b'resource-'+str(i).encode()for i in range(28)];info=b'captured-info';descriptors=[[],[]];paths=[]
+        resources=[b'resource-'+str(i).encode()for i in range(RESOURCES)];info=b'captured-info';descriptors=[[],[]];paths=[]
         part=lambda raw:CapturePart(len(raw),(ctypes.c_uint8*32).from_buffer_copy(hashlib.sha256(raw).digest()))
         unsigned=NativeUnsignedSafari();signed=NativeSignedSafari();unsigned.info=signed.info=part(info);unsigned.executable=part(before)
         signed.safari.profile=5;signed.safari.count=1;signed.safari.cpus[0]=cpu;signed.safari.bytes=len(after)
@@ -121,7 +123,7 @@ class NativeReader:
                     view=memoryview(raw)
                     while view:
                         count=os.write(fd,view);assert count>0;view=view[count:]
-            left=(ctypes.c_int*30)(*descriptors[0]);right=(ctypes.c_int*30)(*descriptors[1]);return self.delta(left,right,ctypes.byref(unsigned),ctypes.byref(signed))==1
+            left=(ctypes.c_int*(2+RESOURCES))(*descriptors[0]);right=(ctypes.c_int*(2+RESOURCES))(*descriptors[1]);return self.delta(left,right,ctypes.byref(unsigned),ctypes.byref(signed))==1
         finally:
             for row in descriptors:
                 for fd in row:os.close(fd)
@@ -133,17 +135,17 @@ class NativeReader:
         # neither a real Provider link nor a signature or whole-bundle fixture.
         cpu=0x100000c if args.target.startswith('aarch64')else 0x1000007
         binaries=[app,safari,app];outputs=[signing_allocation(raw)for raw in binaries]
-        rows=[b'outer-info',app,b'opaque-profile',*[b'locale-'+str(i).encode()for i in range(8)],b'safari-info',safari,*[b'resource-'+str(i).encode()for i in range(28)],b'provider-info',app,b'pins',*[b'provider-locale-'+str(i).encode()for i in range(4)],b'opaque-profile']
-        assert len(rows)==49;other=list(rows)
-        for i,raw in zip((1,12,42),outputs):other[i]=raw
+        rows=[b'outer-info',app,b'opaque-profile',*[b'locale-'+str(i).encode()for i in range(8)],b'safari-info',safari,*[b'resource-'+str(i).encode()for i in range(RESOURCES)],b'provider-info',app,b'pins',*[b'provider-locale-'+str(i).encode()for i in range(4)],b'opaque-profile']
+        assert len(rows)==21+RESOURCES;other=list(rows)
+        for i,raw in zip((1,12,PROVIDER+1),outputs):other[i]=raw
         part=lambda raw:CapturePart(len(raw),(ctypes.c_uint8*32).from_buffer_copy(hashlib.sha256(raw).digest()))
         unsigned=NativeUnsignedApplication();signed=NativeSignedApplication()
         unsigned.info=signed.info=part(rows[0]);unsigned.executable=part(app);unsigned.profile=signed.profile=part(rows[2]);signed.seal=part(b'outer-seal')
         for i in range(8):unsigned.locales[i]=signed.locales[i]=part(rows[3+i])
         unsigned.safari.info=signed.safari.info=part(rows[11]);unsigned.safari.executable=part(safari);signed.safari.seal=part(b'safari-seal')
-        for i in range(28):unsigned.safari.resources[i]=signed.safari.resources[i]=part(rows[13+i])
-        unsigned.provider.info=signed.provider.info=part(rows[41]);unsigned.provider.executable=part(app);unsigned.provider.pins=signed.provider.pins=part(rows[43]);unsigned.provider.profile=signed.provider.profile=part(rows[48]);signed.provider.seal=part(b'provider-seal')
-        for i in range(4):unsigned.provider.locales[i]=signed.provider.locales[i]=part(rows[44+i])
+        for i in range(RESOURCES):unsigned.safari.resources[i]=signed.safari.resources[i]=part(rows[13+i])
+        unsigned.provider.info=signed.provider.info=part(rows[PROVIDER]);unsigned.provider.executable=part(app);unsigned.provider.pins=signed.provider.pins=part(rows[PROVIDER+2]);unsigned.provider.profile=signed.provider.profile=part(rows[PROVIDER+7]);signed.provider.seal=part(b'provider-seal')
+        for i in range(4):unsigned.provider.locales[i]=signed.provider.locales[i]=part(rows[PROVIDER+3+i])
         for identity,role,raw in zip((signed.application,signed.safari.safari,signed.provider.provider),(6,5,4),outputs):
             identity.profile=role;identity.edition=int(args.edition=='commercial');identity.count=1;identity.cpus[0]=cpu;identity.bytes=len(raw);identity.sha256=(ctypes.c_uint8*32).from_buffer_copy(hashlib.sha256(raw).digest())
         descriptors=[[],[]];paths=[]
@@ -153,27 +155,27 @@ class NativeReader:
                     path='/scratch/application-delta-'+str(side)+'-'+str(i);fd=os.open(path,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600);paths.append(path);descriptors[side].append(fd);view=memoryview(raw)
                     while view:
                         count=os.write(fd,view);assert count>0;view=view[count:]
-            left=(ctypes.c_int*49)(*descriptors[0]);right=(ctypes.c_int*49)(*descriptors[1])
+            left=(ctypes.c_int*(21+RESOURCES))(*descriptors[0]);right=(ctypes.c_int*(21+RESOURCES))(*descriptors[1])
             def accepted():
                 self.application_calls+=1;return self.application_delta(left,right,ctypes.byref(unsigned),ctypes.byref(signed))==1
             assert accepted()
             for side,contents in enumerate((rows,other)):
                 for i,raw in enumerate(contents):
-                    if i in (1,12,42):continue
+                    if i in (1,12,PROVIDER+1):continue
                     assert os.pwrite(descriptors[side][i],bytes([raw[0]^1]),0)==1
                     assert not accepted(),(side,i)
                     assert os.pwrite(descriptors[side][i],raw[:1],0)==1
                     assert accepted(),('restored',side,i)
-            for i in (1,12,42):
+            for i in (1,12,PROVIDER+1):
                 raw=other[i];position=32;entry=None
                 for _ in range(struct.unpack_from('<I',raw,16)[0]):
                     cmd,size=struct.unpack_from('<2I',raw,position)
                     if cmd==0x80000028:entry=struct.unpack_from('<Q',raw,position+8)[0]
                     position+=size
                 assert entry is not None;assert os.pwrite(descriptors[1][i],bytes([raw[entry]^1]),entry)==1;assert not accepted();assert os.pwrite(descriptors[1][i],raw[entry:entry+1],entry)==1;assert accepted()
-            original=right[48]
-            for alias in (left[2],right[2]):right[48]=alias;assert not accepted()
-            right[48]=original;assert accepted()
+            original=right[PROVIDER+7]
+            for alias in (left[2],right[2]):right[PROVIDER+7]=alias;assert not accepted()
+            right[PROVIDER+7]=original;assert accepted()
             unsigned.info.sha256[0]^=1;assert not accepted();unsigned.info.sha256[0]^=1;assert accepted()
         finally:
             for row in descriptors:

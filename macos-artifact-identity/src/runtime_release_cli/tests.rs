@@ -15,7 +15,7 @@ fn application_request()->Value{
     let runtime=request();let part=|bytes,n|json!({"bytes":bytes,"sha256":hex(&[n;32])});
     let mut provider=runtime["provider"].clone();provider.as_object_mut().unwrap().remove("artifact");provider.as_object_mut().unwrap().remove("build_input");
     let mut unsigned_provider=runtime["provider"]["build_input"].clone();unsigned_provider.as_object_mut().unwrap().remove("artifact");
-    let resources=(0..28).map(|i|part(128,54+i)).collect::<Vec<_>>();let locales=(0..8).map(|i|part(128,86+i)).collect::<Vec<_>>();
+    let resources=(0..crate::SAFARI_RESOURCE_COUNT as u8).map(|i|part(128,200+i)).collect::<Vec<_>>();let locales=(0..8).map(|i|part(128,86+i)).collect::<Vec<_>>();
     let pins=serde_json::to_string(&json!({"schema":1,"edition":"community","release":"9.99.1","team_id":"AAAAAAAAAA","agent_cdhashes":[hex(&[21;20]),hex(&[22;20])]})).unwrap();
     let app=json!({"schema":1,"role":"application-bundle","edition":"community","team_id":"AAAAAAAAAA","release":"9.99.1","source_sha256":hex(&[17;32]),"architectures":["aarch64-apple-darwin"],"artifact":"/signed/Milvago Community.app","root_agent_pins":hex(ExpectedApplicationAgentPins::new(Edition::Community,"AAAAAAAAAA","9.99.1",&hex(&[17;32]),Architecture::Arm64,[21;20]).unwrap().encoded()),
         "executable":part(32768,82),"info":part(128,83),"provisioning_profile":part(128,84),"resource_seal":part(128,85),"locales":locales,

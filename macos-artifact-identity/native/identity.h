@@ -2,6 +2,23 @@
 #define MILVAGO_ARTIFACT_IDENTITY_H
 #include <stdint.h>
 #include <stddef.h>
+/* Every closed size below follows from the number of Safari resources: a new
+ * extension file changes this line, the name list in safari.c and SAFARI_RESOURCES. */
+enum {
+    MLV_SAFARI_RESOURCES=34,
+    MLV_SAFARI_PAYLOADS=2+MLV_SAFARI_RESOURCES,      /* Info.plist, executable, resources */
+    MLV_SAFARI_FILES=MLV_SAFARI_PAYLOADS+1,          /* and the resource seal */
+    MLV_SAFARI_NODES=4+MLV_SAFARI_FILES,             /* and four directories */
+    MLV_SAFARI_SEAL_NODE=MLV_SAFARI_NODES-1,
+    MLV_APPLICATION_NODES=25+MLV_SAFARI_NODES+17,    /* containing app, Safari, provider */
+    MLV_APPLICATION_FILES=12+MLV_SAFARI_FILES+9,
+    MLV_APPLICATION_PAYLOADS=MLV_APPLICATION_FILES-3, /* without the three seals */
+    MLV_DELIVERY_NODES=MLV_APPLICATION_NODES+1,      /* and the stapled ticket */
+    MLV_DELIVERY_FILES=MLV_APPLICATION_FILES+1,
+    MLV_PROVIDER_NODE=25+MLV_SAFARI_NODES,           /* first provider node, file and payload */
+    MLV_PROVIDER_FILE=12+MLV_SAFARI_FILES,
+    MLV_PROVIDER_PAYLOAD=11+MLV_SAFARI_PAYLOADS
+};
 typedef struct {uint32_t stage;char operation[37];} mlv_release_location;
 int mlv_release_location_valid(const mlv_release_location *location);
 int mlv_release_location_path(const mlv_release_location *location,uint32_t edition,uint32_t role,char *output,size_t capacity);
@@ -52,8 +69,8 @@ int mlv_review_bundle_delta(const int input[3],const int output[3],const mlv_rev
 size_t mlv_review_unsigned_size(void);
 typedef struct {mlv_identity_expected provider;mlv_identity_build_input info,pins,profile,seal,locales[4];uint32_t pins_size;uint8_t pins_bytes[8192];} mlv_provider_expected;
 typedef struct {mlv_identity_build_input info,executable,pins,locales[4],profile;} mlv_provider_unsigned;
-typedef struct {mlv_identity_expected safari;mlv_identity_build_input info,seal,resources[28];uint32_t pins_size;uint8_t pins_bytes[16384];} mlv_safari_expected;
-typedef struct {mlv_identity_build_input info,executable,resources[28];} mlv_safari_unsigned;
+typedef struct {mlv_identity_expected safari;mlv_identity_build_input info,seal,resources[MLV_SAFARI_RESOURCES];uint32_t pins_size;uint8_t pins_bytes[16384];} mlv_safari_expected;
+typedef struct {mlv_identity_build_input info,executable,resources[MLV_SAFARI_RESOURCES];} mlv_safari_unsigned;
 typedef struct {mlv_identity_expected application;mlv_identity_build_input info,profile,seal,locales[8];mlv_safari_expected safari;mlv_provider_expected provider;uint8_t root_agent_pins[128];} mlv_application_expected;
 typedef struct {mlv_identity_build_input info,executable,profile,locales[8];mlv_safari_unsigned safari;mlv_provider_unsigned provider;} mlv_application_unsigned;
 /* Operational expectations from a verified complete release, never factory
@@ -83,20 +100,20 @@ int mlv_application_delivery_node(uint32_t edition,uint32_t index,int32_t *paren
 enum { MLV_APPLICATION_LOCATION_SOURCE=1,MLV_APPLICATION_LOCATION_STAGED=2,MLV_APPLICATION_LOCATION_RELEASE=4 };
 int32_t mlv_application_delivery_kind(int32_t location);
 const char *mlv_application_delivery_root_name(uint32_t edition,int32_t location);
-int mlv_application_source_tree_open(int root,uint32_t edition,int fds[78]);
-int mlv_application_source_tree_valid(int root,uint32_t edition,const int fds[78]);
-int mlv_application_installed_tree_open(int root,uint32_t edition,int fds[78]);
-int mlv_application_installed_tree_valid(int root,uint32_t edition,const int fds[78]);
-int mlv_application_staged_tree_open(int root,uint32_t edition,int fds[78]);
-int mlv_application_staged_tree_valid(int root,uint32_t edition,const int fds[78]);
+int mlv_application_source_tree_open(int root,uint32_t edition,int fds[MLV_DELIVERY_NODES]);
+int mlv_application_source_tree_valid(int root,uint32_t edition,const int fds[MLV_DELIVERY_NODES]);
+int mlv_application_installed_tree_open(int root,uint32_t edition,int fds[MLV_DELIVERY_NODES]);
+int mlv_application_installed_tree_valid(int root,uint32_t edition,const int fds[MLV_DELIVERY_NODES]);
+int mlv_application_staged_tree_open(int root,uint32_t edition,int fds[MLV_DELIVERY_NODES]);
+int mlv_application_staged_tree_valid(int root,uint32_t edition,const int fds[MLV_DELIVERY_NODES]);
 /* Metadata only, for an already retained installed tree during its owned move.
  * It does not admit an activation or reconstruct an interrupted transaction. */
-int mlv_application_moving_tree_valid(int root,uint32_t edition,const int fds[78]);
+int mlv_application_moving_tree_valid(int root,uint32_t edition,const int fds[MLV_DELIVERY_NODES]);
 int mlv_application_activation_markers_absent(int parent);
-int mlv_application_delivery_tree_close(int fds[78]);
+int mlv_application_delivery_tree_close(int fds[MLV_DELIVERY_NODES]);
 size_t mlv_installed_application_expected_size(void);
 int mlv_installed_application_expected_valid(const mlv_installed_application_expected *expected);
-int32_t mlv_identity_application_source_open(const mlv_installed_application_expected *expected,void **handle,mlv_identity_observation output[3],mlv_identity_build_input parts[53]);
+int32_t mlv_identity_application_source_open(const mlv_installed_application_expected *expected,void **handle,mlv_identity_observation output[3],mlv_identity_build_input parts[MLV_DELIVERY_FILES]);
 int32_t mlv_identity_application_installed_open(const mlv_installed_application_expected *expected,void **handle,mlv_identity_observation output[3]);
 int32_t mlv_identity_application_staged_open(const mlv_installed_application_expected *expected,void **handle,mlv_identity_observation output[3]);
 int32_t mlv_identity_application_replacement_open(const mlv_installed_application_expected *expected,void **handle,mlv_identity_observation output[3]);
@@ -110,13 +127,13 @@ int32_t mlv_identity_application_source_read(void *handle,uint32_t part,uint64_t
 int32_t mlv_identity_application_delivery_close(void *handle);
 int32_t mlv_identity_inspect_application_bundle(const char *path,const mlv_application_expected *expected,mlv_identity_observation output[3]);
 int32_t mlv_identity_inspect_application_build(const char *input_path,const char *signed_path,const mlv_application_expected *expected,const mlv_application_unsigned *input,mlv_identity_observation output[3]);
-int mlv_application_bundle_delta(const int input[49],const int output[49],const mlv_application_unsigned *before,const mlv_application_expected *after);
-int mlv_application_build_captures(const mlv_application_unsigned *before,const mlv_application_expected *after,mlv_identity_build_input captures[2][49]);
-int mlv_application_tree_open(int root,uint32_t edition,int app[25],int safari[35],int provider[17]);
-int mlv_application_tree_valid(int root,uint32_t edition,const int app[25],const int safari[35],const int provider[17]);
-int mlv_application_unsigned_tree_open(int root,uint32_t edition,int app[25],int safari[35],int provider[17]);
-int mlv_application_unsigned_tree_valid(int root,uint32_t edition,const int app[25],const int safari[35],const int provider[17]);
-int mlv_application_tree_close(int app[25],int safari[35],int provider[17]);
+int mlv_application_bundle_delta(const int input[MLV_APPLICATION_PAYLOADS],const int output[MLV_APPLICATION_PAYLOADS],const mlv_application_unsigned *before,const mlv_application_expected *after);
+int mlv_application_build_captures(const mlv_application_unsigned *before,const mlv_application_expected *after,mlv_identity_build_input captures[2][MLV_APPLICATION_PAYLOADS]);
+int mlv_application_tree_open(int root,uint32_t edition,int app[25],int safari[MLV_SAFARI_NODES],int provider[17]);
+int mlv_application_tree_valid(int root,uint32_t edition,const int app[25],const int safari[MLV_SAFARI_NODES],const int provider[17]);
+int mlv_application_unsigned_tree_open(int root,uint32_t edition,int app[25],int safari[MLV_SAFARI_NODES],int provider[17]);
+int mlv_application_unsigned_tree_valid(int root,uint32_t edition,const int app[25],const int safari[MLV_SAFARI_NODES],const int provider[17]);
+int mlv_application_tree_close(int app[25],int safari[MLV_SAFARI_NODES],int provider[17]);
 size_t mlv_application_expected_size(void);
 size_t mlv_application_safari_offset(void);
 size_t mlv_application_provider_offset(void);
@@ -124,15 +141,15 @@ size_t mlv_application_unsigned_size(void);
 size_t mlv_application_unsigned_safari_offset(void);
 size_t mlv_application_unsigned_provider_offset(void);
 int32_t mlv_identity_inspect_safari_build(const char *input_path,const char *signed_path,const mlv_safari_expected *expected,const mlv_safari_unsigned *input,mlv_identity_observation *output);
-int mlv_safari_unsigned_tree_open(int root,int fds[35]);
-int mlv_safari_unsigned_tree_valid(int root,const int fds[35]);
-int mlv_safari_bundle_delta(const int input[30],const int output[30],const mlv_safari_unsigned *before,const mlv_safari_expected *after);
+int mlv_safari_unsigned_tree_open(int root,int fds[MLV_SAFARI_NODES]);
+int mlv_safari_unsigned_tree_valid(int root,const int fds[MLV_SAFARI_NODES]);
+int mlv_safari_bundle_delta(const int input[MLV_SAFARI_PAYLOADS],const int output[MLV_SAFARI_PAYLOADS],const mlv_safari_unsigned *before,const mlv_safari_expected *after);
 size_t mlv_safari_unsigned_size(void);
 size_t mlv_safari_unsigned_resources_offset(void);
 int32_t mlv_identity_inspect_safari_bundle(const char *path,const mlv_safari_expected *expected,mlv_identity_observation *output);
-int mlv_safari_tree_open(int root,int fds[35]);
-int mlv_safari_tree_valid(int root,const int fds[35]);
-int mlv_safari_tree_close(int fds[35]);
+int mlv_safari_tree_open(int root,int fds[MLV_SAFARI_NODES]);
+int mlv_safari_tree_valid(int root,const int fds[MLV_SAFARI_NODES]);
+int mlv_safari_tree_close(int fds[MLV_SAFARI_NODES]);
 int mlv_safari_entry_matches(int fd,const mlv_identity_expected *expected,const uint8_t *pins,size_t pins_size);
 size_t mlv_safari_expected_size(void);
 size_t mlv_safari_resources_offset(void);

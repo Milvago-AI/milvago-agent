@@ -34,11 +34,11 @@ fn part(bytes:u64,n:u8)->CapturedReviewPart{CapturedReviewPart::new(bytes,&hex(&
 fn expected()->ExpectedInstalledApplication{make(Edition::Community,Architecture::Arm64,[4096,8192,16384],[[7;20],[8;20]],[[9;20],[10;20],[11;20]]).unwrap()}
 fn make(edition:Edition,architecture:Architecture,sizes:[u64;3],agents:[[u8;20];2],pins:[[u8;20];3])->Result<ExpectedInstalledApplication,Error>{ExpectedInstalledApplication::new(edition,"AAAAAAAAAA","9.99.1",&"11".repeat(32),architecture,std::array::from_fn(|i|part(sizes[i],i as u8+1)),agents,pins,[7;20])}
 fn facts(e:&ExpectedInstalledApplication)->[NativeObservation;3]{std::array::from_fn(|i|{let r=&e.native.roles[i];let mut f=NativeObservation{bytes:r.bytes,sha256:r.sha256,count:1,..Default::default()};f.slices[0]=NativeSlice{cpu:r.cpus[0],algorithm:2,flags:0x12000,cdhash:e.native.cdhashes[i]};f})}
-fn parts(e:&ExpectedInstalledApplication)->[ApplicationSourcePart;53]{std::array::from_fn(|i|if let Some(role)=[1,13,44].iter().position(|n|*n==i){ApplicationSourcePart{bytes:e.native.roles[role].bytes,sha256:e.native.roles[role].sha256}}else{ApplicationSourcePart{bytes:16,sha256:[i as u8+1;32]}})}
+fn parts(e:&ExpectedInstalledApplication)->[ApplicationSourcePart;APPLICATION_FILES]{std::array::from_fn(|i|if let Some(role)=APPLICATION_EXECUTABLES.iter().position(|n|*n==i){ApplicationSourcePart{bytes:e.native.roles[role].bytes,sha256:e.native.roles[role].sha256}}else{ApplicationSourcePart{bytes:16,sha256:[i as u8+1;32]}})}
 #[test]fn application_delivery_layout_nodes_join_every_file_id_without_a_caller_recipe(){
-    for edition in [Edition::Community,Edition::Commercial]{let e=make(edition,Architecture::Arm64,[4096;3],[[7;20],[8;20]],[[9;20],[10;20],[11;20]]).unwrap();let nodes=e.nodes().unwrap();assert_eq!(nodes.len(),78);assert_eq!(nodes.iter().filter(|n|n.file().is_some()).count(),53);
+    for edition in [Edition::Community,Edition::Commercial]{let e=make(edition,Architecture::Arm64,[4096;3],[[7;20],[8;20]],[[9;20],[10;20],[11;20]]).unwrap();let nodes=e.nodes().unwrap();assert_eq!(nodes.len(),APPLICATION_NODES);assert_eq!(nodes.iter().filter(|n|n.file().is_some()).count(),APPLICATION_FILES);
         let mut paths:Vec<std::path::PathBuf>=Vec::new();let mut files=Vec::new();for(i,n)in nodes.iter().enumerate(){assert!(n.parent().is_some_and(|p|p<i)||i==0&&n.parent().is_none());let path=n.parent().map_or_else(||std::path::PathBuf::from(n.name()),|p|paths[p].join(n.name()));if let Some(f)=n.file(){assert_eq!(path,f.relative_path(edition).unwrap());assert_eq!(n.installed_mode(),f.installed_mode());files.push(f.index());}else{assert_eq!(n.installed_mode(),0o755);}paths.push(path);}
-        assert_eq!(files,(0..53).collect::<Vec<_>>());assert_eq!([12,30,69].map(|n|nodes[n].file().unwrap().index()),[1,13,44]);assert_ne!(e.staging_path(),e.path());assert!(e.staging_path().file_name().unwrap().to_str().unwrap().starts_with(".milvago-"));
+        assert_eq!(files,(0..APPLICATION_FILES).collect::<Vec<_>>());assert_eq!([12,30,APPLICATION_NODES-9].map(|n|nodes[n].file().unwrap().index()),APPLICATION_EXECUTABLES);assert_ne!(e.staging_path(),e.path());assert!(e.staging_path().file_name().unwrap().to_str().unwrap().starts_with(".milvago-"));
     }
 }
 #[cfg(not(target_os="macos"))]
@@ -77,16 +77,16 @@ fn parts(e:&ExpectedInstalledApplication)->[ApplicationSourcePart;53]{std::array
     }
 }
 #[test]fn application_delivery_closed_file_ids_paths_and_executable_permissions_match_all_three_roles(){
-    assert!(ApplicationFile::from_index(53).is_err()&&ApplicationFile::from_index(u32::MAX).is_err());
-    for edition in [Edition::Community,Edition::Commercial]{let paths=ApplicationFile::ALL.map(|f|f.relative_path(edition).unwrap());assert_eq!(paths.iter().collect::<std::collections::BTreeSet<_>>().len(),53);
+    assert!(ApplicationFile::from_index(APPLICATION_FILES as u32).is_err()&&ApplicationFile::from_index(u32::MAX).is_err());
+    for edition in [Edition::Community,Edition::Commercial]{let paths=ApplicationFile::ALL.map(|f|f.relative_path(edition).unwrap());assert_eq!(paths.iter().collect::<std::collections::BTreeSet<_>>().len(),APPLICATION_FILES);
         for(i,name)in [(1,"Contents/MacOS/milvago-safari-app"),(13,"Contents/PlugIns/Milvago Safari.appex/Contents/MacOS/milvago-safari-extension")]{assert_eq!(paths[i],Path::new(name));}
-        let sub=if edition==Edition::Community{"community"}else{"commercial"};assert_eq!(paths[44],Path::new(&format!("Contents/Library/SystemExtensions/ai.milvago.{sub}.network-proxy.systemextension/Contents/MacOS/milvago-network-proxy")));
-        assert_eq!(ApplicationFile::ALL.iter().filter(|f|f.installed_mode()==0o755).map(|f|f.index()).collect::<Vec<_>>(),[1,13,44]);
+        let sub=if edition==Edition::Community{"community"}else{"commercial"};assert_eq!(paths[APPLICATION_EXECUTABLES[2]],Path::new(&format!("Contents/Library/SystemExtensions/ai.milvago.{sub}.network-proxy.systemextension/Contents/MacOS/milvago-network-proxy")));
+        assert_eq!(ApplicationFile::ALL.iter().filter(|f|f.installed_mode()==0o755).map(|f|f.index()).collect::<Vec<_>>(),APPLICATION_EXECUTABLES);
         for(file,path)in ApplicationFile::ALL.into_iter().zip(paths){assert!(path.is_relative()&&!path.components().any(|c|matches!(c,std::path::Component::ParentDir)));assert!(file_node(file).unwrap().1>0);}
     }
 }
 #[test]fn application_delivery_ticket_has_a_distinct_bounded_readonly_file_id(){
-    let ticket=ApplicationFile::from_index(52).unwrap();
+    let ticket=ApplicationFile::from_index(APPLICATION_FILES as u32-1).unwrap();
     for edition in [Edition::Community,Edition::Commercial]{
         assert_eq!(ticket.relative_path(edition).unwrap(),Path::new("Contents/CodeResources"));
         assert_ne!(ticket.relative_path(edition).unwrap(),ApplicationFile::from_index(3).unwrap().relative_path(edition).unwrap());
@@ -97,8 +97,8 @@ fn parts(e:&ExpectedInstalledApplication)->[ApplicationSourcePart;53]{std::array
     let e=expected();admit_parts(&e,&parts(&e)).unwrap();
     for file in ApplicationFile::ALL{let i=file.index();for size in [0,file_node(file).unwrap().1+1,u64::MAX]{let mut p=parts(&e);p[i].bytes=size;assert_eq!(admit_parts(&e,&p),Err(Error::Snapshot));}
         let mut p=parts(&e);p[i].sha256=[0;32];assert_eq!(admit_parts(&e,&p),Err(Error::Snapshot));}
-    for i in [1,13,44]{let mut p=parts(&e);p[i].bytes+=1;assert_eq!(admit_parts(&e,&p),Err(Error::Snapshot));let mut p=parts(&e);p[i].sha256[0]^=1;assert_eq!(admit_parts(&e,&p),Err(Error::Snapshot));}
-    let mut p=parts(&e);for v in &mut p[14..=41]{v.bytes=2*1024*1024;}assert_eq!(admit_parts(&e,&p),Err(Error::Snapshot));
+    for i in APPLICATION_EXECUTABLES{let mut p=parts(&e);p[i].bytes+=1;assert_eq!(admit_parts(&e,&p),Err(Error::Snapshot));let mut p=parts(&e);p[i].sha256[0]^=1;assert_eq!(admit_parts(&e,&p),Err(Error::Snapshot));}
+    let mut p=parts(&e);for v in &mut p[APPLICATION_RESOURCES]{v.bytes=2*1024*1024;}assert_eq!(admit_parts(&e,&p),Err(Error::Snapshot));
     let e=make(Edition::Community,Architecture::Arm64,[64*1024*1024,64*1024*1024-33,33],[[7;20],[8;20]],[[9;20],[10;20],[11;20]]).unwrap();assert_eq!(admit_parts(&e,&parts(&e)),Err(Error::Snapshot));
 }
 #[cfg(not(target_os="macos"))]

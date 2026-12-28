@@ -5,7 +5,7 @@ impl release_packet::Reader for PacketMemory{
 }
 fn import_fixture()->(Fixture,files::release_store::Parts,uuid::Uuid,Vec<u8>,std::path::PathBuf){
     let(f,parts,operation)=release_store_fixture();let source=f.source().unwrap();let layout=release_store_layout(&source,parts);
-    let root=f.installation().join("release-source").join(operation.to_string());let mut paths:Vec<std::path::PathBuf>=Vec::new();let mut content=vec![Vec::new();60];
+    let root=f.installation().join("release-source").join(operation.to_string());let mut paths:Vec<std::path::PathBuf>=Vec::new();let mut content=vec![Vec::new();7+milvago_macos_artifact_identity::APPLICATION_FILES];
     for(parent,name,part)in layout.fixture_entries(){let path=parent.map_or_else(||root.join(name.clone()),|p|paths[p].join(&name));if let Some(i)=part{content[i]=fs::read(&path).unwrap();}paths.push(path);}
     source.finish().unwrap();
     let mut packet=release_packet::MAGIC.to_vec();packet.extend_from_slice(operation.as_bytes());packet.extend_from_slice(&60u32.to_be_bytes());packet.extend_from_slice(&0u32.to_be_bytes());

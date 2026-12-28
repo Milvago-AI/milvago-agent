@@ -46,3 +46,16 @@ test('Safari package module and page resource references stay inside the closed 
  }
  for(const file of ['safari-popup.html','blocked.html']){const text=await readFile(new URL('./'+file,import.meta.url),'utf8');for(const found of text.matchAll(/\b(?:src|href)="([^"#]+)"/g)){assert.equal(safariAssets.includes(found[1]),true,file+' -> '+found[1]);}}
 });
+// The signed bundle is refused if one copy misses a file, and only a real Mac would show it.
+test('every closed macOS list names exactly the packaged Safari files in the same order',async()=>{
+ const expected=['manifest.json',...safariAssets];
+ const names=(text,start,end)=>{const from=text.indexOf(start);assert.notEqual(from,-1,start);const part=text.slice(from+start.length,text.indexOf(end,from+start.length));return [...part.matchAll(/["']([^"'\n]+)["']/g)].map(found=>found[1]);};
+ const read=file=>readFile(new URL('../'+file,import.meta.url),'utf8');
+ const native=await read('macos-artifact-identity/native/safari.c'),rust=await read('macos-artifact-identity/src/safari.rs');
+ assert.deepEqual(names(rust,'SAFARI_RESOURCES:[&str;SAFARI_RESOURCE_COUNT]=[',']'),expected);
+ const first=native.indexOf('"manifest.json"');assert.deepEqual(names(native.slice(first-1),native[first-1],'}').filter(name=>name!=='CodeResources'),expected);
+ assert.deepEqual(names(await read('scripts/pack-macos-release.py'),'\nASSETS = (','\n)'),expected);
+ assert.deepEqual(names(await read('scripts/assemble-safari-resources.py'),'\nASSETS = (','\n)'),safariAssets);
+ assert.equal(Number((await read('macos-artifact-identity/native/identity.h')).match(/MLV_SAFARI_RESOURCES=(\d+)/)[1]),expected.length);
+ assert.equal(Number(rust.match(/SAFARI_RESOURCE_COUNT:usize=(\d+)/)[1]),expected.length);
+});

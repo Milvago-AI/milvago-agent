@@ -14,13 +14,13 @@ The directory contains exactly the compiled edition's Agent executable and a
 `Payload` directory. The Agent is Root0:GID0/0755; both directories are
 Root0:GID0/0700. All ancestors must pass the existing protected-path checks.
 `Payload` contains only `binary-source`, `review-source` and `application-source`,
-with the existing fixed binary and bundle layouts: 60 files and 93 nodes in
+with the existing fixed binary and bundle layouts: 66 files and 99 nodes in
 total. Payload directories are0700 and single-link regular files are0600.
 The containing application, Safari and Provider retain their complete resources.
 Both Review and the containing app also require their distinct stapled ticket at
 `Contents/CodeResources`, separate from `_CodeSignature/CodeResources`. The bounded
 copy and retained hashes preserve these bytes; they do not validate notarization.
-The transport uses MLVRLS02/60 files and refuses the legacy58-file frame. Obtain
+The transport uses MLVRLS02/66 files and refuses the earlier 58-file and 60-file frames. Obtain
 and staple tickets before staging, then notarize/staple the final installer.
 [Apple workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow).
 
@@ -79,7 +79,7 @@ accounts, activate extensions or start services.
 The preparer rechecks the exact output inventory, modes, retained file identities
 and hashes before success. A partial project is preserved and must not be used as
 a completed output. Each architecture contains one executable helper plus the
-60-file/93-node Payload. The native command selects its compiled target directory;
+66-file/99-node Payload. The native command selects its compiled target directory;
 the caller must choose the matching helper and signed runtime request. `uname`
 under Rosetta is not an authenticated architecture selector.
 

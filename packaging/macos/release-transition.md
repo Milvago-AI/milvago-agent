@@ -58,7 +58,7 @@ retained admission: `installation/release-source/<UUID>` and
 closed Rust/C representation; caller-selected paths are not accepted.
 
 Distinct native readers verify Agent/verifier files, the five-file Review tree
-and the complete 53-file application tree at these private locations. Review and
+and the complete 59-file application tree at these private locations. Review and
 application readers retain their original descriptors; the binary reader is a
 point-in-time observation, so its future coordinator must retain and recheck its
 own file descriptors before and after the observation. Signatures, hashes,
@@ -73,8 +73,8 @@ those locations still requires native qualification.
 
 ## Private copy helper
 
-The internal release-store helper now retains a closed tree of 60 files and
-90 nodes. Its layout is bound to the admitted UUID and the distinct source and
+The internal release-store helper now retains a closed tree of 66 files and
+96 nodes. Its layout is bound to the admitted UUID and the distinct source and
 staging namespaces. It validates original objects, ownership, private modes,
 complete directory inventory, file sizes and hashes. Copies create new entries
 exclusively and keep their descriptors; existing or interrupted destinations are
@@ -104,8 +104,8 @@ journals are checked and synchronized before staging effects. All four release
 journals normalize their group to zero after exclusive creation, including when
 the Root caller has a different effective group.
 
-The native input readers supply the complete 60-file parts. The copy helper
-checks the closed 90-node tree and retains original descriptors. Inherited file
+The native input readers supply the complete 66-file parts. The copy helper
+checks the closed 96-node tree and retains original descriptors. Inherited file
 size limits are checked before the destination exists. The copy creates only
 private files and directories under `installation/release-staging/<UUID>`; it
 never overwrites an existing tree or changes the initial intake, active `bin`,

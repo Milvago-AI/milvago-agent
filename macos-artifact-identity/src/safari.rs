@@ -2,8 +2,11 @@
 use super::*;
 use serde::Deserialize;
 
-pub const SAFARI_RESOURCES:[&str;28]=[
+/// Same number as MLV_SAFARI_RESOURCES in identity.h; every closed size follows from it.
+pub const SAFARI_RESOURCE_COUNT:usize=34;
+pub const SAFARI_RESOURCES:[&str;SAFARI_RESOURCE_COUNT]=[
     "manifest.json","safari-entry.js","safari-background.js","safari-transport.js","safari-policy.js","safari-documents.js","safari-capture.js",
+    "restored-values.js","restored-view.js","capture.js","safari-control.js","safari-control-background.js","safari-page-guard.js",
     "detection-runtime.js","detection.js","detection-factory.js","broker.js","policy.js","model-access.js","model-rules.js","adapters.js",
     "safari-popup.html","safari-popup.js","safari-popup-status.js","popup.css","brand.css","appearance.js","blocked.html","blocked.js",
     "milvago-symbol-256.png","milvago-logo-horizontal-inverse.svg","milvago-logo-horizontal-mono-black.svg","Inter-latin.woff2","Inter-OFL.txt",
@@ -11,7 +14,7 @@ pub const SAFARI_RESOURCES:[&str;28]=[
 const PINS_LIMIT:usize=16384;
 #[repr(C)]
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub(super) struct NativeSafariExpected{safari:NativeExpected,info:CapturedReviewPart,seal:CapturedReviewPart,resources:[CapturedReviewPart;28],pins_size:u32,pins_bytes:[u8;PINS_LIMIT]}
+pub(super) struct NativeSafariExpected{safari:NativeExpected,info:CapturedReviewPart,seal:CapturedReviewPart,resources:[CapturedReviewPart;SAFARI_RESOURCE_COUNT],pins_size:u32,pins_bytes:[u8;PINS_LIMIT]}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pins{schema:u32,edition:String,release:String,team_id:String,agent_cdhashes:Vec<String>}
@@ -36,7 +39,7 @@ impl ExpectedSafariBundle{
     pub(super) fn captured_bytes(&self)->u64{self.native.safari.bytes+self.native.info.bytes()+self.native.seal.bytes()+self.native.resources.iter().map(|p|p.bytes()).sum::<u64>()}
     pub(super) fn agent_pins_bytes(&self)->&[u8]{&self.native.pins_bytes[..self.native.pins_size as usize]}
     #[allow(clippy::too_many_arguments)]
-    pub fn new(edition:Edition,team:&str,release:&str,source:&str,architectures:&[Architecture],executable:CapturedReviewPart,info:CapturedReviewPart,seal:CapturedReviewPart,resources:[CapturedReviewPart;28],pins:&[u8])->Result<Self,Error>{
+    pub fn new(edition:Edition,team:&str,release:&str,source:&str,architectures:&[Architecture],executable:CapturedReviewPart,info:CapturedReviewPart,seal:CapturedReviewPart,resources:[CapturedReviewPart;SAFARI_RESOURCE_COUNT],pins:&[u8])->Result<Self,Error>{
         expected_pins(pins,edition,team,release)?;
         let resource_size=resources.iter().map(|p|p.bytes()).sum::<u64>();
         if info.bytes()>16384||seal.bytes()>2097152||resources.iter().any(|p|p.bytes()>2097152)||resource_size>16777216
@@ -63,7 +66,7 @@ impl SignedSafariBundleObservation{
     pub fn executable_sha256(&self)->&[u8;32]{self.safari.sha256()}
     pub fn info(&self)->&CapturedReviewPart{&self.expected.native.info}
     pub fn resource_seal(&self)->&CapturedReviewPart{&self.expected.native.seal}
-    pub fn resources(&self)->&[CapturedReviewPart;28]{&self.expected.native.resources}
+    pub fn resources(&self)->&[CapturedReviewPart;SAFARI_RESOURCE_COUNT]{&self.expected.native.resources}
 }
 pub(super) fn admit_safari(expected:&ExpectedSafariBundle,facts:NativeObservation)->Result<SignedSafariBundleObservation,Error>{
     Ok(SignedSafariBundleObservation{expected:expected.clone(),safari:admit(&expected.safari,facts)?})
@@ -91,9 +94,9 @@ mod tests;
 /// Prepared before-sign payload, not evidence of a compiler or signer job.
 #[repr(C)]
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub struct ExpectedUnsignedSafariBundle{info:CapturedReviewPart,executable:CapturedReviewPart,resources:[CapturedReviewPart;28]}
+pub struct ExpectedUnsignedSafariBundle{info:CapturedReviewPart,executable:CapturedReviewPart,resources:[CapturedReviewPart;SAFARI_RESOURCE_COUNT]}
 impl ExpectedUnsignedSafariBundle{
-    pub fn new(executable:CapturedReviewPart,info:CapturedReviewPart,resources:[CapturedReviewPart;28])->Result<Self,Error>{
+    pub fn new(executable:CapturedReviewPart,info:CapturedReviewPart,resources:[CapturedReviewPart;SAFARI_RESOURCE_COUNT])->Result<Self,Error>{
         let total=resources.iter().map(|p|p.bytes()).sum::<u64>();
         if executable.bytes()<64||info.bytes()>16384||resources.iter().any(|p|p.bytes()>2097152)||total>16777216
             ||executable.bytes()+info.bytes()+total>LIMIT{return Err(Error::Expected);}
@@ -101,7 +104,7 @@ impl ExpectedUnsignedSafariBundle{
     }
     pub fn executable(&self)->&CapturedReviewPart{&self.executable}
     pub fn info(&self)->&CapturedReviewPart{&self.info}
-    pub fn resources(&self)->&[CapturedReviewPart;28]{&self.resources}
+    pub fn resources(&self)->&[CapturedReviewPart;SAFARI_RESOURCE_COUNT]{&self.resources}
     pub(super) fn compatible(&self,expected:&ExpectedSafariBundle)->bool{
         expected.native.safari.count==1&&self.executable.bytes()<expected.native.safari.bytes
             &&self.info==expected.native.info&&self.resources==expected.native.resources

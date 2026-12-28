@@ -12,7 +12,7 @@ files, an opaque `embedded.provisionprofile` and a resource seal. Its identifier
 is `ai.milvago.<edition>` without a role suffix. Every locale pair is ordered
 `Localizable.strings`, `InfoPlist.strings`, in en/fr/es/pt-BR order.
 
-The expected input captures all52 files: twelve outer files,31 Safari files and
+The expected input captures all 58 files: twelve outer files, 37 Safari files and
 nine Provider files. All three executable captures are bounded to64MiB each,
 and the aggregate is bounded to128MiB. The typed child expectations must use
 the same edition, Team, release, source reference, architecture sequence and
@@ -55,9 +55,9 @@ provide narrower evidence only.
 `ExpectedUnsignedApplicationBundle` / `inspect_application_bundle_build`
 compare two independent immutable captures and return a separate
 `SignedApplicationBundleBuildObservation`. Prepared inputs already contain
-both opaque Apple profiles and the Agent pins. They have49 files and71 retained
+both opaque Apple profiles and the Agent pins. They have 55 files and 77 retained
 nodes: the three signature directories and their three resource seals must be
-absent. All other fixed names match the signed77-node/52-file inventory.
+absent. All other fixed names match the signed 83-node/58-file inventory.
 
 The constructor binds the46 non-executable prepared captures to their signed
 counterparts. Each executable must be a smaller thin Mach-O for the same one

@@ -15,13 +15,17 @@ MAX_TOTAL = 5 * MAX_FILE + 4 * 1024 * 1024 + 65536
 LANGUAGES = ('en', 'fr', 'es', 'pt-BR')
 ASSETS = (
     'manifest.json', 'safari-entry.js', 'safari-background.js', 'safari-transport.js',
-    'safari-policy.js', 'safari-documents.js', 'safari-capture.js', 'detection-runtime.js',
+    'safari-policy.js', 'safari-documents.js', 'safari-capture.js', 'restored-values.js',
+    'restored-view.js', 'capture.js', 'safari-control.js', 'safari-control-background.js',
+    'safari-page-guard.js', 'detection-runtime.js',
     'detection.js', 'detection-factory.js', 'broker.js', 'policy.js', 'model-access.js',
     'model-rules.js', 'adapters.js', 'safari-popup.html', 'safari-popup.js',
     'safari-popup-status.js', 'popup.css', 'brand.css', 'appearance.js', 'blocked.html',
     'blocked.js', 'milvago-symbol-256.png', 'milvago-logo-horizontal-inverse.svg',
     'milvago-logo-horizontal-mono-black.svg', 'Inter-latin.woff2', 'Inter-OFL.txt',
 )
+# Every position after the Safari resources follows from their number.
+FILES = 32 + len(ASSETS)
 
 
 def layout(edition):
@@ -39,7 +43,7 @@ def layout(edition):
     names += [provider + 'Resources/' + lang + '.lproj/InfoPlist.strings' for lang in LANGUAGES]
     names += [provider + 'embedded.provisionprofile', provider + '_CodeSignature/CodeResources']
     names += [app + 'CodeResources']
-    if len(names) != 60 or len(set(names)) != 60:
+    if len(names) != FILES or len(set(names)) != FILES:
         raise ValueError('layout')
     return names
 
@@ -212,8 +216,8 @@ def pack(source, edition, operation, output, *, installer_payload=False):
     if str(identifier) != operation or identifier.int in (0, (1 << 128) - 1) or os.isatty(output):
         raise ValueError('request')
     with Candidate(source, edition, installer_payload=installer_payload) as candidate:
-        write_all(output, struct.pack('>8s16sII', MAGIC, identifier.bytes, 60, 0) + b''.join(struct.pack('>Q32s', info.st_size, digest) for _, info, digest, _, _ in candidate.files))
-        for index in range(60):
+        write_all(output, struct.pack('>8s16sII', MAGIC, identifier.bytes, FILES, 0) + b''.join(struct.pack('>Q32s', info.st_size, digest) for _, info, digest, _, _ in candidate.files))
+        for index in range(FILES):
             candidate.copy(index, output)
 
 

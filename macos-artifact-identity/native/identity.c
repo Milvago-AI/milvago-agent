@@ -869,17 +869,17 @@ static int safari_expected(const mlv_safari_expected *e){
     for(unsigned i=0;i<10;i++)if(!((e->safari.team[i]>='A'&&e->safari.team[i]<='Z')||(e->safari.team[i]>='0'&&e->safari.team[i]<='9')))return 0;
     for(uint32_t i=0;i<e->safari.count;i++)if((e->safari.cpus[i]!=ARM_CPU&&e->safari.cpus[i]!=INTEL_CPU)||(i&&e->safari.cpus[0]==e->safari.cpus[i]))return 0;
     if(!e->info.bytes||e->info.bytes>16384||!e->seal.bytes||e->seal.bytes>2097152||!nonzero(e->info.sha256,32)||!nonzero(e->seal.sha256,32))return 0;
-    uint64_t resources=0;for(unsigned i=0;i<28;i++){if(!e->resources[i].bytes||e->resources[i].bytes>2097152||!nonzero(e->resources[i].sha256,32))return 0;resources+=e->resources[i].bytes;}
+    uint64_t resources=0;for(unsigned i=0;i<MLV_SAFARI_RESOURCES;i++){if(!e->resources[i].bytes||e->resources[i].bytes>2097152||!nonzero(e->resources[i].sha256,32))return 0;resources+=e->resources[i].bytes;}
     return resources<=16777216&&e->safari.bytes+e->info.bytes+e->seal.bytes+resources<=MAX_BYTES;
 }
-static int safari_stable_mode(int root,const int fds[35],const struct stat identities[35],int signed_tree){
+static int safari_stable_mode(int root,const int fds[MLV_SAFARI_NODES],const struct stat identities[MLV_SAFARI_NODES],int signed_tree){
     if(!(signed_tree?mlv_safari_tree_valid(root,fds):mlv_safari_unsigned_tree_valid(root,fds))||!readonly_apfs(root)||!deny_only(root)||flistxattr(root,NULL,0,0)!=0)return 0;
-    struct stat current;for(unsigned i=0;i<35;i++){if(!signed_tree&&(i==3||i==34))continue;
+    struct stat current;for(unsigned i=0;i<MLV_SAFARI_NODES;i++){if(!signed_tree&&(i==3||i==MLV_SAFARI_SEAL_NODE))continue;
         if(fstat(fds[i],&current)||!same(&identities[i],&current)||!readonly_apfs(fds[i])||!deny_only(fds[i])||flistxattr(fds[i],NULL,0,0)!=0)return 0;
     }return 1;
 }
-static int safari_stable(int root,const int fds[35],const struct stat identities[35]){return safari_stable_mode(root,fds,identities,1);}
-static int32_t safari_held_payload(const char *path,const int fds[35],const mlv_safari_expected *expected,mlv_identity_observation *output){
+static int safari_stable(int root,const int fds[MLV_SAFARI_NODES],const struct stat identities[MLV_SAFARI_NODES]){return safari_stable_mode(root,fds,identities,1);}
+static int32_t safari_held_payload(const char *path,const int fds[MLV_SAFARI_NODES],const mlv_safari_expected *expected,mlv_identity_observation *output){
     int32_t result=1;uint8_t *info=NULL;CFDataRef data=NULL;CFPropertyListRef plist=NULL;
     info=malloc((size_t)expected->info.bytes);if(!info||!exact_read(fds[4],info,(size_t)expected->info.bytes,0))goto done;
     data=CFDataCreate(NULL,info,(CFIndex)expected->info.bytes);if(!data)goto done;
@@ -910,18 +910,18 @@ done:
 int32_t mlv_identity_inspect_safari_bundle(const char *path,const mlv_safari_expected *expected,mlv_identity_observation *output){
     if(!output)return 1;memset(output,0,sizeof(*output));
     if(!path||geteuid()==0||getuid()!=geteuid()||getuid()==(uid_t)-1||!safari_expected(expected))return 1;
-    anchor roots[33];size_t count=0;memset(roots,0,sizeof(roots));int fds[35];for(unsigned i=0;i<35;i++)fds[i]=-1;
-    struct stat identities[35];uint8_t before[31][32],again[32];uint64_t sizes[31];const uint8_t *hashes[31];
+    anchor roots[33];size_t count=0;memset(roots,0,sizeof(roots));int fds[MLV_SAFARI_NODES];for(unsigned i=0;i<MLV_SAFARI_NODES;i++)fds[i]=-1;
+    struct stat identities[MLV_SAFARI_NODES];uint8_t before[MLV_SAFARI_FILES][32],again[32];uint64_t sizes[MLV_SAFARI_FILES];const uint8_t *hashes[MLV_SAFARI_FILES];
     sizes[0]=expected->info.bytes;hashes[0]=expected->info.sha256;sizes[1]=expected->safari.bytes;hashes[1]=expected->safari.sha256;
-    for(unsigned i=0;i<28;i++){sizes[i+2]=expected->resources[i].bytes;hashes[i+2]=expected->resources[i].sha256;}
-    sizes[30]=expected->seal.bytes;hashes[30]=expected->seal.sha256;
+    for(unsigned i=0;i<MLV_SAFARI_RESOURCES;i++){sizes[i+2]=expected->resources[i].bytes;hashes[i+2]=expected->resources[i].sha256;}
+    sizes[MLV_SAFARI_PAYLOADS]=expected->seal.bytes;hashes[MLV_SAFARI_PAYLOADS]=expected->seal.sha256;
     int32_t result=1;
     if(!open_bundle_root_named(path,"Milvago Safari.appex",roots,&count)||!mlv_safari_tree_open(roots[count-1].fd,fds))goto done;
-    for(unsigned i=0;i<35;i++)if(fstat(fds[i],&identities[i]))goto done;
-    for(unsigned i=0;i<31;i++)if((uint64_t)identities[i+4].st_size!=sizes[i]||!hash_file(fds[i+4],sizes[i],before[i])||memcmp(before[i],hashes[i],32))goto done;
+    for(unsigned i=0;i<MLV_SAFARI_NODES;i++)if(fstat(fds[i],&identities[i]))goto done;
+    for(unsigned i=0;i<MLV_SAFARI_FILES;i++)if((uint64_t)identities[i+4].st_size!=sizes[i]||!hash_file(fds[i+4],sizes[i],before[i])||memcmp(before[i],hashes[i],32))goto done;
     if(!safari_stable(roots[count-1].fd,fds,identities)||!stable(roots,count,path))goto done;
     result=safari_held_payload(path,fds,expected,output);if(result)goto done;
-    result=1;for(unsigned i=0;i<31;i++)if(!hash_file(fds[i+4],sizes[i],again)||memcmp(before[i],again,32))goto done;
+    result=1;for(unsigned i=0;i<MLV_SAFARI_FILES;i++)if(!hash_file(fds[i+4],sizes[i],again)||memcmp(before[i],again,32))goto done;
     if(!safari_stable(roots[count-1].fd,fds,identities)||!stable(roots,count,path))goto done;result=0;
 done:
     if(!mlv_safari_tree_close(fds))result=1;while(count)if(close(roots[--count].fd))result=1;
@@ -943,19 +943,19 @@ static int application_expected(const mlv_application_expected *e){
     for(unsigned i=0;i<11;i++){uint64_t limit=i==0?65536:i==1?1048576:i==2?2097152:i%2?65536:4096;
         if(!parts[i]->bytes||parts[i]->bytes>limit||!nonzero(parts[i]->sha256,32))return 0;total+=parts[i]->bytes;}
     total+=e->safari.safari.bytes+e->safari.info.bytes+e->safari.seal.bytes;
-    for(unsigned i=0;i<28;i++)total+=e->safari.resources[i].bytes;
+    for(unsigned i=0;i<MLV_SAFARI_RESOURCES;i++)total+=e->safari.resources[i].bytes;
     total+=e->provider.provider.bytes+e->provider.info.bytes+e->provider.pins.bytes+e->provider.profile.bytes+e->provider.seal.bytes;
     for(unsigned i=0;i<4;i++)total+=e->provider.locales[i].bytes;
     return total<=MAX_BYTES;
 }
-static int application_stable_mode(int root,uint32_t edition,const int app[25],const int safari[35],const int provider[17],const int flat[77],const struct stat identities[77],int signed_tree){
+static int application_stable_mode(int root,uint32_t edition,const int app[25],const int safari[MLV_SAFARI_NODES],const int provider[17],const int flat[MLV_APPLICATION_NODES],const struct stat identities[MLV_APPLICATION_NODES],int signed_tree){
     if(!(signed_tree?mlv_application_tree_valid(root,edition,app,safari,provider):mlv_application_unsigned_tree_valid(root,edition,app,safari,provider))||!readonly_apfs(root)||!deny_only(root)||flistxattr(root,NULL,0,0)!=0)return 0;
     struct stat current;
-    for(unsigned i=0;i<77;i++){if(flat[i]<0)continue;if(fstat(flat[i],&current)||!same(&identities[i],&current)||!readonly_apfs(flat[i])||!deny_only(flat[i])||flistxattr(flat[i],NULL,0,0)!=0)return 0;}
+    for(unsigned i=0;i<MLV_APPLICATION_NODES;i++){if(flat[i]<0)continue;if(fstat(flat[i],&current)||!same(&identities[i],&current)||!readonly_apfs(flat[i])||!deny_only(flat[i])||flistxattr(flat[i],NULL,0,0)!=0)return 0;}
     return 1;
 }
-static int application_stable(int root,uint32_t edition,const int app[25],const int safari[35],const int provider[17],const int flat[77],const struct stat identities[77]){return application_stable_mode(root,edition,app,safari,provider,flat,identities,1);}
-static int32_t application_held_payload(const char *path,const int app[25],const int safari[35],const int provider[17],const mlv_application_expected *expected,mlv_identity_observation output[3]){
+static int application_stable(int root,uint32_t edition,const int app[25],const int safari[MLV_SAFARI_NODES],const int provider[17],const int flat[MLV_APPLICATION_NODES],const struct stat identities[MLV_APPLICATION_NODES]){return application_stable_mode(root,edition,app,safari,provider,flat,identities,1);}
+static int32_t application_held_payload(const char *path,const int app[25],const int safari[MLV_SAFARI_NODES],const int provider[17],const mlv_application_expected *expected,mlv_identity_observation output[3]){
     int32_t result=1;uint8_t *info=NULL;CFDataRef data=NULL;CFPropertyListRef plist=NULL;
     if(!mlv_application_agent_pins_match(app[12],&expected->application,expected->root_agent_pins))goto done;
     info=malloc((size_t)expected->info.bytes);if(!info||!exact_read(app[11],info,(size_t)expected->info.bytes,0))goto done;
@@ -979,8 +979,8 @@ done:
 typedef struct {
     mlv_installed_application_expected expected;
     anchor roots[9];size_t count;int location,broken;uid_t caller;mlv_release_location release;
-    char path[256];int fds[78],files[53];struct stat identities[78];
-    mlv_identity_build_input parts[53];
+    char path[256];int fds[MLV_DELIVERY_NODES],files[MLV_DELIVERY_FILES];struct stat identities[MLV_DELIVERY_NODES];
+    mlv_identity_build_input parts[MLV_DELIVERY_FILES];
 } application_delivery;
 static int delivery_same(const struct stat *a,const struct stat *b){return same(a,b)&&a->st_flags==b->st_flags;}
 static int delivery_ancestor(const struct stat *a,const struct stat *b){return installed_review_ancestor(a,b)&&a->st_flags==b->st_flags;}
@@ -1030,7 +1030,7 @@ int32_t mlv_identity_application_delivery_check(void *handle){
     int root=h->roots[h->count-1].fd;
     if(fcntl(root,F_GETPATH,path)||strnlen(path,sizeof(path))>=sizeof(path)||strcmp(path,h->path)
         ||!(delivery_source(h->location)?mlv_application_source_tree_valid(root,h->expected.roles[0].edition,h->fds):delivery_staged(h->location)?mlv_application_staged_tree_valid(root,h->expected.roles[0].edition,h->fds):mlv_application_installed_tree_valid(root,h->expected.roles[0].edition,h->fds)))goto refuse;
-    for(unsigned i=0;i<78;i++){
+    for(unsigned i=0;i<MLV_DELIVERY_NODES;i++){
         struct statfs fs;
         if(fstat(h->fds[i],&current)||!delivery_same(&h->identities[i],&current)||!deny_only(h->fds[i])||flistxattr(h->fds[i],NULL,0,0)!=0
             ||fstatfs(h->fds[i],&fs)||memcmp(fs.f_fstypename,"apfs",5)||(fs.f_flags&MNT_IGNORE_OWNERSHIP))goto refuse;
@@ -1040,7 +1040,7 @@ refuse:h->broken=1;return 1;
 }
 static int delivery_hashes(application_delivery *h){
     uint8_t hash[32];if(mlv_identity_application_delivery_check(h))return 0;
-    for(unsigned i=0;i<53;i++)if(!hash_file(h->files[i],h->parts[i].bytes,hash)||memcmp(hash,h->parts[i].sha256,32)){h->broken=1;return 0;}
+    for(unsigned i=0;i<MLV_DELIVERY_FILES;i++)if(!hash_file(h->files[i],h->parts[i].bytes,hash)||memcmp(hash,h->parts[i].sha256,32)){h->broken=1;return 0;}
     return !mlv_identity_application_delivery_check(h);
 }
 static int delivery_pins(application_delivery *h,mlv_application_expected *payload){
@@ -1049,7 +1049,7 @@ static int delivery_pins(application_delivery *h,mlv_application_expected *paylo
     const mlv_identity_expected *a=&h->expected.roles[0];const char *edition=a->edition?"commercial":"community";
     int s=snprintf((char *)payload->safari.pins_bytes,sizeof(payload->safari.pins_bytes),"{\"agent_cdhashes\":[\"%s\",\"%s\"],\"edition\":\"%s\",\"release\":\"%s\",\"schema\":1,\"team_id\":\"%s\"}",pins[0],pins[1],edition,a->release,a->team);
     int p=snprintf((char *)payload->provider.pins_bytes,sizeof(payload->provider.pins_bytes),"{\"agent\":{\"cdhashes\":[\"%s\",\"%s\"]},\"edition\":\"%s\",\"release\":\"%s\",\"schema\":1,\"team_id\":\"%s\"}",pins[0],pins[1],edition,a->release,a->team);
-    if(s<1||s>=(int)sizeof(payload->safari.pins_bytes)||p<1||p>=(int)sizeof(payload->provider.pins_bytes)||(uint64_t)p!=h->parts[45].bytes)return 0;
+    if(s<1||s>=(int)sizeof(payload->safari.pins_bytes)||p<1||p>=(int)sizeof(payload->provider.pins_bytes)||(uint64_t)p!=h->parts[MLV_PROVIDER_FILE+2].bytes)return 0;
     payload->safari.pins_size=(uint32_t)s;payload->provider.pins_size=(uint32_t)p;return 1;
 }
 int32_t mlv_identity_application_delivery_revalidate(void *handle,mlv_identity_observation output[3]){
@@ -1063,11 +1063,11 @@ int32_t mlv_identity_application_delivery_revalidate(void *handle,mlv_identity_o
     if(!mlv_application_agent_pin_bytes(&payload->application,h->expected.selected_agent,payload->root_agent_pins))goto done;
     payload->info=h->parts[0];payload->profile=h->parts[2];payload->seal=h->parts[3];
     for(unsigned i=0;i<8;i++)payload->locales[i]=h->parts[4+i];
-    payload->safari.info=h->parts[12];payload->safari.seal=h->parts[42];for(unsigned i=0;i<28;i++)payload->safari.resources[i]=h->parts[14+i];
-    payload->provider.info=h->parts[43];payload->provider.pins=h->parts[45];payload->provider.profile=h->parts[50];payload->provider.seal=h->parts[51];
-    for(unsigned i=0;i<4;i++)payload->provider.locales[i]=h->parts[46+i];
+    payload->safari.info=h->parts[12];payload->safari.seal=h->parts[MLV_PROVIDER_FILE-1];for(unsigned i=0;i<MLV_SAFARI_RESOURCES;i++)payload->safari.resources[i]=h->parts[14+i];
+    payload->provider.info=h->parts[MLV_PROVIDER_FILE];payload->provider.pins=h->parts[MLV_PROVIDER_FILE+2];payload->provider.profile=h->parts[MLV_PROVIDER_FILE+7];payload->provider.seal=h->parts[MLV_PROVIDER_FILE+8];
+    for(unsigned i=0;i<4;i++)payload->provider.locales[i]=h->parts[MLV_PROVIDER_FILE+3+i];
     if(!delivery_pins(h,payload))goto done;
-    result=application_held_payload(h->path,h->fds,h->fds+25,h->fds+60,payload,output);if(result)goto done;
+    result=application_held_payload(h->path,h->fds,h->fds+25,h->fds+MLV_PROVIDER_NODE,payload,output);if(result)goto done;
     result=2;for(unsigned i=0;i<3;i++){const mlv_identity_observation *o=&output[i];const mlv_identity_expected *e=&h->expected.roles[i];
         if(o->bytes!=e->bytes||memcmp(o->sha256,e->sha256,32)||o->count!=1||o->slices[0].cpu!=e->cpus[0]
             ||(o->slices[0].algorithm!=2&&o->slices[0].algorithm!=4)||(o->slices[0].flags&0x12000)!=0x12000||(o->slices[0].flags&2)
@@ -1080,12 +1080,12 @@ int32_t mlv_identity_application_delivery_close(void *handle){
     application_delivery *h=handle;if(!h)return 1;int32_t result=mlv_application_delivery_tree_close(h->fds)?0:1;
     while(h->count)if(close(h->roots[--h->count].fd))result=1;free(h);return result;
 }
-static int32_t delivery_open(const mlv_installed_application_expected *expected,void **handle,mlv_identity_observation output[3],mlv_identity_build_input parts[53],const mlv_release_location *release,int location){
-    if(handle)*handle=NULL;if(output)memset(output,0,3*sizeof(*output));if(parts)memset(parts,0,53*sizeof(*parts));
+static int32_t delivery_open(const mlv_installed_application_expected *expected,void **handle,mlv_identity_observation output[3],mlv_identity_build_input parts[MLV_DELIVERY_FILES],const mlv_release_location *release,int location){
+    if(handle)*handle=NULL;if(output)memset(output,0,3*sizeof(*output));if(parts)memset(parts,0,MLV_DELIVERY_FILES*sizeof(*parts));
     if(!handle||!output||!mlv_installed_application_expected_valid(expected)||getuid()!=geteuid()||getuid()==(uid_t)-1||(location&&getuid()!=0)||mlv_application_delivery_kind(location)<0
         ||(delivery_release(location)?(!mlv_release_location_valid(release)||location!=(int)release->stage+2):release!=NULL))return 1;
     application_delivery *h=calloc(1,sizeof(*h));if(!h)return 1;h->location=location;h->caller=getuid();h->expected=*expected;
-    for(unsigned i=0;i<78;i++)h->fds[i]=-1;int32_t result=1;
+    for(unsigned i=0;i<MLV_DELIVERY_NODES;i++)h->fds[i]=-1;int32_t result=1;
     const char *app=expected->roles[0].edition?"Milvago Enterprise.app":"Milvago Community.app";
     int n=location==1?snprintf(h->path,sizeof(h->path),"/Library/Application Support/Milvago/%s/installation/application-source/%s",expected->roles[0].edition?"commercial":"community",app):snprintf(h->path,sizeof(h->path),"/Applications/%s",mlv_application_delivery_root_name(expected->roles[0].edition,location));
     if(delivery_release(location)){h->release=*release;if(!mlv_release_location_path(release,expected->roles[0].edition,3,h->path,sizeof(h->path)))goto done;}
@@ -1098,26 +1098,26 @@ static int32_t delivery_open(const mlv_installed_application_expected *expected,
     }
     int root=h->roots[h->count-1].fd;
     if(!(delivery_source(location)?mlv_application_source_tree_open(root,expected->roles[0].edition,h->fds):delivery_staged(location)?mlv_application_staged_tree_open(root,expected->roles[0].edition,h->fds):mlv_application_installed_tree_open(root,expected->roles[0].edition,h->fds)))goto done;
-    unsigned part=0;for(unsigned i=0;i<78;i++){int32_t parent;const char *name;uint64_t maximum;
+    unsigned part=0;for(unsigned i=0;i<MLV_DELIVERY_NODES;i++){int32_t parent;const char *name;uint64_t maximum;
         if(!mlv_application_delivery_node(expected->roles[0].edition,i,&parent,&name,&maximum)||fstat(h->fds[i],&h->identities[i]))goto done;
-        if(maximum){if(part>=53)goto done;h->files[part]=h->fds[i];h->parts[part].bytes=(uint64_t)h->identities[i].st_size;
+        if(maximum){if(part>=MLV_DELIVERY_FILES)goto done;h->files[part]=h->fds[i];h->parts[part].bytes=(uint64_t)h->identities[i].st_size;
             if(!hash_file(h->files[part],h->parts[part].bytes,h->parts[part].sha256))goto done;part++;}
     }
-    if(part!=53)goto done;
-    const unsigned exes[]={1,13,44};for(unsigned i=0;i<3;i++)if(h->parts[exes[i]].bytes!=expected->roles[i].bytes||memcmp(h->parts[exes[i]].sha256,expected->roles[i].sha256,32))goto done;
+    if(part!=MLV_DELIVERY_FILES)goto done;
+    const unsigned exes[]={1,13,MLV_PROVIDER_FILE+1};for(unsigned i=0;i<3;i++)if(h->parts[exes[i]].bytes!=expected->roles[i].bytes||memcmp(h->parts[exes[i]].sha256,expected->roles[i].sha256,32))goto done;
     result=mlv_identity_application_delivery_revalidate(h,output);if(result)goto done;
-    if(parts)memcpy(parts,h->parts,53*sizeof(*parts));*handle=h;return 0;
+    if(parts)memcpy(parts,h->parts,MLV_DELIVERY_FILES*sizeof(*parts));*handle=h;return 0;
 done:if(mlv_identity_application_delivery_close(h))result=1;memset(output,0,3*sizeof(*output));return result;
 }
-int32_t mlv_identity_application_source_open(const mlv_installed_application_expected *expected,void **handle,mlv_identity_observation output[3],mlv_identity_build_input parts[53]){
+int32_t mlv_identity_application_source_open(const mlv_installed_application_expected *expected,void **handle,mlv_identity_observation output[3],mlv_identity_build_input parts[MLV_DELIVERY_FILES]){
     if(!parts){if(handle)*handle=NULL;if(output)memset(output,0,3*sizeof(*output));return 1;}return delivery_open(expected,handle,output,parts,NULL,1);
 }
 int32_t mlv_identity_application_installed_open(const mlv_installed_application_expected *expected,void **handle,mlv_identity_observation output[3]){return delivery_open(expected,handle,output,NULL,NULL,0);}
 int32_t mlv_identity_application_staged_open(const mlv_installed_application_expected *expected,void **handle,mlv_identity_observation output[3]){return delivery_open(expected,handle,output,NULL,NULL,2);}
 int32_t mlv_identity_application_replacement_open(const mlv_installed_application_expected *expected,void **handle,mlv_identity_observation output[3]){return delivery_open(expected,handle,output,NULL,NULL,5);}
 
-int32_t mlv_identity_release_application_open(const mlv_installed_application_expected *expected,const mlv_release_location *location,void **handle,mlv_identity_observation output[3],mlv_identity_build_input parts[53]){
-    if(!parts||!mlv_release_location_valid(location)){if(handle)*handle=NULL;if(output)memset(output,0,3*sizeof(*output));if(parts)memset(parts,0,53*sizeof(*parts));return 1;}
+int32_t mlv_identity_release_application_open(const mlv_installed_application_expected *expected,const mlv_release_location *location,void **handle,mlv_identity_observation output[3],mlv_identity_build_input parts[MLV_DELIVERY_FILES]){
+    if(!parts||!mlv_release_location_valid(location)){if(handle)*handle=NULL;if(output)memset(output,0,3*sizeof(*output));if(parts)memset(parts,0,MLV_DELIVERY_FILES*sizeof(*parts));return 1;}
     return delivery_open(expected,handle,output,parts,location,(int)location->stage+2);
 }
 
@@ -1150,7 +1150,7 @@ done:if(mlv_identity_applications_parent_close(h))result=1;return result;
 }
 int32_t mlv_identity_application_source_read(void *handle,uint32_t part,uint64_t offset,uint8_t *bytes,size_t capacity,size_t *read_bytes){
     if(read_bytes)*read_bytes=0;application_delivery *h=handle;
-    if(!h||!delivery_source(h->location)||!bytes||!read_bytes||part>=53||capacity<1||capacity>65536||offset>h->parts[part].bytes||mlv_identity_application_delivery_check(h))return 1;
+    if(!h||!delivery_source(h->location)||!bytes||!read_bytes||part>=MLV_DELIVERY_FILES||capacity<1||capacity>65536||offset>h->parts[part].bytes||mlv_identity_application_delivery_check(h))return 1;
     size_t count=(size_t)(h->parts[part].bytes-offset);if(count>capacity)count=capacity;
     if((count&&!exact_read(h->files[part],bytes,count,offset))||mlv_identity_application_delivery_check(h)){h->broken=1;return 1;}
     *read_bytes=count;return 0;
@@ -1307,29 +1307,29 @@ int32_t mlv_identity_inspect_application_bundle(const char *path,const mlv_appli
     if(!output)return 1;memset(output,0,3*sizeof(*output));
     if(!path||geteuid()==0||getuid()!=geteuid()||getuid()==(uid_t)-1||!application_expected(expected))return 1;
     anchor roots[33];size_t count=0;memset(roots,0,sizeof(roots));
-    int app[25],safari[35],provider[17],flat[77],files[52];
-    for(unsigned i=0;i<25;i++)app[i]=-1;for(unsigned i=0;i<35;i++)safari[i]=-1;for(unsigned i=0;i<17;i++)provider[i]=-1;
-    struct stat identities[77];mlv_identity_build_input captures[52];uint8_t before[52][32],again[32];
+    int app[25],safari[MLV_SAFARI_NODES],provider[17],flat[MLV_APPLICATION_NODES],files[MLV_APPLICATION_FILES];
+    for(unsigned i=0;i<25;i++)app[i]=-1;for(unsigned i=0;i<MLV_SAFARI_NODES;i++)safari[i]=-1;for(unsigned i=0;i<17;i++)provider[i]=-1;
+    struct stat identities[MLV_APPLICATION_NODES];mlv_identity_build_input captures[MLV_APPLICATION_FILES];uint8_t before[MLV_APPLICATION_FILES][32],again[32];
     int32_t result=1;
     const char *name=expected->application.edition?"Milvago Enterprise.app":"Milvago Community.app";
     if(!open_bundle_root_named(path,name,roots,&count)||!mlv_application_tree_open(roots[count-1].fd,expected->application.edition,app,safari,provider))goto done;
     unsigned position=0;
-    for(unsigned tree=0;tree<3;tree++)for(unsigned i=0;i<(tree==0?25:tree==1?35:17);i++){
+    for(unsigned tree=0;tree<3;tree++)for(unsigned i=0;i<(tree==0?25:tree==1?MLV_SAFARI_NODES:17);i++){
         flat[position]=tree==0?app[i]:tree==1?safari[i]:provider[i];if(fstat(flat[position],&identities[position]))goto done;position++;
     }
     captures[0]=expected->info;captures[1].bytes=expected->application.bytes;memcpy(captures[1].sha256,expected->application.sha256,32);
     captures[2]=expected->profile;captures[3]=expected->seal;for(unsigned i=0;i<8;i++)captures[4+i]=expected->locales[i];
     captures[12]=expected->safari.info;captures[13].bytes=expected->safari.safari.bytes;memcpy(captures[13].sha256,expected->safari.safari.sha256,32);
-    for(unsigned i=0;i<28;i++)captures[14+i]=expected->safari.resources[i];captures[42]=expected->safari.seal;
-    captures[43]=expected->provider.info;captures[44].bytes=expected->provider.provider.bytes;memcpy(captures[44].sha256,expected->provider.provider.sha256,32);
-    captures[45]=expected->provider.pins;for(unsigned i=0;i<4;i++)captures[46+i]=expected->provider.locales[i];captures[50]=expected->provider.profile;captures[51]=expected->provider.seal;
-    for(unsigned i=0;i<12;i++)files[i]=app[11+i];for(unsigned i=0;i<31;i++)files[12+i]=safari[4+i];for(unsigned i=0;i<9;i++)files[43+i]=provider[8+i];
-    for(unsigned i=0;i<52;i++){struct stat file;
+    for(unsigned i=0;i<MLV_SAFARI_RESOURCES;i++)captures[14+i]=expected->safari.resources[i];captures[MLV_PROVIDER_FILE-1]=expected->safari.seal;
+    captures[MLV_PROVIDER_FILE]=expected->provider.info;captures[MLV_PROVIDER_FILE+1].bytes=expected->provider.provider.bytes;memcpy(captures[MLV_PROVIDER_FILE+1].sha256,expected->provider.provider.sha256,32);
+    captures[MLV_PROVIDER_FILE+2]=expected->provider.pins;for(unsigned i=0;i<4;i++)captures[MLV_PROVIDER_FILE+3+i]=expected->provider.locales[i];captures[MLV_PROVIDER_FILE+7]=expected->provider.profile;captures[MLV_PROVIDER_FILE+8]=expected->provider.seal;
+    for(unsigned i=0;i<12;i++)files[i]=app[11+i];for(unsigned i=0;i<MLV_SAFARI_FILES;i++)files[12+i]=safari[4+i];for(unsigned i=0;i<9;i++)files[MLV_PROVIDER_FILE+i]=provider[8+i];
+    for(unsigned i=0;i<MLV_APPLICATION_FILES;i++){struct stat file;
         if(fstat(files[i],&file)||(uint64_t)file.st_size!=captures[i].bytes||!hash_file(files[i],captures[i].bytes,before[i])||memcmp(before[i],captures[i].sha256,32))goto done;
     }
     if(!application_stable(roots[count-1].fd,expected->application.edition,app,safari,provider,flat,identities)||!stable(roots,count,path))goto done;
     result=application_held_payload(path,app,safari,provider,expected,output);if(result)goto done;
-    result=1;for(unsigned i=0;i<52;i++)if(!hash_file(files[i],captures[i].bytes,again)||memcmp(before[i],again,32))goto done;
+    result=1;for(unsigned i=0;i<MLV_APPLICATION_FILES;i++)if(!hash_file(files[i],captures[i].bytes,again)||memcmp(before[i],again,32))goto done;
     if(!application_stable(roots[count-1].fd,expected->application.edition,app,safari,provider,flat,identities)||!stable(roots,count,path))goto done;
     result=0;
 done:
@@ -1337,40 +1337,40 @@ done:
     if(result)memset(output,0,3*sizeof(*output));return result;
 }
 
-static void application_payload_files(const int app[25],const int safari[35],const int provider[17],int files[49]){
+static void application_payload_files(const int app[25],const int safari[MLV_SAFARI_NODES],const int provider[17],int files[MLV_APPLICATION_PAYLOADS]){
     for(unsigned i=0;i<3;i++)files[i]=app[11+i];for(unsigned i=0;i<8;i++)files[3+i]=app[15+i];
-    for(unsigned i=0;i<30;i++)files[11+i]=safari[4+i];for(unsigned i=0;i<8;i++)files[41+i]=provider[8+i];
+    for(unsigned i=0;i<MLV_SAFARI_PAYLOADS;i++)files[11+i]=safari[4+i];for(unsigned i=0;i<8;i++)files[MLV_PROVIDER_PAYLOAD+i]=provider[8+i];
 }
 int32_t mlv_identity_inspect_application_build(const char *input_path,const char *signed_path,const mlv_application_expected *expected,const mlv_application_unsigned *input,mlv_identity_observation output[3]){
     if(!output)return 1;memset(output,0,3*sizeof(*output));
-    mlv_identity_build_input captures[2][49];
+    mlv_identity_build_input captures[2][MLV_APPLICATION_PAYLOADS];
     if(!input_path||!signed_path||geteuid()==0||getuid()!=geteuid()||getuid()==(uid_t)-1||!application_expected(expected)||!mlv_application_build_captures(input,expected,captures))return 1;
     anchor roots[2][33];size_t counts[2]={0,0};memset(roots,0,sizeof(roots));
-    int app[2][25],safari[2][35],provider[2][17],flat[2][77],files[2][49];
-    for(unsigned tree=0;tree<2;tree++){for(unsigned i=0;i<25;i++)app[tree][i]=-1;for(unsigned i=0;i<35;i++)safari[tree][i]=-1;for(unsigned i=0;i<17;i++)provider[tree][i]=-1;for(unsigned i=0;i<77;i++)flat[tree][i]=-1;}
-    struct stat identities[2][77];memset(identities,0,sizeof(identities));uint8_t before[2][49][32],seals_before[3][32],again[32];int32_t result=1;
+    int app[2][25],safari[2][MLV_SAFARI_NODES],provider[2][17],flat[2][MLV_APPLICATION_NODES],files[2][MLV_APPLICATION_PAYLOADS];
+    for(unsigned tree=0;tree<2;tree++){for(unsigned i=0;i<25;i++)app[tree][i]=-1;for(unsigned i=0;i<MLV_SAFARI_NODES;i++)safari[tree][i]=-1;for(unsigned i=0;i<17;i++)provider[tree][i]=-1;for(unsigned i=0;i<MLV_APPLICATION_NODES;i++)flat[tree][i]=-1;}
+    struct stat identities[2][MLV_APPLICATION_NODES];memset(identities,0,sizeof(identities));uint8_t before[2][MLV_APPLICATION_PAYLOADS][32],seals_before[3][32],again[32];int32_t result=1;
     const char *paths[]={input_path,signed_path},*name=expected->application.edition?"Milvago Enterprise.app":"Milvago Community.app";
     for(unsigned tree=0;tree<2;tree++){
         if(!open_bundle_root_named(paths[tree],name,roots[tree],&counts[tree]))goto done;
         int root=roots[tree][counts[tree]-1].fd;
         if(!(tree?mlv_application_tree_open(root,expected->application.edition,app[tree],safari[tree],provider[tree]):mlv_application_unsigned_tree_open(root,expected->application.edition,app[tree],safari[tree],provider[tree])))goto done;
         unsigned position=0;
-        for(unsigned kind=0;kind<3;kind++)for(unsigned i=0;i<(kind==0?25:kind==1?35:17);i++){
+        for(unsigned kind=0;kind<3;kind++)for(unsigned i=0;i<(kind==0?25:kind==1?MLV_SAFARI_NODES:17);i++){
             flat[tree][position]=kind==0?app[tree][i]:kind==1?safari[tree][i]:provider[tree][i];
             if(flat[tree][position]>=0&&fstat(flat[tree][position],&identities[tree][position]))goto done;position++;
         }
         application_payload_files(app[tree],safari[tree],provider[tree],files[tree]);
     }
     // Include roots and directories, not only the payloads, in cross-capture alias refusal.
-    for(int i=-1;i<77;i++){
+    for(int i=-1;i<MLV_APPLICATION_NODES;i++){
         if(i>=0&&flat[0][i]<0)continue;const struct stat *a=i<0?&roots[0][counts[0]-1].identity:&identities[0][i];
-        for(int j=-1;j<77;j++){const struct stat *b=j<0?&roots[1][counts[1]-1].identity:&identities[1][j];if(a->st_dev==b->st_dev&&a->st_ino==b->st_ino)goto done;}
+        for(int j=-1;j<MLV_APPLICATION_NODES;j++){const struct stat *b=j<0?&roots[1][counts[1]-1].identity:&identities[1][j];if(a->st_dev==b->st_dev&&a->st_ino==b->st_ino)goto done;}
     }
-    const int seals[]={app[1][14],safari[1][34],provider[1][16]};
+    const int seals[]={app[1][14],safari[1][MLV_SAFARI_SEAL_NODE],provider[1][16]};
     const mlv_identity_build_input *seal_captures[]={&expected->seal,&expected->safari.seal,&expected->provider.seal};
     for(unsigned phase=0;phase<2;phase++){
         result=1;
-        for(unsigned tree=0;tree<2;tree++)for(unsigned i=0;i<49;i++){
+        for(unsigned tree=0;tree<2;tree++)for(unsigned i=0;i<MLV_APPLICATION_PAYLOADS;i++){
             struct stat file;if(fstat(files[tree][i],&file)||(uint64_t)file.st_size!=captures[tree][i].bytes||!hash_file(files[tree][i],captures[tree][i].bytes,again))goto done;
             if(!phase){if(memcmp(again,captures[tree][i].sha256,32))goto done;memcpy(before[tree][i],again,32);}else if(memcmp(again,before[tree][i],32))goto done;
         }
@@ -1394,28 +1394,28 @@ int32_t mlv_identity_inspect_safari_build(const char *input_path,const char *sig
     if(!output)return 1;memset(output,0,sizeof(*output));
     if(!input_path||!signed_path||!input||geteuid()==0||getuid()!=geteuid()||getuid()==(uid_t)-1||!safari_expected(expected)
         ||expected->safari.count!=1||input->executable.bytes<64||input->executable.bytes>=expected->safari.bytes||!nonzero(input->executable.sha256,32))return 1;
-    const mlv_identity_build_input *inparts[30],*outparts[31];inparts[0]=&input->info;inparts[1]=&input->executable;outparts[0]=&expected->info;outparts[1]=NULL;
-    for(unsigned i=0;i<28;i++){inparts[i+2]=&input->resources[i];outparts[i+2]=&expected->resources[i];}outparts[30]=&expected->seal;
-    for(unsigned i=0;i<30;i++)if(i!=1&&(inparts[i]->bytes!=outparts[i]->bytes||memcmp(inparts[i]->sha256,outparts[i]->sha256,32)))return 1;
+    const mlv_identity_build_input *inparts[MLV_SAFARI_PAYLOADS],*outparts[MLV_SAFARI_FILES];inparts[0]=&input->info;inparts[1]=&input->executable;outparts[0]=&expected->info;outparts[1]=NULL;
+    for(unsigned i=0;i<MLV_SAFARI_RESOURCES;i++){inparts[i+2]=&input->resources[i];outparts[i+2]=&expected->resources[i];}outparts[MLV_SAFARI_PAYLOADS]=&expected->seal;
+    for(unsigned i=0;i<MLV_SAFARI_PAYLOADS;i++)if(i!=1&&(inparts[i]->bytes!=outparts[i]->bytes||memcmp(inparts[i]->sha256,outparts[i]->sha256,32)))return 1;
     anchor roots[2][33];size_t counts[2]={0,0};memset(roots,0,sizeof(roots));
-    int fds[2][35];for(unsigned tree=0;tree<2;tree++)for(unsigned i=0;i<35;i++)fds[tree][i]=-1;
-    struct stat identities[2][35];memset(identities,0,sizeof(identities));uint8_t before[2][31][32],again[32];int32_t result=1;
+    int fds[2][MLV_SAFARI_NODES];for(unsigned tree=0;tree<2;tree++)for(unsigned i=0;i<MLV_SAFARI_NODES;i++)fds[tree][i]=-1;
+    struct stat identities[2][MLV_SAFARI_NODES];memset(identities,0,sizeof(identities));uint8_t before[2][MLV_SAFARI_FILES][32],again[32];int32_t result=1;
     if(!open_bundle_root_named(input_path,"Milvago Safari.appex",roots[0],&counts[0])||!open_bundle_root_named(signed_path,"Milvago Safari.appex",roots[1],&counts[1]))goto done;
     int in_root=roots[0][counts[0]-1].fd,out_root=roots[1][counts[1]-1].fd;
     if(!mlv_safari_unsigned_tree_open(in_root,fds[0])||!mlv_safari_tree_open(out_root,fds[1]))goto done;
-    for(unsigned tree=0;tree<2;tree++)for(unsigned i=0;i<35;i++){
-        if(!tree&&(i==3||i==34))continue;
+    for(unsigned tree=0;tree<2;tree++)for(unsigned i=0;i<MLV_SAFARI_NODES;i++){
+        if(!tree&&(i==3||i==MLV_SAFARI_SEAL_NODE))continue;
         if(fstat(fds[tree][i],&identities[tree][i])||identities[tree][i].st_dev!=roots[tree][counts[tree]-1].identity.st_dev)goto done;
     }
-    for(int i=-1;i<35;i++){
-        if(i==3||i==34)continue;
+    for(int i=-1;i<MLV_SAFARI_NODES;i++){
+        if(i==3||i==MLV_SAFARI_SEAL_NODE)continue;
         const struct stat *a=i<0?&roots[0][counts[0]-1].identity:&identities[0][i];
-        for(int j=-1;j<35;j++){
+        for(int j=-1;j<MLV_SAFARI_NODES;j++){
             const struct stat *b=j<0?&roots[1][counts[1]-1].identity:&identities[1][j];
             if(a->st_dev==b->st_dev&&a->st_ino==b->st_ino)goto done;
         }
     }
-    for(unsigned tree=0;tree<2;tree++)for(unsigned i=0;i<(tree?31:30);i++){
+    for(unsigned tree=0;tree<2;tree++)for(unsigned i=0;i<(tree?MLV_SAFARI_FILES:MLV_SAFARI_PAYLOADS);i++){
         uint64_t size=tree?(i==1?expected->safari.bytes:outparts[i]->bytes):inparts[i]->bytes;
         const uint8_t *hash=tree?(i==1?expected->safari.sha256:outparts[i]->sha256):inparts[i]->sha256;
         if((uint64_t)identities[tree][i+4].st_size!=size||!hash_file(fds[tree][i+4],size,before[tree][i])||memcmp(before[tree][i],hash,32))goto done;
@@ -1425,7 +1425,7 @@ int32_t mlv_identity_inspect_safari_build(const char *input_path,const char *sig
     if(!mlv_safari_bundle_delta(&fds[0][4],&fds[1][4],input,expected))goto done;
     result=mlv_identity_inspect_safari_bundle(signed_path,expected,output);if(result)goto done;
     result=1;
-    for(unsigned tree=0;tree<2;tree++)for(unsigned i=0;i<(tree?31:30);i++){
+    for(unsigned tree=0;tree<2;tree++)for(unsigned i=0;i<(tree?MLV_SAFARI_FILES:MLV_SAFARI_PAYLOADS);i++){
         uint64_t size=tree?(i==1?expected->safari.bytes:outparts[i]->bytes):inparts[i]->bytes;
         if(!hash_file(fds[tree][i+4],size,again)||memcmp(before[tree][i],again,32))goto done;
     }
