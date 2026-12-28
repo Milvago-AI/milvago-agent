@@ -92,7 +92,7 @@ def inventory(invoke):
 
 def run_as_root(binary, group):
     # Read-only state tests must meet real owner mode bits, even in the root CI container.
-    with tempfile.TemporaryDirectory(prefix="agent-ci-", dir=os.environ["TMPDIR"]) as work:
+    with tempfile.TemporaryDirectory(prefix="agent-ci-") as work:
         proc = subprocess.run(
             ["/usr/bin/setpriv", "--bounding-set=-dac_override,-dac_read_search", "--",
              binary, "--format=pretty", "--exact", *group],
@@ -115,12 +115,11 @@ def pending(names):
 def run_isolated(binary):
     # TMPDIR must be on a disk with stable file identities (not overlayfs or tmpfs), below
     # directories that the service account of the fixtures can cross.
-    root = os.environ["TMPDIR"]
     names = {line[:-6] for line in subprocess.run(
         [binary, "--list", "--format", "terse", "--ignored"], check=True, stdout=subprocess.PIPE, text=True,
     ).stdout.splitlines() if line.endswith(": test")}
     group = sorted(names - pending(names))
-    with tempfile.TemporaryDirectory(prefix="agent-ci-", dir=root) as work:
+    with tempfile.TemporaryDirectory(prefix="agent-ci-") as work:
         # The disposable fixtures sync thousands of files: durability has no value here.
         shim = Path(work) / "nosync.so"
         subprocess.run(["cc", "-shared", "-fPIC", "-x", "c", "-o", shim, "-"], check=True, text=True,
