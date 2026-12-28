@@ -114,7 +114,8 @@ mod tests {
             hello.local.set_port(1);
             assert!(!matches(index, &hello));
             hello.local = client.local_addr().unwrap();
-            drop(client);
+            // Not a drop: a child being started by a parallel test briefly holds a copy.
+            client.shutdown(std::net::Shutdown::Both).unwrap();
             assert!(!matches(index, &hello));
         }
     }
