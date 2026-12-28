@@ -1,12 +1,12 @@
 //! Bounded candidate transport. Header hashes are not signing authority;
 //! native admission of the completed private tree remains mandatory.
 use super::*;
-use files::release_store::{Part,Parts};
+use files::release_store::{Part,Parts,FILES};
 use std::io::Read;
 use std::os::fd::{AsRawFd,FromRawFd};
 use sha2::{Digest,Sha256};
 pub(super) const MAGIC:&[u8;8]=b"MLVRLS02";
-pub(super) const HEADER_BYTES:usize=32+60*40;
+pub(super) const HEADER_BYTES:usize=32+FILES*40;
 pub(super) trait Reader{
     fn read(&mut self,bytes:&mut[u8])->Result<usize>;
     fn retained_installer_payload(&self)->bool { false }
@@ -47,8 +47,8 @@ impl<R:Reader> Packet<R>{
     pub(super) fn open(mut reader:R,operation:uuid::Uuid,lease:&impl Fn()->Result<()>)->Result<Self>{
         let mut bytes=[0u8;HEADER_BYTES];exact(&mut reader,&mut bytes,lease)?;
         if &bytes[..8]!=MAGIC||&bytes[8..24]!=operation.as_bytes()||operation.is_nil()||operation==uuid::Uuid::max()
-            ||u32::from_be_bytes(bytes[24..28].try_into()?)!=60||bytes[28..32]!=[0;4]{return Err(refused());}
-        let mut parts=[Part{bytes:0,sha256:[0;32]};60];let mut total=0u64;
+            ||u32::from_be_bytes(bytes[24..28].try_into()?)!=FILES as u32||bytes[28..32]!=[0;4]{return Err(refused());}
+        let mut parts=[Part{bytes:0,sha256:[0;32]};FILES];let mut total=0u64;
         for (i,part)in parts.iter_mut().enumerate(){let start=32+i*40;part.bytes=u64::from_be_bytes(bytes[start..start+8].try_into()?);part.sha256.copy_from_slice(&bytes[start+8..start+40]);
             if part.bytes==0||part.bytes>128*1024*1024||part.sha256==[0;32]{return Err(refused());}total=total.checked_add(part.bytes).ok_or_else(refused)?;}
         if total>5*128*1024*1024+4*1024*1024+65536{return Err(refused());}lease()?;
@@ -58,19 +58,19 @@ impl<R:Reader> Packet<R>{
     pub(super) fn operation(&self)->uuid::Uuid{self.operation}
     pub(super) fn parts(&self)->Parts{self.parts}
     pub(super) fn read_part(&mut self,index:usize,offset:u64,bytes:&mut[u8],lease:&impl Fn()->Result<()>)->Result<usize>{
-        lease()?;if self.finished||index!=self.next||index>=60||offset!=self.offset||bytes.is_empty()||bytes.len()>65536{return Err(refused());}
+        lease()?;if self.finished||index!=self.next||index>=FILES||offset!=self.offset||bytes.is_empty()||bytes.len()>65536{return Err(refused());}
         if offset==self.parts[index].bytes{self.next+=1;self.offset=0;return Ok(0);}
         let count=bytes.len().min((self.parts[index].bytes-offset)as usize);exact(&mut self.reader,&mut bytes[..count],lease)?;
         self.offset=self.offset.checked_add(count as u64).ok_or_else(refused)?;lease()?;Ok(count)
     }
     pub(super) fn finish(&mut self,lease:&impl Fn()->Result<()>)->Result<()>{
-        lease()?;if self.finished||self.next!=60||self.offset!=0{return Err(refused());}
+        lease()?;if self.finished||self.next!=FILES||self.offset!=0{return Err(refused());}
         let mut extra=[0];let count=self.reader.read(&mut extra)?;lease()?;if count!=0{return Err(refused());}self.finished=true;Ok(())
     }
     pub(super) fn verify_payload(&mut self,lease:&impl Fn()->Result<()>)->Result<()>{
         if self.next!=0||self.offset!=0||self.finished{return Err(refused());}
         let mut bytes=[0u8;65536];
-        for i in 0..60{let mut hash=Sha256::new();let mut offset=0;loop{let got=self.read_part(i,offset,&mut bytes,lease)?;if got==0{break;}hash.update(&bytes[..got]);offset+=got as u64;}
+        for i in 0..FILES{let mut hash=Sha256::new();let mut offset=0;loop{let got=self.read_part(i,offset,&mut bytes,lease)?;if got==0{break;}hash.update(&bytes[..got]);offset+=got as u64;}
             let digest:[u8;32]=hash.finalize().into();if digest!=self.parts[i].sha256{return Err(refused());}}
         self.finish(lease)
     }

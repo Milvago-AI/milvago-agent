@@ -12,7 +12,7 @@ and original30-second operation budget survive every publication phase.
 
 Incoming code comes from the fixed edition-private
 `installation/application-source/<edition application>.app` tree, Root700/600.
-The distinct native source handle retains78 descendants and53 measured files;
+The distinct native source handle retains 84 descendants and 59 measured files;
 three executable identities and two Agent pins are independent v2 expectations.
 Native metadata, embedded/external Info, exact pins and whole signatures/seals
 are mandatory in production. Measurements do not become factory captures.
@@ -20,7 +20,7 @@ are mandatory in production. Measurements do not become factory captures.
 The actual OS `/Applications` parent has a separate Root-only retained anchor.
 Its group-write exception does not authorize another writable ancestor. A fresh
 fixed pending directory stays700 while the copier creates25 descendant
-directories and53 files exclusively, hashes/syncs their bytes and explicitly
+directories and 59 files exclusively, hashes/syncs their bytes and explicitly
 closes every content writer. Descendant directories become755, the three
 executables755 and resources644 beneath that private outer root.
 

@@ -1,5 +1,5 @@
 use milvago_macos_artifact_identity::{Architecture,Edition,Error,ExpectedAgent,ExpectedUnsignedAgent,hex,inspect,inspect_build,ExpectedVerifier,ExpectedUnsignedVerifier,inspect_verifier,inspect_verifier_build,CapturedReviewPart,ExpectedReviewBundle,inspect_review_bundle,ExpectedUnsignedReviewBundle,inspect_review_bundle_build,ExpectedProviderBundle,inspect_provider_bundle,ExpectedUnsignedProviderBundle,inspect_provider_bundle_build};
-use milvago_macos_artifact_identity::{ExpectedSafariBundle,inspect_safari_bundle,SAFARI_RESOURCES,ExpectedUnsignedSafariBundle,inspect_safari_bundle_build};
+use milvago_macos_artifact_identity::{ExpectedSafariBundle,inspect_safari_bundle,SAFARI_RESOURCES,SAFARI_RESOURCE_COUNT,ExpectedUnsignedSafariBundle,inspect_safari_bundle_build};
 use milvago_macos_artifact_identity::{ExpectedApplicationBundle,inspect_application_bundle,ExpectedUnsignedApplicationBundle,inspect_application_bundle_build,ExpectedApplicationAgentPins};
 use serde::Deserialize;
 use serde_json::json;
@@ -89,17 +89,17 @@ fn execute_provider(bytes:&[u8])->Result<serde_json::Value,Error>{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SafariRequest{schema:u32,role:String,edition:String,team_id:String,release:String,source_sha256:String,architectures:Vec<String>,artifact:String,executable:BundlePart,info:BundlePart,resource_seal:BundlePart,resources:[BundlePart;28],agent_pins:String,#[serde(default,deserialize_with="present_safari_build")]build_input:Option<SafariBuildInput>}
+struct SafariRequest{schema:u32,role:String,edition:String,team_id:String,release:String,source_sha256:String,architectures:Vec<String>,artifact:String,executable:BundlePart,info:BundlePart,resource_seal:BundlePart,resources:Vec<BundlePart>,agent_pins:String,#[serde(default,deserialize_with="present_safari_build")]build_input:Option<SafariBuildInput>}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SafariBuildInput{artifact:String,executable:BundlePart,info:BundlePart,resources:[BundlePart;28]}
+struct SafariBuildInput{artifact:String,executable:BundlePart,info:BundlePart,resources:Vec<BundlePart>}
 fn present_safari_build<'de,D:serde::Deserializer<'de>>(value:D)->Result<Option<SafariBuildInput>,D::Error>{SafariBuildInput::deserialize(value).map(Some)}
 fn execute_safari(bytes:&[u8])->Result<serde_json::Value,Error>{
     let value:SafariRequest=serde_json::from_slice(bytes).map_err(|_|Error::Expected)?;
     if value.schema!=1||value.role!="safari-bundle"{return Err(Error::Expected);}
     let architectures=value.architectures.iter().map(|v|Architecture::parse(v)).collect::<Result<Vec<_>,_>>()?;
     let parts=value.resources.iter().map(bundle_part).collect::<Result<Vec<_>,_>>()?;
-    let resources:[CapturedReviewPart;28]=parts.try_into().map_err(|_|Error::Expected)?;
+    let resources:[CapturedReviewPart;SAFARI_RESOURCE_COUNT]=parts.try_into().map_err(|_|Error::Expected)?;
     let expected=ExpectedSafariBundle::new(edition(&value.edition)?,&value.team_id,&value.release,&value.source_sha256,&architectures,
         bundle_part(&value.executable)?,bundle_part(&value.info)?,bundle_part(&value.resource_seal)?,resources,value.agent_pins.as_bytes())?;
     let build=if let Some(input)=value.build_input.as_ref(){
@@ -122,7 +122,7 @@ fn execute_safari(bytes:&[u8])->Result<serde_json::Value,Error>{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ApplicationSafari{executable:BundlePart,info:BundlePart,resource_seal:BundlePart,resources:[BundlePart;28],agent_pins:String}
+struct ApplicationSafari{executable:BundlePart,info:BundlePart,resource_seal:BundlePart,resources:Vec<BundlePart>,agent_pins:String}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ApplicationProvider{executable:BundlePart,info:BundlePart,pins:BundlePart,agent_pins:String,provisioning_profile:BundlePart,resource_seal:BundlePart,locales:[BundlePart;4]}
@@ -131,7 +131,7 @@ struct ApplicationProvider{executable:BundlePart,info:BundlePart,pins:BundlePart
 struct ApplicationRequest{schema:u32,role:String,edition:String,team_id:String,release:String,source_sha256:String,architectures:Vec<String>,artifact:String,executable:BundlePart,info:BundlePart,provisioning_profile:BundlePart,resource_seal:BundlePart,locales:[BundlePart;8],safari:ApplicationSafari,provider:ApplicationProvider,root_agent_pins:String,#[serde(default,deserialize_with="present_application_build")]build_input:Option<ApplicationBuildInput>}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ApplicationUnsignedSafari{executable:BundlePart,info:BundlePart,resources:[BundlePart;28]}
+struct ApplicationUnsignedSafari{executable:BundlePart,info:BundlePart,resources:Vec<BundlePart>}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ApplicationUnsignedProvider{executable:BundlePart,info:BundlePart,pins:BundlePart,provisioning_profile:BundlePart,locales:[BundlePart;4]}
@@ -244,7 +244,7 @@ mod application_cli_tests{
         let raw=serde_json::to_string(&pins(true)).unwrap();
         json!({"schema":1,"role":"application-bundle","edition":"community","team_id":"AAAAAAAAAA","release":"9.99.1","source_sha256":"11".repeat(32),"architectures":["aarch64-apple-darwin"],"artifact":"/fixture/Milvago Community.app","root_agent_pins":hex(ExpectedApplicationAgentPins::new(Edition::Community,"AAAAAAAAAA","9.99.1",&"11".repeat(32),Architecture::Arm64,[17;20]).unwrap().encoded()),
             "executable":part(1),"info":part(2),"provisioning_profile":part(3),"resource_seal":part(4),"locales":(0..8).map(|i|part(5+i)).collect::<Vec<_>>(),
-            "safari":{"executable":part(13),"info":part(14),"resource_seal":part(15),"resources":(0..28).map(|i|part(16+i)).collect::<Vec<_>>(),"agent_pins":serde_json::to_string(&pins(false)).unwrap()},
+            "safari":{"executable":part(13),"info":part(14),"resource_seal":part(15),"resources":(0..SAFARI_RESOURCE_COUNT as u8).map(|i|part(100+i)).collect::<Vec<_>>(),"agent_pins":serde_json::to_string(&pins(false)).unwrap()},
             "provider":{"executable":part(44),"info":part(45),"resource_seal":part(46),"pins":{"bytes":raw.len(),"sha256":"2f".repeat(32)},"agent_pins":raw,"provisioning_profile":part(48),"locales":(0..4).map(|i|part(49+i)).collect::<Vec<_>>()}})
     }
     #[test]fn application_cli_refuses_unknown_fields_and_arbitrary_child_paths(){for pointer in ["/artifact_extra","/build_input","/safari/artifact","/provider/artifact","/safari/edition","/provider/team_id"]{let mut v=request();let(parent,key)=pointer.rsplit_once('/').unwrap();v.pointer_mut(parent).unwrap()[key]=json!("application-private-marker");assert_eq!(execute(&serde_json::to_vec(&v).unwrap()).err(),Some(Error::Expected));}}
@@ -272,7 +272,7 @@ mod application_cli_tests{
         let raw=serde_json::to_string(&build_request()).unwrap().replacen("\"build_input\":{","\"build_input\":{\"artifact\":\"/unsigned/Milvago Community.app\",",1);assert_eq!(execute(raw.as_bytes()).err(),Some(Error::Expected));
     }
     #[test]fn application_build_cli_refuses_each_changed_resource_capture_without_fallback(){
-        let mut pointers=vec!["/build_input/info/sha256".to_owned(),"/build_input/provisioning_profile/sha256".to_owned()];pointers.extend((0..8).map(|i|format!("/build_input/locales/{i}/sha256")));pointers.push("/build_input/safari/info/sha256".into());pointers.extend((0..28).map(|i|format!("/build_input/safari/resources/{i}/sha256")));pointers.extend(["/build_input/provider/info/sha256","/build_input/provider/pins/sha256","/build_input/provider/provisioning_profile/sha256"].iter().map(|p|p.to_string()));pointers.extend((0..4).map(|i|format!("/build_input/provider/locales/{i}/sha256")));assert_eq!(pointers.len(),46);
+        let mut pointers=vec!["/build_input/info/sha256".to_owned(),"/build_input/provisioning_profile/sha256".to_owned()];pointers.extend((0..8).map(|i|format!("/build_input/locales/{i}/sha256")));pointers.push("/build_input/safari/info/sha256".into());pointers.extend((0..SAFARI_RESOURCE_COUNT).map(|i|format!("/build_input/safari/resources/{i}/sha256")));pointers.extend(["/build_input/provider/info/sha256","/build_input/provider/pins/sha256","/build_input/provider/provisioning_profile/sha256"].iter().map(|p|p.to_string()));pointers.extend((0..4).map(|i|format!("/build_input/provider/locales/{i}/sha256")));assert_eq!(pointers.len(),18+SAFARI_RESOURCE_COUNT);
         for pointer in pointers{let mut v=build_request();*v.pointer_mut(&pointer).unwrap()=json!("ff".repeat(32));assert_eq!(execute(&serde_json::to_vec(&v).unwrap()).err(),Some(Error::Expected),"{pointer}");}
     }
     #[test]fn application_build_cli_refuses_aliases_wrong_roles_and_relative_paths(){for path in ["/fixture/Milvago Community.app","/unsigned/Milvago Enterprise.app","/unsigned/Milvago Safari.appex","relative/Milvago Community.app"]{let mut v=build_request();v["build_input"]["artifact"]=json!(path);assert_eq!(execute(&serde_json::to_vec(&v).unwrap()).err(),Some(Error::Expected));}}
@@ -288,7 +288,7 @@ mod safari_cli_tests{
         let part=|n:u8|json!({"bytes":100,"sha256":hex(&[n;32])});
         json!({"schema":1,"role":"safari-bundle","edition":"community","team_id":"AAAAAAAAAA","release":"9.99.1","source_sha256":"11".repeat(32),
             "architectures":["aarch64-apple-darwin"],"artifact":"/fixture/Milvago Safari.appex","executable":part(1),"info":part(2),"resource_seal":part(3),
-            "resources":(0..28).map(|i|part(4+i)).collect::<Vec<_>>(),"agent_pins":serde_json::to_string(&json!({"schema":1,"edition":"community","release":"9.99.1","team_id":"AAAAAAAAAA","agent_cdhashes":["11".repeat(20)]})).unwrap()})
+            "resources":(0..SAFARI_RESOURCE_COUNT as u8).map(|i|part(4+i)).collect::<Vec<_>>(),"agent_pins":serde_json::to_string(&json!({"schema":1,"edition":"community","release":"9.99.1","team_id":"AAAAAAAAAA","agent_cdhashes":["11".repeat(20)]})).unwrap()})
     }
     #[test]fn safari_cli_refuses_unknown_duplicate_null_and_wrong_scalar_fields(){
         for(key,value)in[("schema",json!(true)),("executable",json!({"image":"bad"})),("agent_pins",json!({"image":"bad"})),("resources",json!(null)),("build_input",json!({})),("provisioning_profile",json!({})),("resources",json!([]))]{let mut v=request();v[key]=value;assert_eq!(execute(&serde_json::to_vec(&v).unwrap()).err(),Some(Error::Expected));}
@@ -308,7 +308,7 @@ mod safari_cli_tests{
         let raw=serde_json::to_string(&build_request()).unwrap().replacen("\"build_input\":{","\"build_input\":{\"artifact\":\"/unsigned/Milvago Safari.appex\",",1);assert_eq!(execute(raw.as_bytes()).err(),Some(Error::Expected));
     }
     #[test]fn safari_build_cli_requires_matching_resource_captures_thin_input_and_distinct_paths(){
-        for i in 0..29{let mut v=build_request();if i==0{v["build_input"]["info"]["sha256"]=json!("ff".repeat(32));}else{v["build_input"]["resources"][i-1]["sha256"]=json!("ff".repeat(32));}assert_eq!(execute(&serde_json::to_vec(&v).unwrap()).err(),Some(Error::Expected));}
+        for i in 0..1+SAFARI_RESOURCE_COUNT{let mut v=build_request();if i==0{v["build_input"]["info"]["sha256"]=json!("ff".repeat(32));}else{v["build_input"]["resources"][i-1]["sha256"]=json!("ff".repeat(32));}assert_eq!(execute(&serde_json::to_vec(&v).unwrap()).err(),Some(Error::Expected));}
         let mut v=build_request();v["architectures"]=json!(["aarch64-apple-darwin","x86_64-apple-darwin"]);assert_eq!(execute(&serde_json::to_vec(&v).unwrap()).err(),Some(Error::Expected));
         let mut v=build_request();v["build_input"]["artifact"]=v["artifact"].clone();assert_eq!(execute(&serde_json::to_vec(&v).unwrap()).err(),Some(Error::Expected));
     }

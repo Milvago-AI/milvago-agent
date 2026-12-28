@@ -76,7 +76,7 @@ fn release_binary_fixture_coordinator_budget(with_review:bool,with_application:b
     let mut contents=vec![fs::read(binary_input(&f)).unwrap(),fs::read(f.installation().join("binary-source/milvago-code-verifier")).unwrap()];
     contents.extend(RI_FILES.iter().map(|name|fs::read(rb_source(&f).join(name)).unwrap()));
     let edition=if ab_edition()==0{milvago_macos_artifact_identity::Edition::Community}else{milvago_macos_artifact_identity::Edition::Commercial};
-    contents.extend((0..53).map(|n|fs::read(ab_source(&f).join(ApplicationFile::from_index(n).unwrap().relative_path(edition).unwrap())).unwrap()));
+    contents.extend(ApplicationFile::ALL.map(|file|fs::read(ab_source(&f).join(file.relative_path(edition).unwrap())).unwrap()));
     let parts=std::array::from_fn(|n|files::release_store::Part{bytes:contents[n].len()as u64,sha256:sha2::Sha256::digest(&contents[n]).into()});
     let layout=files::release_store::Layout::new(&expected,parts).unwrap();let root=f.installation().join("release-staging").join(operation.to_string());
     fs::create_dir_all(&root).unwrap();for path in [root.parent().unwrap(),&root]{fs::set_permissions(path,fs::Permissions::from_mode(0o700)).unwrap();}

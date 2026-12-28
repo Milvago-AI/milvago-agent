@@ -39,7 +39,7 @@ const OWN_DIRS:[&str;13]=["Contents","Contents/MacOS","Contents/Resources","Cont
 const SAFARI:&str="Contents/PlugIns/Milvago Safari.appex";
 const PROVIDER:&str="Contents/Library/SystemExtensions/ai.milvago.community.network-proxy.systemextension";
 struct Fixture{path:PathBuf,files:Vec<String>,dirs:Vec<String>}
-struct Held{root:File,app:[i32;25],safari:[i32;35],provider:[i32;17]}
+struct Held{root:File,app:[i32;25],safari:[i32;7+SAFARI_RESOURCE_COUNT],provider:[i32;17]}
 impl Held{fn valid(&self)->bool{unsafe{mlv_application_tree_valid(self.root.as_raw_fd(),0,self.app.as_ptr(),self.safari.as_ptr(),self.provider.as_ptr())==1}}fn close(&mut self)->i32{unsafe{mlv_application_tree_close(self.app.as_mut_ptr(),self.safari.as_mut_ptr(),self.provider.as_mut_ptr())}}fn descriptors(&self)->Vec<i32>{self.app.iter().chain(&self.safari).chain(&self.provider).copied().collect()}}
 impl Drop for Held{fn drop(&mut self){let ok=self.close();if !std::thread::panicking(){assert_eq!(ok,1);}}}
 impl Fixture{
@@ -54,10 +54,10 @@ impl Fixture{
         fs::create_dir(&path).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();for dir in &dirs{fs::create_dir(path.join(dir)).unwrap();fs::set_permissions(path.join(dir),fs::Permissions::from_mode(0o700)).unwrap();}let f=Self{path,files,dirs};for name in &f.files{f.write(name);}f
     }
     fn write(&self,name:&str){let mut f=OpenOptions::new().create_new(true).write(true).mode(0o600).open(self.path.join(name)).unwrap();f.write_all(b"synthetic capture").unwrap();}
-    fn open(&self)->(Held,bool){let root=File::open(&self.path).unwrap();let mut h=Held{root,app:[-1;25],safari:[-1;35],provider:[-1;17]};let ok=unsafe{mlv_application_tree_open(h.root.as_raw_fd(),0,h.app.as_mut_ptr(),h.safari.as_mut_ptr(),h.provider.as_mut_ptr())==1};(h,ok)}
+    fn open(&self)->(Held,bool){let root=File::open(&self.path).unwrap();let mut h=Held{root,app:[-1;25],safari:[-1;7+SAFARI_RESOURCE_COUNT],provider:[-1;17]};let ok=unsafe{mlv_application_tree_open(h.root.as_raw_fd(),0,h.app.as_mut_ptr(),h.safari.as_mut_ptr(),h.provider.as_mut_ptr())==1};(h,ok)}
 }
 impl Drop for Fixture{fn drop(&mut self){fs::remove_dir_all(&self.path).unwrap();}}
-#[test]fn application_inventory_retains_seventy_seven_distinct_nodes_and_fifty_two_files(){let f=Fixture::new();assert_eq!(f.files.len(),52);let(h,ok)=f.open();assert!(ok&&h.valid());let mut fds=h.descriptors();assert_eq!(fds.len(),77);assert!(fds.iter().all(|fd|*fd>=0));fds.sort_unstable();fds.dedup();assert_eq!(fds.len(),77);assert!(h.safari[34]>=0&&h.provider[16]>=0);}
+#[test]fn application_inventory_retains_every_distinct_node_and_file(){let f=Fixture::new();assert_eq!(f.files.len(),24+SAFARI_RESOURCE_COUNT);let(h,ok)=f.open();assert!(ok&&h.valid());let mut fds=h.descriptors();assert_eq!(fds.len(),49+SAFARI_RESOURCE_COUNT);assert!(fds.iter().all(|fd|*fd>=0));fds.sort_unstable();fds.dedup();assert_eq!(fds.len(),49+SAFARI_RESOURCE_COUNT);assert!(h.safari[6+SAFARI_RESOURCE_COUNT]>=0&&h.provider[16]>=0);}
 #[test]fn application_inventory_refuses_each_missing_payload_and_restores_positive(){let f=Fixture::new();for name in &f.files{fs::remove_file(f.path.join(name)).unwrap();let(_,ok)=f.open();assert!(!ok,"{name}");f.write(name);let(h,ok)=f.open();assert!(ok&&h.valid(),"{name}");}}
 #[test]fn application_inventory_refuses_extras_in_every_directory_and_child(){let f=Fixture::new();for dir in std::iter::once("").chain(f.dirs.iter().map(String::as_str)){let name=format!("{dir}{}extra",if dir.is_empty(){""}else{"/"});f.write(&name);let(_,ok)=f.open();assert!(!ok,"{dir}");fs::remove_file(f.path.join(name)).unwrap();}let(h,ok)=f.open();assert!(ok&&h.valid());}
 #[test]fn application_inventory_refuses_each_missing_directory(){for dir in OWN_DIRS{let f=Fixture::new();fs::remove_dir_all(f.path.join(dir)).unwrap();let(_,ok)=f.open();assert!(!ok,"{dir}");}}
@@ -65,7 +65,7 @@ impl Drop for Fixture{fn drop(&mut self){fs::remove_dir_all(&self.path).unwrap()
 #[test]fn application_inventory_bounds_each_payload_and_the_three_executable_total(){for which in 0..4{let f=Fixture::new();let names=if which==3{vec!["Contents/MacOS/milvago-safari-app".to_owned(),format!("{SAFARI}/Contents/MacOS/milvago-safari-extension"),format!("{PROVIDER}/Contents/MacOS/milvago-network-proxy")]}else{vec![if which==0{"Contents/embedded.provisionprofile".to_owned()}else{format!("{SAFARI}/Contents/MacOS/milvago-safari-extension")}]};for name in names{File::options().write(true).open(f.path.join(name)).unwrap().set_len(if which==0{1048577}else if which==1{0}else if which==2{67108865}else{67108864}).unwrap();}let(_,ok)=f.open();assert!(!ok);}}
 #[test]fn application_retained_descriptors_detect_replacement_in_all_three_roles(){for name in ["Contents/Resources/pt-BR.lproj/InfoPlist.strings".to_owned(),format!("{SAFARI}/Contents/Resources/Inter-OFL.txt"),format!("{PROVIDER}/Contents/_CodeSignature/CodeResources")]{let f=Fixture::new();let(h,ok)=f.open();assert!(ok&&h.valid());fs::remove_file(f.path.join(&name)).unwrap();f.write(&name);assert!(!h.valid());}}
 #[test]fn application_partial_open_closes_every_owned_fd_without_closing_root(){let f=Fixture::new();fs::remove_file(f.path.join(format!("{PROVIDER}/Contents/_CodeSignature/CodeResources"))).unwrap();let(mut h,ok)=f.open();assert!(!ok);let fds=h.descriptors();assert!(fds.iter().filter(|fd|**fd>=0).count()>60);assert_eq!(h.close(),1);assert!(h.descriptors().iter().all(|fd|*fd<0));for fd in fds.into_iter().filter(|fd|*fd>=0){assert_eq!(unsafe{fcntl(fd,1)},-1);}assert!(unsafe{fcntl(h.root.as_raw_fd(),1)}>=0);}
-#[test]fn application_child_fd_alias_is_rejected_and_child_root_is_owned_once(){let f=Fixture::new();let(mut h,ok)=f.open();assert!(ok&&h.valid());let original=h.provider[16];h.provider[16]=h.safari[34];assert!(!h.valid());h.provider[16]=original;assert!(h.valid());let roots=[h.app[23],h.app[24]];assert_eq!(h.close(),1);for fd in roots{assert_eq!(unsafe{fcntl(fd,1)},-1);}assert_eq!(h.close(),1);}
+#[test]fn application_child_fd_alias_is_rejected_and_child_root_is_owned_once(){let f=Fixture::new();let(mut h,ok)=f.open();assert!(ok&&h.valid());let original=h.provider[16];h.provider[16]=h.safari[6+SAFARI_RESOURCE_COUNT];assert!(!h.valid());h.provider[16]=original;assert!(h.valid());let roots=[h.app[23],h.app[24]];assert_eq!(h.close(),1);for fd in roots{assert_eq!(unsafe{fcntl(fd,1)},-1);}assert_eq!(h.close(),1);}
 
 fn unsigned(e:&ExpectedApplicationBundle)->ExpectedUnsignedApplicationBundle{
     let s=super::super::safari::admit_safari(&e.safari,facts(e.safari.identity_expected())).unwrap();let p=super::super::provider::admit_provider(&e.provider,facts(e.provider.identity_expected())).unwrap();
@@ -79,11 +79,13 @@ fn unsigned(e:&ExpectedApplicationBundle)->ExpectedUnsignedApplicationBundle{
     let s=ExpectedUnsignedSafariBundle::new(part(67108864,61),u.safari.info().clone(),u.safari.resources().clone()).unwrap();let p=ExpectedUnsignedProviderBundle::new(part(67108864,62),u.provider.info().clone(),u.provider.pins().clone(),u.provider.provisioning_profile().clone(),u.provider.locales().clone()).unwrap();assert!(ExpectedUnsignedApplicationBundle::new(u.executable.clone(),u.info.clone(),u.profile.clone(),u.locales.clone(),s,p).is_err());
     for role in 0..2{let s=ExpectedUnsignedSafariBundle::new(part(if role==0{67108865}else{1024},61),u.safari.info().clone(),u.safari.resources().clone()).unwrap();let p=ExpectedUnsignedProviderBundle::new(part(if role==1{67108865}else{1024},62),u.provider.info().clone(),u.provider.pins().clone(),u.provider.provisioning_profile().clone(),u.provider.locales().clone()).unwrap();assert!(ExpectedUnsignedApplicationBundle::new(u.executable.clone(),u.info.clone(),u.profile.clone(),u.locales.clone(),s,p).is_err());}
 }
-#[test]fn application_build_refuses_each_of_forty_six_changed_nonexecutable_captures(){let e=expected();let u=unsigned(&e);assert!(u.compatible(&e));
-    for which in 0..46{let mut changed=u.clone();match which{
+#[test]fn application_build_refuses_each_changed_nonexecutable_capture(){
+    const RESOURCES_END:usize=10+SAFARI_RESOURCE_COUNT;const PROVIDER:usize=RESOURCES_END+1;const PROVIDER_PINS:usize=PROVIDER+1;const PROVIDER_LOCALES:usize=PROVIDER+2;const PROVIDER_PROFILE:usize=PROVIDER+6;
+    let e=expected();let u=unsigned(&e);assert!(u.compatible(&e));
+    for which in 0..18+SAFARI_RESOURCE_COUNT{let mut changed=u.clone();match which{
         0=>changed.info=part(changed.info.bytes(),90),1=>changed.profile=part(changed.profile.bytes(),90),2..=9=>{let i=which-2;changed.locales[i]=part(changed.locales[i].bytes(),90);},
-        10..=38=>{let mut info=changed.safari.info().clone();let mut resources=changed.safari.resources().clone();let p=if which==10{&mut info}else{&mut resources[which-11]};*p=part(p.bytes(),90);changed.safari=ExpectedUnsignedSafariBundle::new(changed.safari.executable().clone(),info,resources).unwrap();},
-        _=>{let mut info=changed.provider.info().clone();let mut pins=changed.provider.pins().clone();let mut profile=changed.provider.provisioning_profile().clone();let mut locales=changed.provider.locales().clone();let p=match which{39=>&mut info,40=>&mut pins,41..=44=>&mut locales[which-41],_=>&mut profile};*p=part(p.bytes(),90);changed.provider=ExpectedUnsignedProviderBundle::new(changed.provider.executable().clone(),info,pins,profile,locales).unwrap();},
+        10..=RESOURCES_END=>{let mut info=changed.safari.info().clone();let mut resources=changed.safari.resources().clone();let p=if which==10{&mut info}else{&mut resources[which-11]};*p=part(p.bytes(),90);changed.safari=ExpectedUnsignedSafariBundle::new(changed.safari.executable().clone(),info,resources).unwrap();},
+        _=>{let mut info=changed.provider.info().clone();let mut pins=changed.provider.pins().clone();let mut profile=changed.provider.provisioning_profile().clone();let mut locales=changed.provider.locales().clone();let p=match which{PROVIDER=>&mut info,PROVIDER_PINS=>&mut pins,PROVIDER_LOCALES..PROVIDER_PROFILE=>&mut locales[which-PROVIDER_LOCALES],_=>&mut profile};*p=part(p.bytes(),90);changed.provider=ExpectedUnsignedProviderBundle::new(changed.provider.executable().clone(),info,pins,profile,locales).unwrap();},
     }assert!(!changed.compatible(&e),"{which}");assert_eq!(inspect_application_bundle_build(&e,&changed,Path::new("/input/Milvago Community.app"),Path::new("/signed/Milvago Community.app")).err(),Some(Error::Expected));}
 }
 #[test]fn application_build_requires_smaller_unsigned_executables_and_one_thin_architecture(){let e=expected();let u=unsigned(&e);for role in 0..3{let mut changed=u.clone();match role{0=>changed.executable=part(e.native.application.bytes,61),1=>changed.safari=ExpectedUnsignedSafariBundle::new(part(e.safari.identity_expected().bytes,62),changed.safari.info().clone(),changed.safari.resources().clone()).unwrap(),_=>changed.provider=ExpectedUnsignedProviderBundle::new(part(e.provider.identity_expected().bytes,63),changed.provider.info().clone(),changed.provider.pins().clone(),changed.provider.provisioning_profile().clone(),changed.provider.locales().clone()).unwrap()};assert!(!changed.compatible(&e));}
@@ -96,7 +98,7 @@ fn unsigned(e:&ExpectedApplicationBundle)->ExpectedUnsignedApplicationBundle{
 unsafe extern "C"{fn mlv_application_unsigned_tree_open(root:i32,edition:u32,app:*mut i32,safari:*mut i32,provider:*mut i32)->i32;fn mlv_application_unsigned_tree_valid(root:i32,edition:u32,app:*const i32,safari:*const i32,provider:*const i32)->i32;}
 impl Fixture{
     fn unsigned()->Self{let mut f=Self::new();for root in ["".to_owned(),format!("{SAFARI}/"),format!("{PROVIDER}/")]{let directory=format!("{root}Contents/_CodeSignature");let file=format!("{directory}/CodeResources");fs::remove_file(f.path.join(&file)).unwrap();fs::remove_dir(f.path.join(&directory)).unwrap();f.files.retain(|p|p!=&file);f.dirs.retain(|p|p!=&directory);}f}
-    fn open_unsigned(&self)->(Held,bool){let root=File::open(&self.path).unwrap();let mut h=Held{root,app:[-1;25],safari:[-1;35],provider:[-1;17]};let ok=unsafe{mlv_application_unsigned_tree_open(h.root.as_raw_fd(),0,h.app.as_mut_ptr(),h.safari.as_mut_ptr(),h.provider.as_mut_ptr())==1};(h,ok)}
+    fn open_unsigned(&self)->(Held,bool){let root=File::open(&self.path).unwrap();let mut h=Held{root,app:[-1;25],safari:[-1;7+SAFARI_RESOURCE_COUNT],provider:[-1;17]};let ok=unsafe{mlv_application_unsigned_tree_open(h.root.as_raw_fd(),0,h.app.as_mut_ptr(),h.safari.as_mut_ptr(),h.provider.as_mut_ptr())==1};(h,ok)}
 }
 impl Held{fn valid_unsigned(&self)->bool{unsafe{mlv_application_unsigned_tree_valid(self.root.as_raw_fd(),0,self.app.as_ptr(),self.safari.as_ptr(),self.provider.as_ptr())==1}}}
 
@@ -111,21 +113,21 @@ mod delivery_tree_tests{
         fn mlv_application_delivery_tree_close(fds:*mut i32)->i32;
     }
     fn fixture()->Fixture{let mut f=Fixture::new();f.write("Contents/CodeResources");f.files.push("Contents/CodeResources".into());f}
-    struct DeliveryHeld{root:File,fds:[i32;78],installed:u32}
+    struct DeliveryHeld{root:File,fds:[i32;50+SAFARI_RESOURCE_COUNT],installed:u32}
     impl DeliveryHeld{
         fn valid(&self)->bool{unsafe{mlv_application_delivery_fixture_valid(self.root.as_raw_fd(),0,self.fds.as_ptr(),self.installed)==1}}
         fn close(&mut self)->i32{unsafe{mlv_application_delivery_tree_close(self.fds.as_mut_ptr())}}
     }
     impl Drop for DeliveryHeld{fn drop(&mut self){let ok=self.close();if !std::thread::panicking(){assert_eq!(ok,1);}}}
-    fn open(f:&Fixture,installed:u32)->(DeliveryHeld,bool){let root=File::open(&f.path).unwrap();let mut held=DeliveryHeld{root,fds:[-1;78],installed};let ok=unsafe{mlv_application_delivery_fixture_open(held.root.as_raw_fd(),0,held.fds.as_mut_ptr(),installed)}==1;(held,ok)}
+    fn open(f:&Fixture,installed:u32)->(DeliveryHeld,bool){let root=File::open(&f.path).unwrap();let mut held=DeliveryHeld{root,fds:[-1;50+SAFARI_RESOURCE_COUNT],installed};let ok=unsafe{mlv_application_delivery_fixture_open(held.root.as_raw_fd(),0,held.fds.as_mut_ptr(),installed)}==1;(held,ok)}
     fn modes(f:&Fixture,installed:u32){
         fs::set_permissions(&f.path,fs::Permissions::from_mode(if installed==1{0o755}else{0o700})).unwrap();
         for name in &f.dirs{fs::set_permissions(f.path.join(name),fs::Permissions::from_mode(if installed==1{0o755}else{0o700})).unwrap();}
         for name in &f.files{restore_mode(f,name,installed);}
     }
     fn restore_mode(f:&Fixture,name:&str,installed:u32){let exe=name.ends_with("/milvago-safari-app")||name.ends_with("/milvago-safari-extension")||name.ends_with("/milvago-network-proxy");fs::set_permissions(f.path.join(name),fs::Permissions::from_mode(if installed==0{0o600}else if exe{0o755}else{0o644})).unwrap();}
-    #[test]fn application_delivery_tree_retains_all_78_descendants_with_separate_source_and_public_modes(){
-        let f=fixture();for installed in [0,1]{modes(&f,installed);let(h,ok)=open(&f,installed);assert!(ok&&h.valid());assert_eq!(h.fds.iter().filter(|fd|**fd>=0).count(),78);
+    #[test]fn application_delivery_tree_retains_every_descendant_with_separate_source_and_public_modes(){
+        let f=fixture();for installed in [0,1]{modes(&f,installed);let(h,ok)=open(&f,installed);assert!(ok&&h.valid());assert_eq!(h.fds.iter().filter(|fd|**fd>=0).count(),50+SAFARI_RESOURCE_COUNT);
             // This portable fixture substitutes ownership only. The real
             // operational entry points continue to refuse its non-Root UID.
             assert_eq!(unsafe{mlv_application_source_tree_valid(h.root.as_raw_fd(),0,h.fds.as_ptr())},0);assert_eq!(unsafe{mlv_application_installed_tree_valid(h.root.as_raw_fd(),0,h.fds.as_ptr())},0);
@@ -169,7 +171,7 @@ mod delivery_tree_tests{
         let f=fixture();fs::remove_file(f.path.join(format!("{PROVIDER}/Contents/embedded.provisionprofile"))).unwrap();let(mut h,ok)=open(&f,0);assert!(!ok);let fds=h.fds;assert!(fds.iter().filter(|fd|**fd>=0).count()>70);assert_eq!(h.close(),1);assert!(h.fds.iter().all(|fd|*fd<0));for fd in fds.into_iter().filter(|fd|*fd>=0){assert_eq!(unsafe{fcntl(fd,1)},-1);}assert!(unsafe{fcntl(h.root.as_raw_fd(),1)}>=0);
     }
 }
-#[test]fn application_unsigned_inventory_retains_seventy_one_nodes_and_forty_nine_files(){let f=Fixture::unsigned();assert_eq!(f.files.len(),49);let(h,ok)=f.open_unsigned();assert!(ok&&h.valid_unsigned());assert!(!h.valid());assert_eq!(h.descriptors().iter().filter(|fd|**fd>=0).count(),71);assert_eq!((h.app[6],h.app[14],h.safari[3],h.safari[34],h.provider[3],h.provider[16]),(-1,-1,-1,-1,-1,-1));}
+#[test]fn application_unsigned_inventory_retains_every_unsigned_node_and_file(){let f=Fixture::unsigned();assert_eq!(f.files.len(),21+SAFARI_RESOURCE_COUNT);let(h,ok)=f.open_unsigned();assert!(ok&&h.valid_unsigned());assert!(!h.valid());assert_eq!(h.descriptors().iter().filter(|fd|**fd>=0).count(),43+SAFARI_RESOURCE_COUNT);assert_eq!((h.app[6],h.app[14],h.safari[3],h.safari[6+SAFARI_RESOURCE_COUNT],h.provider[3],h.provider[16]),(-1,-1,-1,-1,-1,-1));}
 #[test]fn application_unsigned_inventory_refuses_each_missing_file_and_any_signature_tree(){let f=Fixture::unsigned();for name in &f.files{fs::remove_file(f.path.join(name)).unwrap();let(_,ok)=f.open_unsigned();assert!(!ok);f.write(name);let(h,ok)=f.open_unsigned();assert!(ok&&h.valid_unsigned());}
     for root in ["".to_owned(),format!("{SAFARI}/"),format!("{PROVIDER}/")]{let p=f.path.join(format!("{root}Contents/_CodeSignature"));fs::create_dir(&p).unwrap();fs::set_permissions(&p,fs::Permissions::from_mode(0o700)).unwrap();let(_,ok)=f.open_unsigned();assert!(!ok);fs::remove_dir(p).unwrap();}let signed=Fixture::new();let(_,ok)=signed.open_unsigned();assert!(!ok);
 }

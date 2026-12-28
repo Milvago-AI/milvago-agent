@@ -10,22 +10,42 @@ use std::os::unix::fs::FileExt;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
 pub(in crate::proxy::policy::installation) struct Part{pub bytes:u64,pub sha256:[u8;32]}
-pub(in crate::proxy::policy::installation) type Parts=[Part;60];
+pub(in crate::proxy::policy::installation) const FILES:usize=7+milvago_macos_artifact_identity::APPLICATION_FILES;
+pub(in crate::proxy::policy::installation) type Parts=[Part;FILES];
 #[derive(Clone)]
 struct Entry{parent:Option<usize>,name:String,part:Option<usize>,maximum:u64}
+// Both release roots must name the same operation.
+fn layout_operation(expected:&Artifacts)->Result<uuid::Uuid>{
+    let mut operation=None;
+    for(location,namespace)in [(&expected.source,"release-source"),(&expected.staging,"release-staging")]{
+        let path=expected.binaries[0].release_path(location).map_err(|_|refused())?;
+        let root=path.parent().ok_or_else(refused)?;let name=root.file_name().and_then(|n|n.to_str()).ok_or_else(refused)?;
+        let parsed=uuid::Uuid::parse_str(name)?;
+        if parsed.is_nil()||parsed==uuid::Uuid::max()||parsed.to_string()!=name||root.parent().and_then(|p|p.file_name()).and_then(|n|n.to_str())!=Some(namespace)
+            ||operation.is_some_and(|old|old!=parsed){return Err(refused());}operation=Some(parsed);
+    }
+    operation.ok_or_else(refused)
+}
+// The layout is closed: one entry per part, parents first, sizes within bounds.
+fn check_entries(entries:&[Entry],parts:&Parts)->Result<()>{
+    if entries.len()!=12+milvago_macos_artifact_identity::APPLICATION_NODES{return Err(refused());}let mut seen=[false;FILES];let mut total=0u64;let mut application=0u64;let mut resources=0u64;
+    for (index,entry)in entries.iter().enumerate(){
+        if entry.name.is_empty()||entry.name.contains('/')||matches!(entry.name.as_str(),"."|"..")||entry.parent.is_some_and(|p|p>=index||entries[p].part.is_some())
+            ||entries[..index].iter().any(|e|e.parent==entry.parent&&e.name==entry.name){return Err(refused());}
+        if let Some(i)=entry.part{
+            let part=parts[i];if seen[i]||part.bytes==0||part.bytes>entry.maximum||part.sha256==[0;32]{return Err(refused());}seen[i]=true;
+            total=total.checked_add(part.bytes).ok_or_else(refused)?;
+            if i>=7{application+=part.bytes;if milvago_macos_artifact_identity::APPLICATION_RESOURCES.contains(&(i-7)){resources+=part.bytes;}}
+        }
+    }
+    if seen.contains(&false)||total>5*128*1024*1024+4*1024*1024+65536||application>128*1024*1024||resources>16*1024*1024{return Err(refused());}
+    Ok(())
+}
 pub(in crate::proxy::policy::installation) struct Layout{operation:uuid::Uuid,entries:Vec<Entry>,parts:Parts}
 impl Layout{
     pub(in crate::proxy::policy::installation) fn new(expected:&Artifacts,parts:Parts)->Result<Self>{
-        let mut operation=None;
-        for(location,namespace)in [(&expected.source,"release-source"),(&expected.staging,"release-staging")]{
-            let path=expected.binaries[0].release_path(location).map_err(|_|refused())?;
-            let root=path.parent().ok_or_else(refused)?;let name=root.file_name().and_then(|n|n.to_str()).ok_or_else(refused)?;
-            let parsed=uuid::Uuid::parse_str(name)?;
-            if parsed.is_nil()||parsed==uuid::Uuid::max()||parsed.to_string()!=name||root.parent().and_then(|p|p.file_name()).and_then(|n|n.to_str())!=Some(namespace)
-                ||operation.is_some_and(|old|old!=parsed){return Err(refused());}operation=Some(parsed);
-        }
-        let operation=operation.ok_or_else(refused)?;
-        let mut entries=Vec::with_capacity(90);
+        let operation=layout_operation(expected)?;
+        let mut entries=Vec::with_capacity(12+milvago_macos_artifact_identity::APPLICATION_NODES);
         for (i,binary) in expected.binaries.iter().enumerate(){
             if parts[i]!=(Part{bytes:binary.bytes(),sha256:*binary.sha256()}){return Err(refused());}
             entries.push(Entry{parent:None,name:binary.name().into(),part:Some(i),maximum:128*1024*1024});
@@ -48,19 +68,9 @@ impl Layout{
                 part:node.file().map(|f|7+f.index()),maximum:node.file().map(|f|f.maximum_bytes()).transpose().map_err(|_|refused())?.unwrap_or(0)});
         }
         for(i,(bytes,sha256))in expected.application.executable_sizes().into_iter().zip(expected.application.executable_sha256()).enumerate(){
-            if parts[7+[1,13,44][i]]!=(Part{bytes,sha256}){return Err(refused());}
+            if parts[7+milvago_macos_artifact_identity::APPLICATION_EXECUTABLES[i]]!=(Part{bytes,sha256}){return Err(refused());}
         }
-        if entries.len()!=90{return Err(refused());}let mut seen=[false;60];let mut total=0u64;let mut application=0u64;let mut resources=0u64;
-        for (index,entry)in entries.iter().enumerate(){
-            if entry.name.is_empty()||entry.name.contains('/')||matches!(entry.name.as_str(),"."|"..")||entry.parent.is_some_and(|p|p>=index||entries[p].part.is_some())
-                ||entries[..index].iter().any(|e|e.parent==entry.parent&&e.name==entry.name){return Err(refused());}
-            if let Some(i)=entry.part{
-                let part=parts[i];if seen[i]||part.bytes==0||part.bytes>entry.maximum||part.sha256==[0;32]{return Err(refused());}seen[i]=true;
-                total=total.checked_add(part.bytes).ok_or_else(refused)?;
-                if i>=7{application+=part.bytes;if (21..=48).contains(&i){resources+=part.bytes;}}
-            }
-        }
-        if seen.contains(&false)||total>5*128*1024*1024+4*1024*1024+65536||application>128*1024*1024||resources>16*1024*1024{return Err(refused());}
+        check_entries(&entries,&parts)?;
         Ok(Self{operation,entries,parts})
     }
     #[cfg(test)]pub(in crate::proxy::policy::installation) fn fixture_entries(&self)->Vec<(Option<usize>,String,Option<usize>)>{self.entries.iter().map(|e|(e.parent,e.name.clone(),e.part)).collect()}
@@ -398,9 +408,9 @@ impl<'a> Tree<'a>{
         for(i,(bytes,sha256))in expected.executable_sizes().into_iter().zip(expected.executable_sha256()).enumerate(){if self.layout.parts[3+i]!=(Part{bytes,sha256}){return Err(refused());}}
         Ok(std::array::from_fn(|i|{let p=self.layout.parts[2+i];super::super::review_bundle::Part{bytes:p.bytes,sha256:p.sha256}}))
     }
-    pub(in crate::proxy::policy::installation) fn application_parts(&self,installation:&RootDirectory,operation:uuid::Uuid,expected:&milvago_macos_artifact_identity::ExpectedInstalledApplication)->Result<[super::super::application_bundle::Part;53]>{
+    pub(in crate::proxy::policy::installation) fn application_parts(&self,installation:&RootDirectory,operation:uuid::Uuid,expected:&milvago_macos_artifact_identity::ExpectedInstalledApplication)->Result<[super::super::application_bundle::Part;milvago_macos_artifact_identity::APPLICATION_FILES]>{
         self.staged_for(installation,operation)?;
-        for(i,index)in [1,13,44].into_iter().enumerate(){if self.layout.parts[7+index]!=(Part{bytes:expected.executable_sizes()[i],sha256:expected.executable_sha256()[i]}){return Err(refused());}}
+        for(i,index)in milvago_macos_artifact_identity::APPLICATION_EXECUTABLES.into_iter().enumerate(){if self.layout.parts[7+index]!=(Part{bytes:expected.executable_sizes()[i],sha256:expected.executable_sha256()[i]}){return Err(refused());}}
         Ok(std::array::from_fn(|i|{let p=self.layout.parts[7+i];super::super::application_bundle::Part{bytes:p.bytes,sha256:p.sha256}}))
     }
     pub(in crate::proxy::policy::installation) fn incoming(installation:&'a RootDirectory,operation:uuid::Uuid,layout:Layout,lease:&impl Fn()->Result<()>)->Result<Self>{
@@ -415,13 +425,13 @@ impl<'a> Tree<'a>{
     }
     fn capture(namespace:Namespace<'a>,operation:uuid::Uuid,layout:Layout,lease:&impl Fn()->Result<()>)->Result<Self>{
         if operation.is_nil()||operation==uuid::Uuid::max()||operation!=layout.operation{return Err(refused());}lease()?;namespace.check()?;let operation=operation.to_string();
-        let root=open(&namespace.file,&operation,true)?;let metadata=object(&root,true)?;let mut files=Vec::with_capacity(90);let mut identities=Vec::with_capacity(90);
+        let root=open(&namespace.file,&operation,true)?;let metadata=object(&root,true)?;let mut files=Vec::with_capacity(12+milvago_macos_artifact_identity::APPLICATION_NODES);let mut identities=Vec::with_capacity(12+milvago_macos_artifact_identity::APPLICATION_NODES);
         for entry in &layout.entries{lease()?;let parent=entry.parent.map_or(&root,|i|&files[i]);let file=open(parent,&entry.name,entry.part.is_none())?;identities.push(object(&file,entry.part.is_none())?);files.push(file);}
         let tree=Self{namespace,operation,root,metadata,files,identities,layout};tree.revalidate(lease)?;Ok(tree)
     }
     pub(in crate::proxy::policy::installation) fn receive<R:super::super::release_packet::Reader>(installation:&'a RootDirectory,operation:uuid::Uuid,layout:Layout,packet:&mut super::super::release_packet::Packet<R>,lease:&impl Fn()->Result<()>)->Result<Self>{
         if operation!=layout.operation||packet.operation()!=operation||packet.parts()!=layout.parts
-            ||!layout.entries.iter().filter_map(|e|e.part).eq(0..60){return Err(refused());}
+            ||!layout.entries.iter().filter_map(|e|e.part).eq(0..FILES){return Err(refused());}
         let namespace=Namespace::open(installation,"release-source",true,lease)?;let name=operation.to_string();
         let resumed=if packet.retained_installer_payload(){existing(&namespace.file,&name,true)?}else{None};
         let (root,prefix)=match resumed{
@@ -433,7 +443,7 @@ impl<'a> Tree<'a>{
             None=>(mkdir(&namespace.file,&name,lease)?,Vec::new()),
         };
         let mut prefix=prefix.into_iter();
-        let mut files:Vec<File>=Vec::with_capacity(90);
+        let mut files:Vec<File>=Vec::with_capacity(12+milvago_macos_artifact_identity::APPLICATION_NODES);
         for entry in &layout.entries{
             lease()?;namespace.check()?;named(&namespace.file,&name,&root,true)?;
             let parent=entry.parent.map_or(&root,|i|&files[i]);
@@ -471,7 +481,7 @@ impl<'a> Tree<'a>{
         self.revalidate(lease)?;
         let installation=self.namespace.borrowed_installation()?;
         let namespace=Namespace::open(installation,"release-staging",true,lease)?;
-        let root=mkdir(&namespace.file,&self.operation,lease)?;let mut output=Vec::with_capacity(90);
+        let root=mkdir(&namespace.file,&self.operation,lease)?;let mut output=Vec::with_capacity(12+milvago_macos_artifact_identity::APPLICATION_NODES);
         for(i,entry)in self.layout.entries.iter().enumerate(){
             lease()?;self.check()?;namespace.check()?;named(&namespace.file,&self.operation,&root,true)?;
             let parent=entry.parent.map_or(&root,|p|&output[p]);

@@ -69,7 +69,7 @@ class InstallerProject(unittest.TestCase):
             self.assertEqual((root / self.names[0]).read_bytes(), (source / self.names[0]).read_bytes())
             self.assertEqual(stat.S_IMODE((root / self.names[0]).stat().st_mode), 0o755)
             payload = root / 'Payload'
-            self.assertEqual(len(list(payload.rglob('*'))), 93)
+            self.assertEqual(len(list(payload.rglob("*"))), 33 + len(self.names))
             for index, name in enumerate(self.names):
                 relative = assembly.destination(index, name)
                 expected.add(relative)
@@ -83,8 +83,8 @@ class InstallerProject(unittest.TestCase):
     def test_distinct_stapled_tickets_are_required_and_bounded_before_output(self):
         app = 'Milvago ' + ('Community' if self.edition == 'community' else 'Enterprise') + '.app/Contents/CodeResources'
         self.assertEqual(self.names[6], 'Milvago Review.app/Contents/CodeResources')
-        self.assertEqual(self.names[59], app)
-        for name in [self.names[6], self.names[59]]:
+        self.assertEqual(self.names[-1], app)
+        for name in [self.names[6], self.names[-1]]:
             path = self.sources[0] / name; saved = path.read_bytes()
             for data in [None, b'', b'x' * (2 * 1024 * 1024 + 1)]:
                 if data is None: path.unlink()
@@ -115,7 +115,7 @@ class InstallerProject(unittest.TestCase):
             stream.seek(0)
             raw = stream.read()
         contents = [(self.sources[0] / name).read_bytes() for name in self.names]
-        expected = struct.pack('>8s16sII', b'MLVRLS02', uuid.UUID(operation).bytes, 60, 0)
+        expected = struct.pack('>8s16sII', b'MLVRLS02', uuid.UUID(operation).bytes, len(contents), 0)
         expected += b''.join(struct.pack('>Q32s', len(data), hashlib.sha256(data).digest()) for data in contents)
         self.assertEqual(raw, expected + b''.join(contents))
 
@@ -177,7 +177,7 @@ class InstallerProject(unittest.TestCase):
         self.assertEqual(list(self.output.iterdir()), [])
 
     def test_cross_architecture_source_declarations_must_agree(self):
-        for index in (2, 50):
+        for index in (2, assembly.SEAL + 1):
             path = self.sources[1] / self.names[index]
             value = plistlib.loads(path.read_bytes())
             value['MilvagoSourceFreezeSHA256'] = '22' * 32

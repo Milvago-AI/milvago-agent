@@ -79,9 +79,9 @@ architecture per independent capture pair.
 The CLI reads one closed JSON request of at most16KiB, with no arguments. It
 uses `role: "safari-bundle"`, schema1, edition, Team, release, source_sha256,
 architectures, an absolute artifact path, executable/info/resource_seal capture
-parts,28 resource parts in the public `SAFARI_RESOURCES` order, and canonical
+parts, 34 resource parts in the public `SAFARI_RESOURCES` order, and canonical
 `agent_pins` text. Every capture part contains only bytes and sha256. Optional
-`build_input` contains only artifact, executable, info and28 resource captures.
+`build_input` contains only artifact, executable, info and 34 resource captures.
 A present null/incomplete/divergent input refuses without falling back to the
 signed-only path. Profile, seal inside build_input and unknown/duplicate fields
 refuse. Errors never echo input values. Byte correspondence becomes true only

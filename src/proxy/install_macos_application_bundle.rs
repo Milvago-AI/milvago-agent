@@ -1,27 +1,27 @@
 //! Fresh complete application placement. No service loading or OS approval.
 use super::*;
 use super::review_layout::Admission;
-use milvago_macos_artifact_identity::{ExpectedInstalledApplication,ApplicationFile,ApplicationSourceObservation,StagedApplicationObservation,InstalledApplicationObservation,inspect_application_source,inspect_staged_application,inspect_installed_application};
+use milvago_macos_artifact_identity::{APPLICATION_FILES,APPLICATION_EXECUTABLES,APPLICATION_RESOURCES,ExpectedInstalledApplication,ApplicationFile,ApplicationSourceObservation,StagedApplicationObservation,InstalledApplicationObservation,inspect_application_source,inspect_staged_application,inspect_installed_application};
 #[derive(Clone,Copy,PartialEq,Eq,serde::Serialize)]
 pub(super) struct Part{pub(super) bytes:u64,pub(super) sha256:[u8;32]}
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(super) enum Boundary{Progress,Publish,Visibility,Seal}
 pub(super) trait Input{
-    fn parts(&self)->[Part;53];
+    fn parts(&self)->[Part;APPLICATION_FILES];
     fn check(&self)->Result<()>;
     fn revalidate(&mut self)->Result<()>;
     fn read(&self,part:ApplicationFile,offset:u64,bytes:&mut[u8])->Result<usize>;
     fn close(self)->Result<()>;
 }
 impl Input for ApplicationSourceObservation{
-    fn parts(&self)->[Part;53]{std::array::from_fn(|i|Part{bytes:self.parts()[i].bytes(),sha256:*self.parts()[i].sha256()})}
+    fn parts(&self)->[Part;APPLICATION_FILES]{std::array::from_fn(|i|Part{bytes:self.parts()[i].bytes(),sha256:*self.parts()[i].sha256()})}
     fn check(&self)->Result<()>{self.check().map_err(|_|refused())}
     fn revalidate(&mut self)->Result<()>{self.revalidate().map_err(|_|refused())}
     fn read(&self,part:ApplicationFile,offset:u64,bytes:&mut[u8])->Result<usize>{self.read(part,offset,bytes).map_err(|_|refused())}
     fn close(self)->Result<()>{self.close().map_err(|_|refused())}
 }
 impl Input for milvago_macos_artifact_identity::ReleaseApplicationObservation{
-    fn parts(&self)->[Part;53]{std::array::from_fn(|i|Part{bytes:self.parts()[i].bytes(),sha256:*self.parts()[i].sha256()})}
+    fn parts(&self)->[Part;APPLICATION_FILES]{std::array::from_fn(|i|Part{bytes:self.parts()[i].bytes(),sha256:*self.parts()[i].sha256()})}
     fn check(&self)->Result<()>{self.check().map_err(|_|refused())}
     fn revalidate(&mut self)->Result<()>{self.revalidate().map_err(|_|refused())}
     fn read(&self,part:ApplicationFile,offset:u64,bytes:&mut[u8])->Result<usize>{self.read(part,offset,bytes).map_err(|_|refused())}
@@ -60,9 +60,9 @@ pub(super) fn perform_lease<I:Input,S:Admission,O:Admission>(source:SourceLease<
         guard()?;input=Some(incoming(&expected)?);let incoming=input.as_mut().ok_or_else(refused)?;guard()?;incoming.check()?;
         let parts=incoming.parts();let mut total=0u64;let mut resources=0u64;
         for(file,part)in ApplicationFile::ALL.into_iter().zip(&parts){let max=file.maximum_bytes().map_err(|_|refused())?;
-            if part.bytes<1||part.bytes>max||part.bytes>allowance.rlim_cur||part.sha256==[0;32]{return Err(refused());}total=total.checked_add(part.bytes).ok_or_else(refused)?;if (14..=41).contains(&file.index()){resources+=part.bytes;}}
+            if part.bytes<1||part.bytes>max||part.bytes>allowance.rlim_cur||part.sha256==[0;32]{return Err(refused());}total=total.checked_add(part.bytes).ok_or_else(refused)?;if APPLICATION_RESOURCES.contains(&file.index()){resources+=part.bytes;}}
         if total>128*1024*1024||resources>16*1024*1024{return Err(refused());}
-        for(i,index)in [1,13,44].into_iter().enumerate(){if parts[index]!=(Part{bytes:expected.executable_sizes()[i],sha256:expected.executable_sha256()[i]}){return Err(refused());}}
+        for(i,index)in APPLICATION_EXECUTABLES.into_iter().enumerate(){if parts[index]!=(Part{bytes:expected.executable_sizes()[i],sha256:expected.executable_sha256()[i]}){return Err(refused());}}
         publication=Some(files::application_bundle::publish(&parent,&source.installation,stamp,&expected,incoming,&parts,source.operation(),&mut guard,|boundary|{
             #[cfg(test)]match boundary{Boundary::Publish=>files::wait_expiry_for_test(files::Fault::ApplicationBeforePublishExpiryDelay,source.runtime_binding.release_expiry_for_test())?,Boundary::Visibility=>files::wait_expiry_for_test(files::Fault::ApplicationBeforeVisibilityExpiryDelay,source.runtime_binding.release_expiry_for_test())?,_=>{}}
             let _=boundary;source.lease()?;release.check()?;policy.check()

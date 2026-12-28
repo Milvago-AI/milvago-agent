@@ -374,7 +374,7 @@ separate checks. The three composite executables are individually bounded to
 
 `ExpectedInstalledApplication` is a separate operational expectation derived
 from that complete v2 release. The incoming and installed observers retain the
-77 descendants and their named ancestors, measure all52 files and recheck the
+83 descendants and their named ancestors, measure all 58 files and recheck the
 three independent executable identities, exact strong CDHashes, metadata,
 embedded Info, both Agent pins and native whole-bundle seals. Resources remain
 measurements of retained files, never independent factory captures.
@@ -394,7 +394,7 @@ not establish that App Sandbox permits the read or that an OS request succeeds.
 Read failures, changed nodes and explicit close errors refuse; descriptor-based
 checks do not eliminate native path-reopening races or trusted-Root changes.
 
-The Root installer now consumes these APIs in the fresh52-file placement path
+The Root installer now consumes these APIs in the fresh 58-file placement path
 `install-macos-application-bundle` (portable tests and cross-compilation validated within their scope). A specialized
 Root-only Applications parent and private pending-tree admission keep the
 factory, incoming, staged and installed predicates distinct. The staging handle

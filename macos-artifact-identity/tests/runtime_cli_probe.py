@@ -77,7 +77,7 @@ assert len(cases) == 22
 display = 'Community' if edition == 'community' else 'Enterprise'
 app_provider = {key: copy.deepcopy(value) for key, value in provider.items() if key not in ('artifact', 'build_input')}
 unsigned_provider = {key: copy.deepcopy(value) for key, value in provider['build_input'].items() if key != 'artifact'}
-resources = [part(128, n) for n in range(54, 82)]
+resources = [part(128, n) for n in (*range(54, 82), *range(94, 100))]
 locales = [part(128, n) for n in range(86, 94)]
 safari_pins = encode({'schema': 1, 'edition': edition, 'release': '9.99.1', 'team_id': 'AAAAAAAAAA',
                       'agent_cdhashes': ['15' * 20, '16' * 20]}).decode()

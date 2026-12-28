@@ -106,6 +106,41 @@ jobs:
         if: runner.os == 'Windows'
         working-directory: installer
 
+  # Native macOS code (Objective-C, CoreFoundation, Security) is compiled nowhere else: the other
+  # systems build only the portable part of these crates, so an error there stays invisible.
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-14
+        with:
+          toolchain: 1.100.1
+      # One thread: these tests check that a closed descriptor number is really free.
+      - name: Test the artifact identity crate
+        run: |
+          mkdir -m 700 -p "$RUNNER_TEMP/scratch/tmp"
+          export MILVAGO_IDENTITY_TEST_SCRATCH="$RUNNER_TEMP/scratch" TMPDIR="$RUNNER_TEMP/scratch/tmp"
+          cargo test --locked --manifest-path macos-artifact-identity/Cargo.toml -- --test-threads=1
+      - run: cargo test --locked --manifest-path macos-browser-ipc/Cargo.toml
+        if: always()
+      - run: cargo test --locked --manifest-path macos-flow-ipc/Cargo.toml
+        if: always()
+      - run: cargo build --locked --manifest-path macos-flow-ipc/Cargo.toml --features network-provider
+        if: always()
+      - run: cargo test --locked --manifest-path macos-safari/Cargo.toml
+        if: always()
+      - run: cargo check --locked --manifest-path macos-account-observer/Cargo.toml
+        if: always()
+      - run: cargo build --locked --manifest-path macos-review/Cargo.toml
+        if: always()
+      - name: Build the agent with its macOS features
+        run: cargo build --locked --features portable-proxy,safari-browser
+        if: always()
+        env:
+          MILVAGO_EMBED_EXTENSION: '0'
+
   # Audit every tracked dependency graph, including the fuzz harness.
   audit:
     runs-on: ubuntu-24.04

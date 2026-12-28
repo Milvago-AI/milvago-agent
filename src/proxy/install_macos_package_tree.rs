@@ -6,11 +6,11 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 
 #[derive(Clone)]
 struct Entry { parent: Option<usize>, name: String, part: Option<usize>, maximum: u64 }
-pub(in crate::proxy::policy::installation) struct Layout { entries: Vec<Entry>, expected: [Option<Part>; 60] }
+pub(in crate::proxy::policy::installation) struct Layout { entries: Vec<Entry>, expected: [Option<Part>; store::FILES] }
 impl Layout {
     pub(in crate::proxy::policy::installation) fn new(expected: &Expected) -> Result<Self> {
         let mut entries = vec![Entry { parent: None, name: "binary-source".into(), part: None, maximum: 0 }];
-        let mut signed = [None; 60];
+        let mut signed = [None; store::FILES];
         for (i, binary) in expected.binaries.iter().enumerate() {
             entries.push(Entry { parent: Some(0), name: binary.name().into(), part: Some(i), maximum: 128*1024*1024 });
             signed[i] = Some(Part { bytes: binary.bytes(), sha256: *binary.sha256() });
@@ -33,20 +33,20 @@ impl Layout {
                 part: node.file().map(|f| 7+f.index()), maximum: node.file().map(|f| f.maximum_bytes()).transpose().map_err(|_| refused())?.unwrap_or(0) });
         }
         for (i, (bytes, sha256)) in expected.application.executable_sizes().into_iter().zip(expected.application.executable_sha256()).enumerate() {
-            signed[7+[1,13,44][i]] = Some(Part { bytes, sha256 });
+            signed[7+milvago_macos_artifact_identity::APPLICATION_EXECUTABLES[i]] = Some(Part { bytes, sha256 });
         }
-        if entries.len()!=93 { return Err(refused()); }
+        if entries.len()!=15+milvago_macos_artifact_identity::APPLICATION_NODES { return Err(refused()); }
         Ok(Self { entries, expected: signed })
     }
     fn validate(&self, parts: Parts) -> Result<()> {
-        let mut seen = [false;60]; let mut total=0; let mut application=0; let mut resources=0;
+        let mut seen = [false;store::FILES]; let mut total=0; let mut application=0; let mut resources=0;
         for entry in &self.entries {
             if let Some(i)=entry.part {
                 let part=parts[i];
                 if seen[i] || part.bytes==0 || part.bytes>entry.maximum || part.sha256==[0;32]
                     || self.expected[i].is_some_and(|expected| expected!=part) { return Err(refused()); }
                 seen[i]=true; total+=part.bytes;
-                if i>=7 { application+=part.bytes; if (21..=48).contains(&i) { resources+=part.bytes; } }
+                if i>=7 { application+=part.bytes; if milvago_macos_artifact_identity::APPLICATION_RESOURCES.contains(&(i-7)) { resources+=part.bytes; } }
             }
         }
         if seen.contains(&false) || total>5*128*1024*1024+4*1024*1024+65536 || application>128*1024*1024 || resources>16*1024*1024 { return Err(refused()); }
@@ -79,8 +79,8 @@ fn measure(file:&File, maximum:u64, lease:&impl Fn()->Result<()>)->Result<Part> 
 impl<'a> Tree<'a> {
     pub(in crate::proxy::policy::installation) fn open(base:&'a RootDirectory, layout:Layout, closed_root:bool, lease:&impl Fn()->Result<()>)->Result<Self> {
         base.check()?; store::object(&base.file,true)?;
-        let mut files=Vec::with_capacity(93); let mut identities=Vec::with_capacity(93);
-        let mut parts=[Part { bytes:0,sha256:[0;32] };60];
+        let mut files=Vec::with_capacity(layout.entries.len()); let mut identities=Vec::with_capacity(layout.entries.len());
+        let mut parts=[Part { bytes:0,sha256:[0;32] };store::FILES];
         for entry in &layout.entries {
             lease()?; let parent=entry.parent.map_or(&base.file,|i|&files[i]);
             let file=store::open(parent,&entry.name,entry.part.is_none())?;
@@ -128,7 +128,7 @@ impl<'a> Tree<'a> {
     pub(in crate::proxy::policy::installation) fn copy_to<'b>(&self,base:&'b RootDirectory,lease:&impl Fn()->Result<()>)->Result<Tree<'b>> {
         self.revalidate(lease)?; base.check()?; store::object(&base.file,true)?;
         for name in ["binary-source","review-source","application-source"] { if base.has_entry(name)? { return Err(refused()); } }
-        let mut output=Vec::with_capacity(93);
+        let mut output=Vec::with_capacity(self.layout.entries.len());
         for (i,entry) in self.layout.entries.iter().enumerate() {
             lease()?; self.check()?; base.check()?;
             let parent=entry.parent.map_or(&base.file,|p|&output[p]);
@@ -163,7 +163,7 @@ pub(in crate::proxy::policy::installation) struct PayloadReader<'a> {
     package: &'a Package,
     tree: Tree<'a>,
     header: std::io::Cursor<Vec<u8>>,
-    indices: [usize; 60],
+    indices: [usize; store::FILES],
     part: usize,
     offset: u64,
 }
@@ -177,9 +177,9 @@ impl<'a> PayloadReader<'a> {
         let mut header = Vec::with_capacity(HEADER_BYTES);
         header.extend_from_slice(MAGIC);
         header.extend_from_slice(operation.as_bytes());
-        header.extend_from_slice(&60u32.to_be_bytes());
+        header.extend_from_slice(&(store::FILES as u32).to_be_bytes());
         header.extend_from_slice(&[0; 4]);
-        let mut indices = [usize::MAX; 60];
+        let mut indices = [usize::MAX; store::FILES];
         for (node, entry) in tree.layout.entries.iter().enumerate() {
             if let Some(part) = entry.part {
                 indices[part] = node;

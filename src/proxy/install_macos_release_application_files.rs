@@ -8,20 +8,20 @@ const ORIGINAL_EXPECTED:&str=".release-application-runtime.original";
 fn app_name()->&'static str{if crate::extension_update::EDITION=="community"{"Milvago Community.app"}else{"Milvago Enterprise.app"}}
 fn original_app()->&'static str{if crate::extension_update::EDITION=="community"{".milvago-community-application.original"}else{".milvago-commercial-application.original"}}
 #[derive(Clone,Copy,PartialEq,Eq)]enum State{Prepared,Applied,Restored,Failed}
-struct Original{tree:Tree,parts:[Part;53]}
+struct Original{tree:Tree,parts:[Part;APPLICATION_FILES]}
 impl Original{
     fn open(parent:&Applications,expected:&ExpectedInstalledApplication,started:super::super::super::BootstrapBudget)->Result<Self>{
         parent.check()?;if expected.path().file_name().and_then(|v|v.to_str())!=Some(app_name()){return Err(refused());}
-        let root=open(&parent.file,app_name(),true)?;flag(&root,2)?;let layout=expected.nodes().map_err(|_|refused())?;let mut files:Vec<File>=Vec::with_capacity(78);
+        let root=open(&parent.file,app_name(),true)?;flag(&root,2)?;let layout=expected.nodes().map_err(|_|refused())?;let mut files:Vec<File>=Vec::with_capacity(APPLICATION_NODES);
         for node in &layout{files.push(open(node.parent().map_or(&root,|i|&files[i]),node.name(),node.file().is_none())?);}
         let fds:Vec<_>=files.iter().map(AsRawFd::as_raw_fd).collect();let edition=u32::from(crate::extension_update::EDITION!="community");
-        if fds.len()!=78||unsafe{mlv_application_installed_tree_valid(root.as_raw_fd(),edition,fds.as_ptr())}!=1{return Err(refused());}
-        let mut parts=[Part{bytes:0,sha256:[0;32]};53];
+        if fds.len()!=APPLICATION_NODES||unsafe{mlv_application_installed_tree_valid(root.as_raw_fd(),edition,fds.as_ptr())}!=1{return Err(refused());}
+        let mut parts=[Part{bytes:0,sha256:[0;32]};APPLICATION_FILES];
         for(i,node)in layout.iter().enumerate(){if let Some(part)=node.file(){let before=protected_unix::acl_metadata(&files[i])?;let mut h=Sha256::new();let mut offset=0;let mut buffer=[0;65536];
             while offset<before.len(){started.check()?;let count=(before.len()-offset).min(buffer.len()as u64)as usize;let got=files[i].read_at(&mut buffer[..count],offset)?;if got==0{return Err(refused());}h.update(&buffer[..got]);offset+=got as u64;}
             let mut extra=[0];if files[i].read_at(&mut extra,offset)?!=0||identity(&before)!=identity(&protected_unix::acl_metadata(&files[i])?){return Err(refused());}parts[part.index()]=Part{bytes:before.len(),sha256:h.finalize().into()};
         }}
-        for(i,index)in [1,13,44].into_iter().enumerate(){if parts[index]!=(Part{bytes:expected.executable_sizes()[i],sha256:expected.executable_sha256()[i]}){return Err(refused());}}
+        for(i,index)in milvago_macos_artifact_identity::APPLICATION_EXECUTABLES.into_iter().enumerate(){if parts[index]!=(Part{bytes:expected.executable_sizes()[i],sha256:expected.executable_sha256()[i]}){return Err(refused());}}
         let nodes=files.iter().map(protected_unix::acl_metadata).collect::<std::io::Result<Vec<_>>>()?;let directory=protected_unix::acl_metadata(&root)?;
         let tree=Tree{root,files,nodes,directory,layout,edition,stage:String::new(),app:app_name().into(),phase:Phase::Sealed,started};tree.check(parent,&parts)?;Ok(Self{tree,parts})
     }
@@ -43,14 +43,14 @@ fn move_record(parent:&RootDirectory,record:&mut Record,to:&'static str,lease:&i
     #[cfg(not(any(target_os="macos",all(test,target_os="linux"))))]let moved=-1;
     if moved!=0{return Err(std::io::Error::last_os_error().into());}record.name=to;record.metadata=protected_unix::acl_metadata(&record.file)?;record.check_bytes(parent)?;record.durable(parent)?;lease()
 }
-fn flags(parent:&Applications,tree:&mut Tree,parts:&[Part;53],sealed:bool,lease:&impl Fn()->Result<()>)->Result<()>{
+fn flags(parent:&Applications,tree:&mut Tree,parts:&[Part;APPLICATION_FILES],sealed:bool,lease:&impl Fn()->Result<()>)->Result<()>{
     tree.check(parent,parts)?;lease()?;
     #[cfg(target_os="macos")]if unsafe{libc::fchflags(tree.root.as_raw_fd(),if sealed{libc::UF_IMMUTABLE}else{0})}!=0{return Err(std::io::Error::last_os_error().into());}
     tree.phase=if sealed{Phase::Sealed}else{Phase::Moving};tree.transition(parent,0o755,if sealed{2}else{0})?;
     #[cfg(test)]fault(if sealed{Fault::ReleaseApplicationResealed}else{Fault::ReleaseApplicationUnsealed})?;
     tree.check(parent,parts)?;sync(&tree.root)?;sync(&parent.file)?;lease()
 }
-fn move_tree(parent:&Applications,tree:&mut Tree,parts:&[Part;53],to:&'static str,lease:&impl Fn()->Result<()>)->Result<()>{
+fn move_tree(parent:&Applications,tree:&mut Tree,parts:&[Part;APPLICATION_FILES],to:&'static str,lease:&impl Fn()->Result<()>)->Result<()>{
     if ![(app_name(),original_app()),(original_app(),app_name()),(next_app(),app_name()),(app_name(),next_app())].contains(&(tree.name(),to)){return Err(refused());}
     tree.check(parent,parts)?;if parent.present(to)?{return Err(refused());}
     if tree.phase==Phase::Sealed{flags(parent,tree,parts,false,lease)?;}if tree.phase!=Phase::Moving{return Err(refused());}
@@ -63,12 +63,12 @@ fn move_tree(parent:&Applications,tree:&mut Tree,parts:&[Part;53],to:&'static st
 }
 pub(in crate::proxy::policy::installation) struct Replacement{
     parent:Applications,original:Original,receipts:[Record;2],original_expected:Record,old_context:ApplicationOperationalInput,
-    next:Published,next_expected:ExpectedPublished,context:ApplicationOperationalInput,parts:[Part;53],started:super::super::super::BootstrapBudget,state:State,
+    next:Published,next_expected:ExpectedPublished,context:ApplicationOperationalInput,parts:[Part;APPLICATION_FILES],started:super::super::super::BootstrapBudget,state:State,
 }
 impl Replacement{
     pub(in crate::proxy::policy::installation) fn applied(&self)->bool{self.state==State::Applied}
     pub(in crate::proxy::policy::installation) fn prepare(parent:Applications,public:&RootDirectory,installation:&RootDirectory,stamp:[u8;32],old:&ExpectedInstalledApplication,expected:&ExpectedInstalledApplication,
-        old_context:ApplicationOperationalInput,context:ApplicationOperationalInput,input:&mut impl Input,parts:[Part;53],started:super::super::super::BootstrapBudget,
+        old_context:ApplicationOperationalInput,context:ApplicationOperationalInput,input:&mut impl Input,parts:[Part;APPLICATION_FILES],started:super::super::super::BootstrapBudget,
         guard:&impl Fn()->Result<()>,lease:&impl Fn()->Result<()>,staged:&impl Fn()->Result<()>)->Result<Self>{
         guard()?;parent.check()?;lease()?;
         let staging=expected.staging_path();let staging_name=staging.file_name().and_then(|v|v.to_str()).ok_or_else(refused)?;
@@ -78,7 +78,7 @@ impl Replacement{
         let original_expected=public.record_exact(EXPECTED,milvago_macos_artifact_identity::APPLICATION_EXPECTED_BYTES,0o644)?;record_check(public,&original_expected,&old_context,started)?;
         if input.parts()!=parts{return Err(refused());}
         let checked=||{guard()?;parent.check()?;original.tree.check(&parent,&original.parts)?;for r in &receipts{r.check_bytes(installation)?;}record_check(public,&original_expected,&old_context,started)?;lease()};
-        let next=publish_into(&parent,installation,stamp,expected,input,&parts,started,&checked,|_|lease(),staged,Destination::Release)?;checked()?;input.check()?;
+        let next=publish_into(&parent,installation,Publication{source:stamp,expected,parts:&parts,started,destination:Destination::Release},input,&checked,|_|lease(),staged)?;checked()?;input.check()?;
         next.complete(&parent,installation,&parts,&checked)?;checked()?;input.revalidate()?;checked()?;
         let next_expected=publish_expectations_into(public,&context,started,||{checked()?;next.check(&parent,installation,&parts)},lease,Destination::Release)?;
         let value=Self{parent,original,receipts,original_expected,old_context,next,next_expected,context,parts,started,state:State::Prepared};value.check(public,installation)?;lease()?;Ok(value)
