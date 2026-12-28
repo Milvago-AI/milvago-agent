@@ -281,6 +281,7 @@ fn withdraw_system() {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn uses_system_collector() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -623,6 +624,7 @@ fn acquire_parts(context:Acquisition<'_>,persist_guest_failures:&mut dyn FnMut(&
         .map_err(|_| "discovery authorization expired")?;
     let scan_budget = collector::Budget::new(available.min(Duration::from_secs(30)), stop);
     if policy.configuration.host {
+        #[cfg_attr(target_os = "macos", allow(unused_variables))]
         let budget = scan_budget.child(Duration::from_secs(3));
         #[cfg(target_os="macos")]
         let host_listeners = if let Some(host)=root_host.take(){

@@ -83,6 +83,13 @@ jobs:
       - run: cargo test --locked --manifest-path proxy-inspection/Cargo.toml
       - run: cargo test --locked --manifest-path proxy-transport/Cargo.toml
       - run: cargo check --tests --locked --features portable-proxy
+      # In CI only: a newer compiler must not break anyone building from source.
+      - name: Refuse unused code
+        if: runner.os == 'Linux'
+        run: |
+          cargo check --tests --locked --features portable-proxy --message-format=json > "$RUNNER_TEMP/messages.json"
+          jq -r 'select(.reason == "compiler-message" and ((.message.code.code // "") | test("^(unused_.*|dead_code|unreachable_code)$"))) | .message.rendered' "$RUNNER_TEMP/messages.json" | tee "$RUNNER_TEMP/unused.txt"
+          test ! -s "$RUNNER_TEMP/unused.txt"
       # Linux already ran them all above, with the required accounts.
       - run: cargo test --locked --lib --features portable-proxy
         if: runner.os == 'Windows'

@@ -2,6 +2,7 @@
 //! authority: the Root caller must own the fresh process and recheck its Source.
 use crate::Result;
 use serde::{Serialize,Deserialize};
+#[cfg_attr(target_os = "macos", allow(unused_imports))]
 use std::{io::{Read,Write},os::{fd::{AsRawFd,FromRawFd,IntoRawFd},unix::net::UnixStream}};
 pub(super) const WORKER:&str="--macos-service-preflight-worker";
 pub(super) const RELEASE_WORKER:&str="--macos-release-service-preflight-worker";

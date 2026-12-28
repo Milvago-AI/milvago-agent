@@ -25,6 +25,7 @@ impl Target<'_>{
 }
 pub(in crate::proxy::policy::installation) use history::{LegacyHistory,GenerationHistory,generation_commitment};
 #[cfg(test)]
+#[cfg_attr(target_os = "macos", allow(unused_imports))]
 pub(in crate::proxy::policy::installation) use history::{generation_freeze_fixture,history_capture_hook};
 pub(in crate::proxy::policy::installation) const FENCE:&str="network-freeze.intent.json";
 const STOP:&str="network-freeze.stop.json";

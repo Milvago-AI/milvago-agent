@@ -79,7 +79,7 @@ impl DeltaFixture{
         let(raw,signed)=crate::correspondence::tests::fixture(cpu,8192);let mut after=expected().native;after.provider.cpus[0]=cpu;after.provider.bytes=signed.len()as u64;
         let before=ExpectedUnsignedProviderBundle::new(part(raw.len()as u64,23),after.info.clone(),after.pins.clone(),after.profile.clone(),after.locales.clone()).unwrap();
         let parts=[&before.info,&before.executable,&before.pins,&before.locales[0],&before.locales[1],&before.locales[2],&before.locales[3],&before.profile];
-        let mut make=|tree:&str|std::array::from_fn(|i|{let mut file=std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(root.join(format!("{tree}-{i}"))).unwrap();let data=if i==1{if tree=="input"{raw.clone()}else{signed.clone()}}else{vec![0x20+i as u8;parts[i].bytes()as usize]};file.write_all(&data).unwrap();file});
+        let make=|tree:&str|std::array::from_fn(|i|{let mut file=std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(root.join(format!("{tree}-{i}"))).unwrap();let data=if i==1{if tree=="input"{raw.clone()}else{signed.clone()}}else{vec![0x20+i as u8;parts[i].bytes()as usize]};file.write_all(&data).unwrap();file});
         let input=make("input");let output=make("output");Self{root,input,output,before,after}
     }
     fn descriptors(&self)->([i32;8],[i32;8]){use std::os::fd::AsRawFd;(self.input.each_ref().map(|f|f.as_raw_fd()),self.output.each_ref().map(|f|f.as_raw_fd()))}

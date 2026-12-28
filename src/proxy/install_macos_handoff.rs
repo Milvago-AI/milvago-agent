@@ -69,7 +69,7 @@ fn stage(public:&RootDirectory)->Result<RootDirectory>{
     if public.fixture{return RootDirectory::fixture(&path,true);}
     #[cfg(target_os="macos")]
     return RootDirectory::open(&path,true);
-    #[cfg(not(target_os="macos"))]
+    #[cfg(not(any(target_os="macos",all(test,target_os="linux"))))]
     Err(refused())
 }
 fn leaf(stage:&RootDirectory,name:&'static str,bytes:&[u8],lease:&impl Fn()->Result<()>)->Result<()>{

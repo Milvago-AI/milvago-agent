@@ -1,6 +1,8 @@
 //! One installed per-user launcher. Wake notifications carry no authority;
 //! only the separately authenticated ReviewSession can receive request text.
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 use std::{fs::File,io,os::unix::fs::MetadataExt,path::{Path,PathBuf},sync::atomic::{AtomicBool,Ordering}};
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 use crate::protected_unix::{Leaf,verify};
 static ATTEMPTED:AtomicBool=AtomicBool::new(false);
 

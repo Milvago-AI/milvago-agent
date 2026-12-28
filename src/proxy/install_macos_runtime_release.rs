@@ -4,6 +4,7 @@ use base64::{Engine as _,engine::general_purpose::STANDARD};
 use milvago_browser_agent::Timestamp;
 use ed25519_dalek::{Signature,VerifyingKey};
 use serde::{Deserialize,Serialize};
+#[cfg_attr(target_os = "macos", allow(unused_imports))]
 use std::time::{Duration,Instant};
 
 const DOMAIN:&[u8]=b"milvago.macos-runtime-release.v1\0";

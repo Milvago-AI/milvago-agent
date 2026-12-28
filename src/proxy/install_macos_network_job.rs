@@ -1,6 +1,6 @@
 //! Final Root startup runs only after all enrollment and state holders close.
 use super::*;
-use crate::proxy::{lifecycle_service::{Pins,readiness_facts},service_jobs::{Bundle,CoordinatorJob},service_launchd::Node};
+use crate::proxy::{lifecycle_service::{Pins,readiness_facts},service_jobs::{Bundle,CoordinatorJob}};
 use std::time::Duration;
 use files::boot_epoch::{START,ACCEPTED,READY,Start,Accepted,Ready};
 pub(super) trait Manager {

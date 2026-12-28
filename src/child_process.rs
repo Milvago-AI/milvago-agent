@@ -16,6 +16,7 @@ pub fn spawn(mut command:Command)->io::Result<Child>{
 pub(crate) fn initialize()->io::Result<()>{confined::policy().map(|_|())}
 
 #[cfg(any(all(target_os="macos",feature="portable-proxy"),all(test,unix)))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod confined{
     use super::*;
     use std::{os::unix::process::CommandExt,sync::OnceLock};

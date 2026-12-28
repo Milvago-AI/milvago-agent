@@ -5,6 +5,7 @@
 //! App Sandbox/container/resource behavior require native qualification.
 use super::peer::MacPeerPolicy;
 use sha2::{Digest, Sha256};
+#[cfg_attr(target_os = "macos", allow(unused_imports))]
 use std::{ffi::OsString, fs, io::{Read,Write}, os::{fd::AsRawFd,unix::{fs::DirBuilderExt,process::CommandExt}},
     path::{Path,PathBuf}, process::{Child,Command,Stdio}, sync::{Arc,atomic::{AtomicBool,AtomicUsize,Ordering},mpsc}, time::{Duration,Instant}};
 
@@ -14,6 +15,7 @@ pub(super) const INPUT_LIMIT: usize = 512;
 const OUTPUT_SIZE: usize = 93;
 const MAX_TIME: Duration = Duration::from_secs(5);
 mod application;
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub(super) use application::{ApplicationRequest,APPLICATION_INPUT_LIMIT,application_reply};
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static RUNNING:AtomicUsize=AtomicUsize::new(0);
@@ -35,7 +37,7 @@ pub enum Error { Capacity, Expired, Protocol, Process, Refused, Cleanup }
 struct Permit;
 impl Permit {
     fn reserve() -> Result<Self,Error> {
-        ACTIVE.fetch_update(Ordering::AcqRel,Ordering::Acquire,|held| (held<2).then_some(held+1)).map_err(|_|Error::Capacity)?;
+        ACTIVE.try_update(Ordering::AcqRel,Ordering::Acquire,|held| (held<2).then_some(held+1)).map_err(|_|Error::Capacity)?;
         Ok(Self)
     }
 }

@@ -252,6 +252,7 @@ impl<'de> Visitor<'de> for Seed<'_> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn decode(body: &[u8], schema: &Schema) -> Result<(Node, Vec<String>), ()> {
     let (node, texts, _) = decode_parts(body, schema, &[], &[])?;
     Ok((node, texts))

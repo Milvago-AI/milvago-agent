@@ -341,6 +341,8 @@ mod windows {
     const PIPE_NOWAIT: u32 = 0x0000_0001;
     const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
     const PIPE_UNLIMITED_INSTANCES: u32 = 255;
+    /// Instances kept waiting for a client at any moment.
+    const LISTENING: usize = 4;
     const GENERIC_READ: u32 = 0x8000_0000;
     const CLIENT_ACCESS: u32 = 0x0012019b;
     const OPEN_EXISTING: u32 = 3;
@@ -995,7 +997,6 @@ mod windows {
 
     /// Joins our own pipe: the instances already held keep the name alive.
     fn replenish(pool: &mut Vec<Handle>, name: &[u16], descriptor: &Descriptor) {
-        const LISTENING: usize = 4;
         while pool.len() < LISTENING {
             let next = create_instance(name, false, descriptor);
             if next == INVALID_HANDLE_VALUE {
@@ -1436,6 +1437,17 @@ mod windows {
             result.unwrap();
         }
 
+        fn instances(client: &DeadlineStream<ClientStream>) -> u32 {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetNamedPipeHandleStateW(pipe: Handle, state: *mut u32, instances: *mut u32,
+                    collection: *mut u32, timeout: *mut u32, user: *mut u16, length: u32) -> i32;
+            }
+            let (mut count, none) = (0, std::ptr::null_mut());
+            assert_ne!(unsafe { GetNamedPipeHandleStateW(client.inner.0, none, &mut count, none, none, std::ptr::null_mut(), 0) }, 0);
+            count
+        }
+
         #[test]
         fn eight_idle_or_partial_same_account_pipes_expire_and_real_request_recovers() {
             let channel = format!("test-{}", uuid::Uuid::new_v4());
@@ -1461,8 +1473,14 @@ mod windows {
                 if index % 2 != 0 { stream.write_all(&[32]).unwrap(); }
                 hostile.push(stream);
             }
-            // Connecting the next instance proves that the preceding eight were
-            // accepted by the actual server, not merely inserted in a test map.
+            // Several instances listen at once and are served in no promised order: a
+            // ninth client can be admitted before the eighth. The server replaces an
+            // instance only once its client is admitted, so the count proves all eight.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while instances(&hostile[0]) as usize != LISTENING + MAX_CONNECTIONS_PER_CALLER {
+                assert!(std::time::Instant::now() < until, "the eight connections were not admitted");
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
             let mut refused = raw_client(&channel, &done);
             let sent = write_frame(&mut refused, &json!({"value":7}));
             if sent.is_ok() {
@@ -1589,6 +1607,7 @@ mod windows {
 
 // -------------------------------- Unix ----------------------------------
 #[cfg(any(target_os="macos",all(test,unix)))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn private_unix_connect_until(path:&Path,deadline:std::time::Instant)->io::Result<std::os::unix::net::UnixStream>{
     unix::connect_unix_until(path,deadline)
 }
@@ -1627,6 +1646,7 @@ mod unix {
         Access, Arc, AtomicBool, AtomicUsize, Callers, ConnectionSlot, DeadlineStream, Handler, MAX_CONNECTIONS, Ordering, Path,
         Result, UNKNOWN_CALLER, Value, io, json,
     };
+    #[cfg_attr(target_os = "macos", allow(unused_imports))]
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;

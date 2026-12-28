@@ -1,7 +1,7 @@
 //! Read-only retired-process observation after all installation locks close.
 //! This does not stop Root or authorize Provider/trust/data/account cleanup.
 use super::*;
-use crate::proxy::{lifecycle_service::Pins,service_jobs::CoordinatorJob,service_launchd::Node};
+use crate::proxy::{lifecycle_service::Pins,service_jobs::CoordinatorJob};
 pub(super) trait Manager{
     /// Pure clock checks only: no host, signature or filesystem callbacks.
     fn lease(&self)->Result<()>;

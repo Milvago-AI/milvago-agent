@@ -2,7 +2,7 @@
 //! executable names, paths, credentials or arbitrary collection operations.
 use super::{Anchor, Authority, Decision, Ledger, files::Directory, peer_uid};
 use crate::{
-    Envelope, Result,
+    Result,
     discovery::{Acquisition, Cache, Policy},
 };
 use milvago_browser_agent::Timestamp;
@@ -502,6 +502,7 @@ pub fn run(configuration: &Path, home: &Path, runtime: &Path, stop: &AtomicBool)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Envelope;
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, Stdio};
 

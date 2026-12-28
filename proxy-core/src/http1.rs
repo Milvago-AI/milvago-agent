@@ -227,7 +227,7 @@ impl Request {
     /// custody and body rebuilding, so replies cannot be swapped across clients.
     pub fn bind_ingress(mut self) -> Result<(Self, Ingress), Error> {
         if self.ingress.is_some() { return Err(Error::Ingress); }
-        let id = NEXT_INGRESS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1)).map_err(|_| Error::Ingress)?;
+        let id = NEXT_INGRESS.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1)).map_err(|_| Error::Ingress)?;
         let ingress = Ingress(id); self.ingress = Some(ingress); Ok((self, ingress))
     }
     pub fn ingress(&self) -> Option<Ingress> { self.ingress }

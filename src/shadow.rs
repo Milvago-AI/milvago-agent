@@ -1194,6 +1194,7 @@ impl ShadowCompletion {
         Ok(completion)
     }
     /// The server completes a dated fact only when its delivery token comes along.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn bind(&mut self, intent: Option<Uuid>) {
         self.delivery_intent = intent;
         self.delivery_format = intent.map(|_| 2);

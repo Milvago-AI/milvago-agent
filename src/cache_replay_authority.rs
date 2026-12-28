@@ -45,6 +45,7 @@ pub(crate) struct Observation {
     last_probe: u64,
     last_positive: u64,
 }
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct Effect { pub save: bool, pub clear_masked: bool }
 /// One policy probe's answer, with the clock and boot of the caller that sent it.
 pub(crate) struct Probe<'a> { pub input: Input, pub ticket: u64, pub interactive_boot: Option<&'a str>, pub tick: u64 }

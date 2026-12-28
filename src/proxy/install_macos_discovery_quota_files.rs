@@ -1,7 +1,7 @@
 //! Explicit Root quota initialization, bound to the immutable coordinator intent.
 //! Opening or retrying a published job cannot invent a missing quota ledger.
 use super::*;
-use aes_gcm::{Aes256Gcm,Nonce,aead::{Aead,KeyInit,Payload}};
+use aes_gcm::{Aes256Gcm,aead::{Aead,KeyInit,Payload}};
 use base64::{Engine as _,engine::general_purpose::STANDARD};
 use serde::{Deserialize,Serialize};
 use crate::discovery_reservation::Ledger;
@@ -15,6 +15,7 @@ pub(in crate::proxy::policy::installation) const REQUEST_LIMIT:usize=512*1024+29
 const AAD:&[u8]=b"milvago.macos.host-discovery-quota.aead.v1";
 #[path="install_macos_discovery_quota_transactions.rs"]
 mod transactions;
+#[cfg_attr(target_os = "macos", allow(unused_imports))]
 pub(in crate::proxy::policy::installation) use transactions::{Clock,Stamp,Outcome,PendingOutcome,Recovery,consume,recover_only};
 #[cfg(target_os="macos")]
 pub(in crate::proxy::policy::installation) use transactions::NativeClock;
@@ -85,13 +86,13 @@ fn seal_bytes(seed:&Seed<'_>,plaintext:&[u8],domain:&[u8],limit:usize)->Result<V
     // ciphertext, never re-encrypt with an earlier nonce under this Root key.
     let mut nonce=[0;12];crate::fill_random(&mut nonce);
     let cipher=Aes256Gcm::new_from_slice(seed.key).map_err(|_|refused())?;
-    let ciphertext=cipher.encrypt(Nonce::from_slice(&nonce),Payload{msg:plaintext,aad:&aad(domain,seed.binding)}).map_err(|_|refused())?;
+    let ciphertext=cipher.encrypt((&nonce).try_into().map_err(|_|refused())?,Payload{msg:plaintext,aad:&aad(domain,seed.binding)}).map_err(|_|refused())?;
     let mut bytes=vec![1];bytes.extend_from_slice(&nonce);bytes.extend_from_slice(&ciphertext);if bytes.len()>limit{return Err(refused());}Ok(bytes)
 }
 fn open_bytes(seed:&Seed<'_>,bytes:&[u8],domain:&[u8],limit:usize)->Result<Zeroizing<Vec<u8>>>{
     seed.validate()?;if bytes.len()<29||bytes.len()>limit||bytes[0]!=1{return Err(refused());}
     let cipher=Aes256Gcm::new_from_slice(seed.key).map_err(|_|refused())?;
-    Ok(Zeroizing::new(cipher.decrypt(Nonce::from_slice(&bytes[1..13]),Payload{msg:&bytes[13..],aad:&aad(domain,seed.binding)}).map_err(|_|refused())?))
+    Ok(Zeroizing::new(cipher.decrypt((&bytes[1..13]).try_into().map_err(|_|refused())?,Payload{msg:&bytes[13..],aad:&aad(domain,seed.binding)}).map_err(|_|refused())?))
 }
 fn seal(seed:&Seed<'_>,state:&State)->Result<Vec<u8>>{seal_bytes(seed,&encoded(state,65536)?,AAD,LIMIT)}
 fn open(seed:&Seed<'_>,initial:&Initialization,bytes:&[u8])->Result<State>{

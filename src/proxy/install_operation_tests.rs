@@ -1,4 +1,5 @@
 use super::*;
+#[cfg_attr(target_os = "macos", allow(unused_imports))]
 use std::{fs,ffi::OsString,os::unix::{process::CommandExt,fs::DirBuilderExt},process::{Command,Stdio},path::{Path,PathBuf}};
 struct Fixture{directory:PathBuf}
 impl Fixture{

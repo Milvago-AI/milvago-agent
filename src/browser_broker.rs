@@ -1096,6 +1096,7 @@ fn name_fact(event: &mut ShadowEvent, key: &str, parsed: &Parsed, policy: &Shado
     event.delivery_format = dated.map(|_| 2);
 }
 /// The token a completion must repeat, when the fact it names has a dated identity.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn fact_intent(key: &str, parsed: &Parsed, id: uuid::Uuid) -> Option<uuid::Uuid> {
     dated_id(key, parsed).filter(|(dated, _)| *dated == id).map(|(_, intent)| intent)
 }
@@ -1144,6 +1145,7 @@ impl Queue {
         Ok(self.receipts.iter().find(|r| r.key == key).map(|r| r.id))
     }
     /// Names the fact a completion is about, once `completed` found it.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn bind_completion(&self, journal: &Journal, parsed: &Parsed, id: uuid::Uuid, completion: &mut ShadowCompletion) -> Result<()> {
         completion.id = id;
         completion.bind(fact_intent(&delivery_key(journal, parsed)?, parsed, id));

@@ -145,6 +145,7 @@ struct Authority {
     observed_settings_revision: u64,
     observed_catalog_revision: u64,
 }
+#[cfg_attr(not(windows), allow(dead_code))]
 enum Decision {
     Collect {
         policy: Policy,

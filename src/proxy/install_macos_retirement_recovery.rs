@@ -1,5 +1,6 @@
 //! Private administrative role for a recorded retirement endpoint only.
 //! It does not start services, resume a transaction or select an active runtime.
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 use super::*;
 #[cfg(target_os = "macos")]
 pub(super) fn installed_relay(identity: &Identity, outer: &dyn Fn() -> Result<()>) -> Result<()> {

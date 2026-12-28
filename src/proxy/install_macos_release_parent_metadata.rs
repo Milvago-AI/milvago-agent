@@ -7,6 +7,7 @@ mod global;
 pub(in crate::proxy::policy::installation) use global::{Components,capture_components};
 #[path="install_macos_release_parent_read_context.rs"]
 mod read_context;
+#[cfg_attr(target_os = "macos", allow(unused_imports))]
 pub(in crate::proxy::policy::installation) use read_context::{ReadContext,capture_read_context,ParentService,ParentLauncher};
 #[path="install_macos_release_parent_preparation.rs"]
 mod prepared;

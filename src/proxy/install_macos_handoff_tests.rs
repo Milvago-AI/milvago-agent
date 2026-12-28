@@ -18,7 +18,7 @@ fn macos_handoff_root_seed_is_a_positive_list_without_deployment_or_history(){
     });
     let source=fixture.source().unwrap();let(key,data)=seed::prepare(&source).unwrap();
     let cipher=Aes256Gcm::new_from_slice(&key).unwrap();
-    let plain=Zeroizing::new(cipher.decrypt(Nonce::from_slice(&data[1..13]),Payload{msg:&data[13..],aad:crate::AAD}).unwrap());
+    let plain=Zeroizing::new(cipher.decrypt((&data[1..13]).try_into().unwrap(),Payload{msg:&data[13..],aad:crate::AAD}).unwrap());
     let state:State=serde_json::from_slice(&plain).unwrap();
     assert_eq!(state.device_id,source.state.0.device_id);assert_eq!(state.credential,source.state.0.credential);
     assert_eq!(state.authorization_generation,7);assert_eq!(state.shadow_revision,source.state.0.shadow_revision);
@@ -36,7 +36,7 @@ fn macos_handoff_root_seed_uses_independent_key_and_authenticated_ciphertext(){
     let fixture=fixture();let source=fixture.source().unwrap();let(a,x)=seed::prepare(&source).unwrap();let(b,y)=seed::prepare(&source).unwrap();
     assert_ne!(a.as_slice(),source.key_record.bytes());assert_ne!(a,b);assert_ne!(x,y);
     let cipher=Aes256Gcm::new_from_slice(source.key_record.bytes()).unwrap();
-    assert!(cipher.decrypt(Nonce::from_slice(&x[1..13]),Payload{msg:&x[13..],aad:crate::AAD}).is_err());
+    assert!(cipher.decrypt((&x[1..13]).try_into().unwrap(),Payload{msg:&x[13..],aad:crate::AAD}).is_err());
 }
 #[test]#[ignore="isolated root CAP_CHOWN-only fixture"]
 fn macos_handoff_root_publishes_real_ownership_and_keeps_registration_unchanged(){

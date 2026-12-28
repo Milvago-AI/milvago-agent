@@ -82,7 +82,7 @@ impl<T> Terminal<T>{
 impl IdSequence{
     pub(super) const fn new()->Self{Self(std::sync::atomic::AtomicU32::new(0))}
     pub(super) fn next(&self)->Result<u32,Error>{
-        self.0.fetch_update(std::sync::atomic::Ordering::AcqRel,std::sync::atomic::Ordering::Acquire,
+        self.0.try_update(std::sync::atomic::Ordering::AcqRel,std::sync::atomic::Ordering::Acquire,
             |last|(last<i32::MAX as u32).then(||last+1)).map(|last|last+1).map_err(|_|Error::Capacity)
     }
 }

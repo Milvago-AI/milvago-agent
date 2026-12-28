@@ -1,4 +1,5 @@
 use super::*;
+#[cfg_attr(target_os = "macos", allow(unused_imports))]
 use std::{cell::Cell, fs, os::unix::fs::symlink, sync::atomic::{AtomicBool,Ordering}, time::Instant};
 
 struct Echo;

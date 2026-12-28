@@ -553,6 +553,7 @@ mod native {
         }
         let mut complete = !sockets.is_empty();
         let mut process_complete = complete;
+        #[cfg_attr(target_os = "macos", allow(unused_mut))]
         let mut listeners = vec![];
         #[cfg(target_os = "linux")]
         let mut remaining = 64;

@@ -89,7 +89,7 @@ pub(in crate::proxy::policy::installation) fn child(parent:&RootDirectory,name:&
     #[cfg(all(test,target_os="linux"))]{let result=parent.fixture_child(&path,private)?;if result.directory.object_identity()?!=(m.dev(),m.ino()){return Err(refused());}close(file)?;return Ok(result);}
     #[cfg(all(test,not(target_os="linux")))]if parent.fixture{let result=RootDirectory::fixture(&path,private)?;if result.directory.object_identity()?!=(m.dev(),m.ino()){return Err(refused());}close(file)?;return Ok(result);}
     #[cfg(target_os="macos")]{let result=RootDirectory::open(&path,private)?;if result.directory.object_identity()?!=(m.dev(),m.ino()){return Err(refused());}close(file)?;Ok(result)}
-    #[cfg(not(target_os="macos"))]{close(file)?;Err(refused())}
+    #[cfg(not(any(target_os="macos",all(test,target_os="linux"))))]{close(file)?;Err(refused())}
 }
 pub(super) fn stage(parent:&RootDirectory,name:&'static str,private:bool)->Result<RootDirectory>{
     stage_leased(parent, name, private, &|| Ok(()))
@@ -121,7 +121,7 @@ pub(super) fn stage_leased(parent:&RootDirectory,name:&'static str,private:bool,
     if parent.fixture{let value=RootDirectory::fixture(&path,private)?;if value.directory.object_identity()?!=(before.dev(),before.ino()){return Err(refused());}close(file)?;return Ok(value);}
     #[cfg(target_os="macos")]
     {let value=RootDirectory::open(&path,private)?;if value.directory.object_identity()?!=(before.dev(),before.ino()){return Err(refused());}close(file)?;return Ok(value);}
-    #[cfg(not(target_os="macos"))]
+    #[cfg(not(any(target_os="macos",all(test,target_os="linux"))))]
     {close(file)?;Err(refused())}
 }
 pub(super) struct Entry{file:File,metadata:Metadata}

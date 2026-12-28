@@ -15,6 +15,7 @@ pub(crate) mod systemd_credential;
 
 #[path="protected_unix_path.rs"]
 mod retained_path;
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub(crate) use retained_path::RetainedDirectoryPath;
 
 #[derive(Clone,Copy)]

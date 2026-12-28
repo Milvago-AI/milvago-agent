@@ -2,7 +2,7 @@
 //! Browser callers can request an existing sealed document; they cannot supply
 //! policy documents, plaintext to sign, installation inputs or a new deadline.
 use crate::{Envelope, Result};
-use aes_gcm::{Aes256Gcm, Nonce, aead::{Aead, KeyInit, Payload}};
+use aes_gcm::{Aes256Gcm, aead::{Aead, KeyInit, Payload}};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signer, SigningKey};
 
@@ -238,7 +238,7 @@ fn prepare_verified(journal:&mut Journal,keys:&Keys,p:crate::shadow::ShadowPolic
     let aad=serde_json::to_vec(&metadata)?;
     let mut nonce=[0u8;12];crate::fill_random(&mut nonce);
     let encrypted=Aes256Gcm::new_from_slice(&keys.encryption).map_err(|_|"cache key invalid")?
-        .encrypt(Nonce::from_slice(&nonce),Payload{msg:&plaintext,aad:&aad});
+        .encrypt((&nonce).try_into()?,Payload{msg:&plaintext,aad:&aad});
     plaintext.zeroize();
     let cache=SealedCache{aad:STANDARD.encode(aad),nonce:STANDARD.encode(nonce),
         ciphertext:STANDARD.encode(encrypted.map_err(|_|"cache encryption failed")?)};
@@ -252,6 +252,7 @@ fn prepare_verified(journal:&mut Journal,keys:&Keys,p:crate::shadow::ShadowPolic
 
 /// Read the admitted document only inside the privileged authority. Neither its
 /// key nor its full rules are part of the browser protocol.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn open(journal:&Journal,keys:&Keys)->Result<Value>{
     let blob=journal.cache.as_ref().ok_or("cache absent")?;
     if keys.public()!=journal.pin.signing_key||hash(&serde_json::to_vec(blob)?)!=journal.cache_hash{return Err("cache identity invalid".into())}
@@ -261,7 +262,7 @@ pub(crate) fn open(journal:&Journal,keys:&Keys)->Result<Value>{
     if serde_json::from_slice::<Value>(&aad)?!=expected{return Err("cache metadata invalid".into())}
     let nonce=STANDARD.decode(&blob.nonce)?;if nonce.len()!=12{return Err("cache nonce invalid".into())}
     let mut plaintext=Aes256Gcm::new_from_slice(&keys.encryption).map_err(|_|"cache key invalid")?
-        .decrypt(Nonce::from_slice(&nonce),Payload{msg:&STANDARD.decode(&blob.ciphertext)?,aad:&aad}).map_err(|_|"cache authentication failed")?;
+        .decrypt(nonce.as_slice().try_into()?,Payload{msg:&STANDARD.decode(&blob.ciphertext)?,aad:&aad}).map_err(|_|"cache authentication failed")?;
     let parsed=serde_json::from_slice::<Envelope>(&plaintext);plaintext.zeroize();let envelope=parsed?;
     let mut document_bytes=STANDARD.decode(&envelope.payload)?;
     let public:[u8;32]=STANDARD.decode(&journal.pin.signing_key)?.try_into().map_err(|_|"cache anchor invalid")?;

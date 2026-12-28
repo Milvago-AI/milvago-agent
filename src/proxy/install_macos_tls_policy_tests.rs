@@ -110,7 +110,7 @@ fn macos_tls_policy_root_expired_current_snapshot_requires_fresh_data_without_fa
 }
 #[test]#[ignore="isolated Root policy data filesystem fixture"]
 fn macos_tls_policy_root_seed_uses_current_documents_and_keeps_root_queues_private(){
-    let f=policy_fixture();f.refresh_policy(&f.policy_request(8,4)).unwrap();let source=f.source().unwrap();let(key,data)=seed::prepare(&source).unwrap();let cipher=Aes256Gcm::new_from_slice(&key).unwrap();let plain=Zeroizing::new(cipher.decrypt(Nonce::from_slice(&data[1..13]),Payload{msg:&data[13..],aad:crate::AAD}).unwrap());let state:State=serde_json::from_slice(&plain).unwrap();assert_eq!(state.shadow_revision,8);assert_eq!(state.detection.revision,4);assert!(state.queue.is_empty()&&state.shadow_queue.is_empty());assert_ne!(&*key,source.key_record.bytes());source.finish().unwrap();
+    let f=policy_fixture();f.refresh_policy(&f.policy_request(8,4)).unwrap();let source=f.source().unwrap();let(key,data)=seed::prepare(&source).unwrap();let cipher=Aes256Gcm::new_from_slice(&key).unwrap();let plain=Zeroizing::new(cipher.decrypt((&data[1..13]).try_into().unwrap(),Payload{msg:&data[13..],aad:crate::AAD}).unwrap());let state:State=serde_json::from_slice(&plain).unwrap();assert_eq!(state.shadow_revision,8);assert_eq!(state.detection.revision,4);assert!(state.queue.is_empty()&&state.shadow_queue.is_empty());assert_ne!(&*key,source.key_record.bytes());source.finish().unwrap();
 }
 #[test]#[ignore="isolated Root policy data filesystem fixture"]
 fn macos_tls_policy_root_expiry_during_observation_cannot_publish_or_acknowledge(){

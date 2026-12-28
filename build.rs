@@ -1,4 +1,6 @@
 use std::{env, fs, path::PathBuf};
+// Each build script uses its own part of this shared file.
+#[allow(dead_code)]
 #[path = "packaging/macos/agent-info.rs"]
 mod macos_agent_info;
 #[path = "chrome-webstore-build.rs"]

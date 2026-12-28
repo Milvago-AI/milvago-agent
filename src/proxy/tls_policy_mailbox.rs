@@ -1,6 +1,7 @@
 //! Signed-data transport only. The Root verifier grants no authority to this
 //! file's owner, group, lock, inode or preparation receipt.
 use crate::{Result,protected_unix::Directory};
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 use std::{fs::{File,Metadata},io::{Read,Seek,SeekFrom,Write},os::{fd::{AsRawFd,IntoRawFd},unix::fs::MetadataExt},sync::Mutex,time::{Duration,Instant}};
 use zeroize::Zeroizing;
 pub(in crate::proxy) const NAME:&str="tls-policy.request.json";

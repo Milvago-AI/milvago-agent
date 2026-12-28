@@ -1,6 +1,6 @@
 //! Dedicated one-shot Root metadata channel; the preflight 8192-byte protocol is unchanged.
 use crate::Result;
-use std::{io::{Read,Write},os::{fd::{AsRawFd,FromRawFd,IntoRawFd},unix::net::UnixStream}};
+use std::{io::Read,os::{fd::{AsRawFd,FromRawFd,IntoRawFd},unix::net::UnixStream}};
 const LIMIT:usize=super::discovery_service::RESPONSE_LIMIT;
 fn refused()->Box<dyn std::error::Error+Send+Sync>{"host metadata channel refused".into()}
 pub(super) struct Channel{stream:UnixStream}

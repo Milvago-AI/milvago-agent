@@ -3,7 +3,7 @@ use super::{Account,PrivateProvision,BootstrapBudget,refused,files::{RootDirecto
 use crate::{Result,bootstrap::{InstallerProvision,PendingInstallation,MachineBinding}};
 use base64::{Engine as _,engine::general_purpose::{STANDARD,URL_SAFE_NO_PAD}};
 use serde::{Serialize,Deserialize};
-use std::{fs::File,time::{Instant,Duration}};
+use std::{fs::File,time::Duration};
 use zeroize::{Zeroize,Zeroizing};
 const CAPABILITIES:[&str;3]=["browser.conversation","browser.navigation","local.inspection"];
 #[derive(Serialize,Deserialize)]

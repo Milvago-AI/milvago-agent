@@ -1,5 +1,5 @@
 use aes_gcm::{
-    Aes256Gcm, Nonce,
+    Aes256Gcm,
     aead::{Aead, KeyInit, Payload},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -80,11 +80,14 @@ pub mod eventlog;
 pub mod ipc;
 #[cfg(feature="safari-browser")]
 pub mod browser_macos;
+// macOS uses all of it, Linux a part that depends on the enabled features.
 #[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod protected_unix;
 #[cfg(any(unix,windows))]
 pub mod installed_input;
 #[cfg(any(windows,test))]
+#[cfg_attr(not(feature = "portable-proxy"), allow(dead_code))]
 mod windows_source;
 pub mod health;
 pub mod extension_update;
@@ -652,7 +655,7 @@ impl Store {
         let cipher = Aes256Gcm::new_from_slice(&self.key).map_err(|_| "invalid encryption key")?;
         let mut plain = cipher
             .decrypt(
-                Nonce::from_slice(&raw[1..13]),
+                (&raw[1..13]).try_into()?,
                 Payload {
                     msg: &raw[13..],
                     aad: AAD,
@@ -681,7 +684,7 @@ impl Store {
         let cipher = Aes256Gcm::new_from_slice(&self.key).map_err(|_| "invalid encryption key")?;
         let encrypted = cipher
             .encrypt(
-                Nonce::from_slice(&nonce),
+                (&nonce).try_into()?,
                 Payload {
                     msg: &plain,
                     aad: AAD,

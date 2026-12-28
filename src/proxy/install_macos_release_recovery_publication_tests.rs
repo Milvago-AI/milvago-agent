@@ -6,10 +6,10 @@ fn recovery_publication_fixture(tls:bool,old:bool,count:usize)->(Fixture,Identit
 }
 macro_rules! recovery_publication_case{
     ($tls:expr,$old:expr,$count:expr,|$f:ident,$i:ident,$code:ident,$ready:ident,$cap:ident,$ctl:ident,$expected:ident,$before:ident,$healthy:ident|$(before $tamper:block)?$body:block)=>{{
-        let($f,$i,runtime,$expected)=recovery_publication_fixture($tls,$old,$count);let $cap=recovery_service_cap();let $ctl=ParentCodeControl::default();
+        let($f,$i,runtime,$expected)=recovery_publication_fixture($tls,$old,$count);let _=&$expected;let $cap=recovery_service_cap();let $ctl=ParentCodeControl::default();
         $($tamper)?
         let mut $code=release_parent::code::Recovered::open(&runtime,&$i,|_|Ok(ParentCodeObservation::open(&$f,$ctl.clone())),&||Ok(())).unwrap();let prepared=release_parent::recovery_metadata::Prepared::open(&mut $code,&||Ok(())).unwrap();let catalog=release_parent::recovery_metadata::Catalog::open(&prepared,&mut $code,&|uid|Ok(review_identity(uid)),&||Ok(())).unwrap();
-        let mut launcher=RecoveryServiceLauncher::new(&$f,if $tls{"nonce-release-tls"}else{"nonce-release-no-tls"});let mut $ready=release_parent::recovery_metadata::Ready::open(&catalog,&mut $code,&$cap,|_|Ok(if $tls{vec!["a.example.com".into(),"b.example.com".into()]}else{vec![]}),||Ok((ACCOUNT,MACHINE.into())),&mut launcher,&|uid|Ok(review_identity(uid)),&||Ok(())).unwrap();$ready.observe_preparation(&mut $code,&|uid|Ok(review_identity(uid)),&||Ok(())).unwrap();let $before=parent_jobs_fds(&$f);let mut $healthy=true;
+        let mut launcher=RecoveryServiceLauncher::new(&$f,if $tls{"nonce-release-tls"}else{"nonce-release-no-tls"});let mut $ready=release_parent::recovery_metadata::Ready::open(&catalog,&mut $code,&$cap,|_|Ok(if $tls{vec!["a.example.com".into(),"b.example.com".into()]}else{vec![]}),||Ok((ACCOUNT,MACHINE.into())),&mut launcher,&|uid|Ok(review_identity(uid)),&||Ok(())).unwrap();$ready.observe_preparation(&mut $code,&|uid|Ok(review_identity(uid)),&||Ok(())).unwrap();let $before=parent_jobs_fds(&$f);#[allow(unused_mut,unused_assignments)]let mut $healthy=true;
         $body
         assert_eq!(parent_jobs_fds(&$f),$before);assert_eq!($ready.close(&mut $code,&|uid|Ok(review_identity(uid)),&||Ok(())).is_ok(),$healthy);
         let a=catalog.close(&mut $code,&|uid|Ok(review_identity(uid)),&||Ok(()));let b=prepared.close(&mut $code,&||Ok(()));let c=$code.close(&||Ok(()));parent_code_closed(&$ctl);let d=runtime.close(&$i,&||Ok(()));

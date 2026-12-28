@@ -1,4 +1,5 @@
 //! Shared stop dispositions; proxy-specific retirement and compatibility tests.
+#[cfg_attr(target_os = "macos", allow(unused_imports))]
 pub use crate::service_signals::{Error,ServiceSignals,stopping};
 pub(super) use crate::service_signals::{request_stop,requested};
 #[cfg(test)]
