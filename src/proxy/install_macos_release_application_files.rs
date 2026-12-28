@@ -78,7 +78,7 @@ impl Replacement{
         let original_expected=public.record_exact(EXPECTED,milvago_macos_artifact_identity::APPLICATION_EXPECTED_BYTES,0o644)?;record_check(public,&original_expected,&old_context,started)?;
         if input.parts()!=parts{return Err(refused());}
         let checked=||{guard()?;parent.check()?;original.tree.check(&parent,&original.parts)?;for r in &receipts{r.check_bytes(installation)?;}record_check(public,&original_expected,&old_context,started)?;lease()};
-        let next=publish_into(&parent,installation,stamp,expected,input,&parts,started,&checked,|_|lease(),staged,Destination::Release)?;checked()?;input.check()?;
+        let next=publish_into(&parent,installation,Publication{source:stamp,expected,parts:&parts,started,destination:Destination::Release},input,&checked,|_|lease(),staged)?;checked()?;input.check()?;
         next.complete(&parent,installation,&parts,&checked)?;checked()?;input.revalidate()?;checked()?;
         let next_expected=publish_expectations_into(public,&context,started,||{checked()?;next.check(&parent,installation,&parts)},lease,Destination::Release)?;
         let value=Self{parent,original,receipts,original_expected,old_context,next,next_expected,context,parts,started,state:State::Prepared};value.check(public,installation)?;lease()?;Ok(value)

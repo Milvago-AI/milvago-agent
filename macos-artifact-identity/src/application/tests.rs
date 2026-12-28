@@ -126,7 +126,7 @@ mod delivery_tree_tests{
         for name in &f.files{restore_mode(f,name,installed);}
     }
     fn restore_mode(f:&Fixture,name:&str,installed:u32){let exe=name.ends_with("/milvago-safari-app")||name.ends_with("/milvago-safari-extension")||name.ends_with("/milvago-network-proxy");fs::set_permissions(f.path.join(name),fs::Permissions::from_mode(if installed==0{0o600}else if exe{0o755}else{0o644})).unwrap();}
-    #[test]fn application_delivery_tree_retains_all_78_descendants_with_separate_source_and_public_modes(){
+    #[test]fn application_delivery_tree_retains_every_descendant_with_separate_source_and_public_modes(){
         let f=fixture();for installed in [0,1]{modes(&f,installed);let(h,ok)=open(&f,installed);assert!(ok&&h.valid());assert_eq!(h.fds.iter().filter(|fd|**fd>=0).count(),50+SAFARI_RESOURCE_COUNT);
             // This portable fixture substitutes ownership only. The real
             // operational entry points continue to refuse its non-Root UID.

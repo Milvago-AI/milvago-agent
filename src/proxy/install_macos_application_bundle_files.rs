@@ -126,10 +126,12 @@ impl Published{
 #[allow(clippy::too_many_arguments)]
 pub(in crate::proxy::policy::installation) fn publish(parent:&Applications,installation:&RootDirectory,source:[u8;32],expected:&ExpectedInstalledApplication,input:&mut impl Input,parts:&[Part;APPLICATION_FILES],started:impl Into<super::super::BootstrapBudget>,
     guard:impl FnMut()->Result<()>,lease:impl FnMut(Boundary)->Result<()>,staged:impl FnMut()->Result<()>)->Result<Published>{
-    publish_into(parent,installation,source,expected,input,parts,started.into(),guard,lease,staged,Destination::Initial)
+    publish_into(parent,installation,Publication{source,expected,parts,started:started.into(),destination:Destination::Initial},input,guard,lease,staged)
 }
-fn publish_into(parent:&Applications,installation:&RootDirectory,source:[u8;32],expected:&ExpectedInstalledApplication,input:&mut impl Input,parts:&[Part;APPLICATION_FILES],started:super::super::BootstrapBudget,
-    mut guard:impl FnMut()->Result<()>,mut lease:impl FnMut(Boundary)->Result<()>,mut staged:impl FnMut()->Result<()>,destination:Destination)->Result<Published>{
+struct Publication<'a>{source:[u8;32],expected:&'a ExpectedInstalledApplication,parts:&'a[Part;APPLICATION_FILES],started:super::super::BootstrapBudget,destination:Destination}
+fn publish_into(parent:&Applications,installation:&RootDirectory,publication:Publication,input:&mut impl Input,
+    mut guard:impl FnMut()->Result<()>,mut lease:impl FnMut(Boundary)->Result<()>,mut staged:impl FnMut()->Result<()>)->Result<Published>{
+    let Publication{source,expected,parts,started,destination}=publication;
     started.check()?;
     let stage=expected.staging_path().file_name().ok_or_else(refused)?.to_str().ok_or_else(refused)?.to_owned();
     let app=match destination{Destination::Initial=>expected.path().file_name().ok_or_else(refused)?.to_str().ok_or_else(refused)?.to_owned(),Destination::Release=>next_app().into()};

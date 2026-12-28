@@ -308,7 +308,7 @@ mod safari_cli_tests{
         let raw=serde_json::to_string(&build_request()).unwrap().replacen("\"build_input\":{","\"build_input\":{\"artifact\":\"/unsigned/Milvago Safari.appex\",",1);assert_eq!(execute(raw.as_bytes()).err(),Some(Error::Expected));
     }
     #[test]fn safari_build_cli_requires_matching_resource_captures_thin_input_and_distinct_paths(){
-        for i in 0..29{let mut v=build_request();if i==0{v["build_input"]["info"]["sha256"]=json!("ff".repeat(32));}else{v["build_input"]["resources"][i-1]["sha256"]=json!("ff".repeat(32));}assert_eq!(execute(&serde_json::to_vec(&v).unwrap()).err(),Some(Error::Expected));}
+        for i in 0..1+SAFARI_RESOURCE_COUNT{let mut v=build_request();if i==0{v["build_input"]["info"]["sha256"]=json!("ff".repeat(32));}else{v["build_input"]["resources"][i-1]["sha256"]=json!("ff".repeat(32));}assert_eq!(execute(&serde_json::to_vec(&v).unwrap()).err(),Some(Error::Expected));}
         let mut v=build_request();v["architectures"]=json!(["aarch64-apple-darwin","x86_64-apple-darwin"]);assert_eq!(execute(&serde_json::to_vec(&v).unwrap()).err(),Some(Error::Expected));
         let mut v=build_request();v["build_input"]["artifact"]=v["artifact"].clone();assert_eq!(execute(&serde_json::to_vec(&v).unwrap()).err(),Some(Error::Expected));
     }

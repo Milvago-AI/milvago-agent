@@ -29,7 +29,7 @@ fn facts(e:&ExpectedSafariBundle)->NativeObservation{let mut v=NativeObservation
 }
 #[test]fn safari_observation_binds_every_resource_and_both_other_captures(){
     let e=expected();let observed=admit_safari(&e,facts(&e)).unwrap();assert!(observed.matches(&e));assert_eq!(observed.resources().len(),SAFARI_RESOURCE_COUNT);assert_eq!(observed.executable_bytes(),4096);assert_eq!(observed.architectures()[0].architecture(),Architecture::Arm64);
-    for i in 0..30{let mut changed=e.clone();let target=if i==0{&mut changed.native.info}else if i==1{&mut changed.native.seal}else{&mut changed.native.resources[i-2]};*target=part(target.bytes(),39);assert!(!observed.matches(&changed));}
+    for i in 0..2+SAFARI_RESOURCE_COUNT{let mut changed=e.clone();let target=if i==0{&mut changed.native.info}else if i==1{&mut changed.native.seal}else{&mut changed.native.resources[i-2]};*target=part(target.bytes(),39);assert!(!observed.matches(&changed));}
     let mut changed=e.clone();changed.native.pins_bytes[0]^=1;assert!(!observed.matches(&changed));
 }
 #[test]fn safari_observation_refuses_changed_file_architecture_and_signature_facts(){let e=expected();for which in 0..8{let mut f=facts(&e);match which{0=>f.bytes+=1,1=>f.sha256[0]^=1,2=>f.count=0,3=>f.slices[0].cpu=INTEL,4=>f.slices[0].algorithm=1,5=>f.slices[0].flags|=2,6=>f.slices[0].flags=0,_=>f.slices[0].cdhash=[0;20]};assert!(admit_safari(&e,f).is_err());}}
@@ -42,7 +42,7 @@ fn facts(e:&ExpectedSafariBundle)->NativeObservation{let mut v=NativeObservation
 #[test]fn safari_has_no_portable_cryptographic_observation_fallback(){assert_eq!(inspect_safari_bundle(&expected(),Path::new("/fixture/Milvago Safari.appex")).err(),Some(Error::Unavailable));}
 
 fn unsigned(e:&ExpectedSafariBundle)->ExpectedUnsignedSafariBundle{ExpectedUnsignedSafariBundle::new(part(1024,42),e.native.info.clone(),e.native.resources.clone()).unwrap()}
-#[test]fn safari_unsigned_constructor_and_c_abi_bound_all_thirty_payloads(){
+#[test]fn safari_unsigned_constructor_and_c_abi_bound_every_payload(){
     let e=expected();let u=unsigned(&e);assert_eq!(u.executable().bytes(),1024);assert_eq!(u.resources().len(),SAFARI_RESOURCE_COUNT);
     unsafe extern "C"{fn mlv_safari_unsigned_size()->usize;fn mlv_safari_unsigned_resources_offset()->usize;}
     assert_eq!(unsafe{mlv_safari_unsigned_size()},std::mem::size_of::<ExpectedUnsignedSafariBundle>());assert_eq!(unsafe{mlv_safari_unsigned_resources_offset()},std::mem::offset_of!(ExpectedUnsignedSafariBundle,resources));
@@ -81,19 +81,19 @@ impl DeltaFixture{
         let make=|tree:&str|std::array::from_fn(|i|{let mut file=std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(root.join(format!("{tree}-{i}"))).unwrap();let size=if i==0{before.info.bytes()}else if i==1{before.executable.bytes()}else{before.resources[i-2].bytes()};let data=if i==1{if tree=="input"{raw.clone()}else{signed.clone()}}else{vec![0x30+i as u8;size as usize]};file.write_all(&data).unwrap();file});
         let input=make("input");let output=make("output");Self{root,input,output,before,after}
     }
-    fn descriptors(&self)->([i32;2+SAFARI_RESOURCE_COUNT],[i32;2+SAFARI_RESOURCE_COUNT]){use std::os::fd::AsRawFd;(self.input.each_ref().map(|f|f.as_raw_fd()),self.output.each_ref().map(|f|f.as_raw_fd()))}
+    fn descriptors(&self)->([i32;2+SAFARI_RESOURCE_COUNT],[i32;2+SAFARI_RESOURCE_COUNT]){use std::os::fd::AsRawFd;(self.input.each_ref().map(AsRawFd::as_raw_fd),self.output.each_ref().map(AsRawFd::as_raw_fd))}
     fn compare(&self)->bool{let(a,b)=self.descriptors();self.compare_fds(&a,&b)}
     fn compare_fds(&self,a:&[i32;2+SAFARI_RESOURCE_COUNT],b:&[i32;2+SAFARI_RESOURCE_COUNT])->bool{unsafe extern "C"{fn mlv_safari_bundle_delta(input:*const i32,output:*const i32,before:*const ExpectedUnsignedSafariBundle,after:*const NativeSafariExpected)->i32;}unsafe{mlv_safari_bundle_delta(a.as_ptr(),b.as_ptr(),&self.before,&self.after)==1}}
 }
 impl Drop for DeltaFixture{fn drop(&mut self){std::fs::remove_dir_all(&self.root).unwrap();}}
-#[test]fn safari_delta_accepts_all_thirty_independent_prepared_payloads(){for cpu in [ARM,INTEL]{let f=DeltaFixture::new(cpu);assert!(f.compare());}}
+#[test]fn safari_delta_accepts_every_independent_prepared_payloads(){for cpu in [ARM,INTEL]{let f=DeltaFixture::new(cpu);assert!(f.compare());}}
 #[test]fn safari_delta_refuses_each_resource_and_code_change_on_either_side(){
     use std::os::unix::fs::FileExt;
-    for cpu in [ARM,INTEL]{let f=DeltaFixture::new(cpu);assert!(f.compare());for side in [&f.input,&f.output]{for i in 0..30{let at=if i==1{512}else{0};let mut byte=[0];side[i].read_exact_at(&mut byte,at).unwrap();side[i].write_all_at(&[byte[0]^1],at).unwrap();assert!(!f.compare(),"payload {i}");side[i].write_all_at(&byte,at).unwrap();assert!(f.compare());}}}
+    for cpu in [ARM,INTEL]{let f=DeltaFixture::new(cpu);assert!(f.compare());for side in [&f.input,&f.output]{for i in 0..2+SAFARI_RESOURCE_COUNT{let at=if i==1{512}else{0};let mut byte=[0];side[i].read_exact_at(&mut byte,at).unwrap();side[i].write_all_at(&[byte[0]^1],at).unwrap();assert!(!f.compare(),"payload {i}");side[i].write_all_at(&byte,at).unwrap();assert!(f.compare());}}}
 }
 #[test]fn safari_delta_refuses_cross_aliases_missing_fds_and_changed_expected_parts(){
     let mut f=DeltaFixture::new(ARM);assert!(f.compare());let(a,b)=f.descriptors();
-    for i in 0..30{let mut alias=b;alias[i]=a[i];assert!(!f.compare_fds(&a,&alias));let mut missing=a;missing[i]=-1;assert!(!f.compare_fds(&missing,&b));}
+    for i in 0..2+SAFARI_RESOURCE_COUNT{let mut alias=b;alias[i]=a[i];assert!(!f.compare_fds(&a,&alias));let mut missing=a;missing[i]=-1;assert!(!f.compare_fds(&missing,&b));}
     let original=f.before.clone();for i in 0..1+SAFARI_RESOURCE_COUNT{let target=if i==0{&mut f.before.info}else{&mut f.before.resources[i-1]};*target=part(target.bytes(),46);assert!(!f.compare());f.before=original.clone();}
     let original=f.after.clone();for which in 0..3{f.after=original.clone();match which{0=>f.after.safari.profile=4,1=>f.after.safari.count=2,_=>f.after.safari.cpus[0]=0};assert!(!f.compare());}f.after=original;assert!(f.compare());
     f.output[1+SAFARI_RESOURCE_COUNT].set_len(99).unwrap();assert!(!f.compare());

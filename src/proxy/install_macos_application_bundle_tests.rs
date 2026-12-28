@@ -65,7 +65,7 @@ struct AbNativeStandIn{root:File,files:Vec<File>,path:std::path::PathBuf,nodes:V
 impl AbNativeStandIn{
     fn open(f:&Fixture,expected:&ExpectedInstalledApplication,stage:bool,control:AbCtl)->Result<Self>{
         if !stage&&control.installed_open_error.get(){return Err(refused());}let path=if stage{ab_stage(f)}else{ab_bundle(f)};let root=File::open(&path)?;let paths=ab_layout_paths(expected,&path)?;let files=paths.iter().map(File::open).collect::<std::io::Result<Vec<_>>>()?;let nodes=files.iter().map(|v|Ok(ri_stamp(&v.metadata()?))).collect::<Result<Vec<_>>>()?;
-        for(i,node)in [12,30,69].into_iter().enumerate(){let p=ab_part(&files[node])?;if p.bytes!=expected.executable_sizes()[i]||p.sha256!=expected.executable_sha256()[i]{return Err(refused());}}
+        for(i,node)in [12,30,milvago_macos_artifact_identity::APPLICATION_NODES-9].into_iter().enumerate(){let p=ab_part(&files[node])?;if p.bytes!=expected.executable_sizes()[i]||p.sha256!=expected.executable_sha256()[i]{return Err(refused());}}
         let root_node=ri_stamp(&root.metadata()?);let value=Self{root,files,path,nodes,root_node,stage,control};review_layout::Admission::check(&value)?;Ok(value)
     }
 }
@@ -76,7 +76,7 @@ impl review_layout::Admission for AbNativeStandIn{
 }
 fn ab_prepare(f:&Fixture,c:AbCtl)->Result<()>{application_bundle::perform(f.source()?,||Ok((ACCOUNT,MACHINE.into())),ab_apps(f),|e|AbInput::open(f,e,c.clone()),|e|AbNativeStandIn::open(f,e,true,c.clone()),|e|AbNativeStandIn::open(f,e,false,c.clone()))}
 #[test]#[ignore="isolated CHOWN-only complete application placement"]
-fn macos_application_bundle_root_publishes_exact_53_files_after_actual_binaries_and_review(){
+fn macos_application_bundle_root_publishes_every_file_after_actual_binaries_and_review(){
     let f=ab_fixture();install_binaries(&f).unwrap();rb_prepare(&f,RbCtl::default(),ri_calls()).unwrap();let c=AbCtl::default();ab_prepare(&f,c.clone()).unwrap();
     let expected=ab_seed_expected();for file in ApplicationFile::ALL{let rel=file.relative_path(if ab_edition()==0{milvago_macos_artifact_identity::Edition::Community}else{milvago_macos_artifact_identity::Edition::Commercial}).unwrap();let p=ab_bundle(&f).join(&rel);assert_eq!(fs::read(&p).unwrap(),fs::read(ab_source(&f).join(rel)).unwrap());let m=fs::metadata(p).unwrap();assert_eq!((m.uid(),m.gid(),m.nlink(),m.mode()&0o7777),(0,0,1,file.installed_mode()));}
     assert_eq!(fs::metadata(ab_bundle(&f)).unwrap().mode()&0o7777,0o755);assert_eq!(fs::metadata(ab_parent(&f)).unwrap().gid(),80);assert!(!ab_stage(&f).exists());assert_eq!((c.closes.get(),c.stage_closes.get(),c.installed_closes.get()),(1,1,1));assert!(c.revalidations.get()>=3);
@@ -103,7 +103,7 @@ fn macos_application_bundle_root_copy_refuses_source_mutations_in_all_three_exec
 fn macos_application_bundle_root_short_reads_succeed_but_eof_or_overcount_refuse(){let f=ab_fixture();let c=AbCtl::default();c.max_read.set(97);ab_prepare(&f,c.clone()).unwrap();assert!(c.reads.get()>150);for over in [false,true]{let f=ab_fixture();let c=AbCtl::default();c.eof.set(!over);c.overcount.set(over);assert!(ab_prepare(&f,c).is_err());assert!(!ab_bundle(&f).exists()&&!ab_complete(&f).exists());}}
 #[test]#[ignore="isolated CHOWN-only complete application placement"]
 fn macos_application_bundle_root_tighter_executable_and_resource_allowances_refuse_before_intent(){
-    for resource in [false,true]{let f=ab_fixture();if resource{let paths=ab_layout_paths(&ab_seed_expected(),&ab_source(&f)).unwrap();fs::write(&paths[76],vec![b'S';8192]).unwrap();}
+    for resource in [false,true]{let f=ab_fixture();if resource{let paths=ab_layout_paths(&ab_seed_expected(),&ab_source(&f)).unwrap();fs::write(&paths[milvago_macos_artifact_identity::APPLICATION_NODES-2],vec![b'S';8192]).unwrap();}
         let mut old=libc::rlimit{rlim_cur:0,rlim_max:0};assert_eq!(unsafe{libc::getrlimit(libc::RLIMIT_FSIZE,&mut old)},0);let tight=libc::rlimit{rlim_cur:if resource{5000}else{4095},rlim_max:old.rlim_max};assert_eq!(unsafe{libc::setrlimit(libc::RLIMIT_FSIZE,&tight)},0);let c=AbCtl::default();let result=ab_prepare(&f,c.clone());assert_eq!(unsafe{libc::setrlimit(libc::RLIMIT_FSIZE,&old)},0);assert!(result.is_err());assert_eq!(c.closes.get(),usize::from(resource));assert!(!ab_intent(&f).exists()&&!ab_stage(&f).exists());
     }
 }
@@ -130,7 +130,7 @@ fn macos_application_bundle_root_fresh_release_and_both_publication_leases_are_r
 fn macos_application_bundle_root_original_operation_deadline_survives_observation(){let f=ab_fixture();let mut source=f.source().unwrap();assert!(Phase::ApplicationBundle.restore_started(&mut source,Instant::now()-std::time::Duration::from_secs(30)).is_err());let c=AbCtl::default();assert!(application_bundle::perform(source,||Ok((ACCOUNT,MACHINE.into())),ab_apps(&f),|e|AbInput::open(&f,e,c.clone()),|e|AbNativeStandIn::open(&f,e,true,c.clone()),|e|AbNativeStandIn::open(&f,e,false,c.clone())).is_err());assert!(!ab_intent(&f).exists());}
 #[test]#[ignore="isolated CHOWN-only complete application placement"]
 fn macos_application_bundle_root_symlinks_and_fifo_are_refused_without_blocking(){
-    for fifo in [false,true]{let f=ab_fixture();let paths=ab_layout_paths(&ab_seed_expected(),&ab_source(&f)).unwrap();let path=&paths[76];fs::remove_file(path).unwrap();if fifo{let name=std::ffi::CString::new(path.to_str().unwrap()).unwrap();assert_eq!(unsafe{libc::mkfifo(name.as_ptr(),0o600)},0);}else{std::os::unix::fs::symlink("/dev/null",path).unwrap();}assert!(ab_prepare(&f,AbCtl::default()).is_err());assert!(!ab_intent(&f).exists());}
+    for fifo in [false,true]{let f=ab_fixture();let paths=ab_layout_paths(&ab_seed_expected(),&ab_source(&f)).unwrap();let path=&paths[milvago_macos_artifact_identity::APPLICATION_NODES-2];fs::remove_file(path).unwrap();if fifo{let name=std::ffi::CString::new(path.to_str().unwrap()).unwrap();assert_eq!(unsafe{libc::mkfifo(name.as_ptr(),0o600)},0);}else{std::os::unix::fs::symlink("/dev/null",path).unwrap();}assert!(ab_prepare(&f,AbCtl::default()).is_err());assert!(!ab_intent(&f).exists());}
 }
 #[test]#[ignore="isolated CHOWN-only complete application placement"]
 fn macos_application_bundle_root_parent_rename_of_private_stage_refuses_without_cleanup(){

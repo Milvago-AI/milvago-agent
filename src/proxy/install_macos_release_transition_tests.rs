@@ -176,10 +176,10 @@ fn release_store_fixture()->(Fixture,files::release_store::Parts,uuid::Uuid){
 fn release_store_on(f:&Fixture)->(files::release_store::Parts,uuid::Uuid){
     use sha2::{Digest,Sha256};
     use std::os::unix::fs::PermissionsExt;
-    let mut contents=(0..60).map(|i|vec![i as u8+1;64]).collect::<Vec<_>>();contents[4]=contents[1].clone();
+    let mut contents=(0..7+milvago_macos_artifact_identity::APPLICATION_FILES).map(|i|vec![i as u8+1;64]).collect::<Vec<_>>();contents[4]=contents[1].clone();
     let parts:files::release_store::Parts=std::array::from_fn(|i|files::release_store::Part{bytes:contents[i].len()as u64,sha256:Sha256::digest(&contents[i]).into()});
     let bytes=release_candidate(&f,|v|{
-        for(path,index)in [(vec!["agent"],0),(vec!["helpers","verifier"],1),(vec!["helpers","review"],3),(vec!["application","app"],8),(vec!["application","safari"],20),(vec!["helpers","flow"],51)]{
+        for(path,index)in [(vec!["agent"],0),(vec!["helpers","verifier"],1),(vec!["helpers","review"],3),(vec!["application","app"],8),(vec!["application","safari"],20),(vec!["helpers","flow"],7+milvago_macos_artifact_identity::APPLICATION_EXECUTABLES[2])]{
             let mut at=&mut *v;for key in path{at=&mut at[key];}at["bytes"]=parts[index].bytes.into();at["sha256"]=crate::sha256_hex(&contents[index]).into();
         }
     });release_admit(&f,&bytes,||Ok((ACCOUNT,MACHINE.into()))).unwrap();

@@ -14,18 +14,37 @@ pub(in crate::proxy::policy::installation) const FILES:usize=7+milvago_macos_art
 pub(in crate::proxy::policy::installation) type Parts=[Part;FILES];
 #[derive(Clone)]
 struct Entry{parent:Option<usize>,name:String,part:Option<usize>,maximum:u64}
+// Both release roots must name the same operation.
+fn layout_operation(expected:&Artifacts)->Result<uuid::Uuid>{
+    let mut operation=None;
+    for(location,namespace)in [(&expected.source,"release-source"),(&expected.staging,"release-staging")]{
+        let path=expected.binaries[0].release_path(location).map_err(|_|refused())?;
+        let root=path.parent().ok_or_else(refused)?;let name=root.file_name().and_then(|n|n.to_str()).ok_or_else(refused)?;
+        let parsed=uuid::Uuid::parse_str(name)?;
+        if parsed.is_nil()||parsed==uuid::Uuid::max()||parsed.to_string()!=name||root.parent().and_then(|p|p.file_name()).and_then(|n|n.to_str())!=Some(namespace)
+            ||operation.is_some_and(|old|old!=parsed){return Err(refused());}operation=Some(parsed);
+    }
+    operation.ok_or_else(refused)
+}
+// The layout is closed: one entry per part, parents first, sizes within bounds.
+fn check_entries(entries:&[Entry],parts:&Parts)->Result<()>{
+    if entries.len()!=12+milvago_macos_artifact_identity::APPLICATION_NODES{return Err(refused());}let mut seen=[false;FILES];let mut total=0u64;let mut application=0u64;let mut resources=0u64;
+    for (index,entry)in entries.iter().enumerate(){
+        if entry.name.is_empty()||entry.name.contains('/')||matches!(entry.name.as_str(),"."|"..")||entry.parent.is_some_and(|p|p>=index||entries[p].part.is_some())
+            ||entries[..index].iter().any(|e|e.parent==entry.parent&&e.name==entry.name){return Err(refused());}
+        if let Some(i)=entry.part{
+            let part=parts[i];if seen[i]||part.bytes==0||part.bytes>entry.maximum||part.sha256==[0;32]{return Err(refused());}seen[i]=true;
+            total=total.checked_add(part.bytes).ok_or_else(refused)?;
+            if i>=7{application+=part.bytes;if milvago_macos_artifact_identity::APPLICATION_RESOURCES.contains(&(i-7)){resources+=part.bytes;}}
+        }
+    }
+    if seen.contains(&false)||total>5*128*1024*1024+4*1024*1024+65536||application>128*1024*1024||resources>16*1024*1024{return Err(refused());}
+    Ok(())
+}
 pub(in crate::proxy::policy::installation) struct Layout{operation:uuid::Uuid,entries:Vec<Entry>,parts:Parts}
 impl Layout{
     pub(in crate::proxy::policy::installation) fn new(expected:&Artifacts,parts:Parts)->Result<Self>{
-        let mut operation=None;
-        for(location,namespace)in [(&expected.source,"release-source"),(&expected.staging,"release-staging")]{
-            let path=expected.binaries[0].release_path(location).map_err(|_|refused())?;
-            let root=path.parent().ok_or_else(refused)?;let name=root.file_name().and_then(|n|n.to_str()).ok_or_else(refused)?;
-            let parsed=uuid::Uuid::parse_str(name)?;
-            if parsed.is_nil()||parsed==uuid::Uuid::max()||parsed.to_string()!=name||root.parent().and_then(|p|p.file_name()).and_then(|n|n.to_str())!=Some(namespace)
-                ||operation.is_some_and(|old|old!=parsed){return Err(refused());}operation=Some(parsed);
-        }
-        let operation=operation.ok_or_else(refused)?;
+        let operation=layout_operation(expected)?;
         let mut entries=Vec::with_capacity(12+milvago_macos_artifact_identity::APPLICATION_NODES);
         for (i,binary) in expected.binaries.iter().enumerate(){
             if parts[i]!=(Part{bytes:binary.bytes(),sha256:*binary.sha256()}){return Err(refused());}
@@ -51,17 +70,7 @@ impl Layout{
         for(i,(bytes,sha256))in expected.application.executable_sizes().into_iter().zip(expected.application.executable_sha256()).enumerate(){
             if parts[7+milvago_macos_artifact_identity::APPLICATION_EXECUTABLES[i]]!=(Part{bytes,sha256}){return Err(refused());}
         }
-        if entries.len()!=12+milvago_macos_artifact_identity::APPLICATION_NODES{return Err(refused());}let mut seen=[false;FILES];let mut total=0u64;let mut application=0u64;let mut resources=0u64;
-        for (index,entry)in entries.iter().enumerate(){
-            if entry.name.is_empty()||entry.name.contains('/')||matches!(entry.name.as_str(),"."|"..")||entry.parent.is_some_and(|p|p>=index||entries[p].part.is_some())
-                ||entries[..index].iter().any(|e|e.parent==entry.parent&&e.name==entry.name){return Err(refused());}
-            if let Some(i)=entry.part{
-                let part=parts[i];if seen[i]||part.bytes==0||part.bytes>entry.maximum||part.sha256==[0;32]{return Err(refused());}seen[i]=true;
-                total=total.checked_add(part.bytes).ok_or_else(refused)?;
-                if i>=7{application+=part.bytes;if milvago_macos_artifact_identity::APPLICATION_RESOURCES.contains(&(i-7)){resources+=part.bytes;}}
-            }
-        }
-        if seen.contains(&false)||total>5*128*1024*1024+4*1024*1024+65536||application>128*1024*1024||resources>16*1024*1024{return Err(refused());}
+        check_entries(&entries,&parts)?;
         Ok(Self{operation,entries,parts})
     }
     #[cfg(test)]pub(in crate::proxy::policy::installation) fn fixture_entries(&self)->Vec<(Option<usize>,String,Option<usize>)>{self.entries.iter().map(|e|(e.parent,e.name.clone(),e.part)).collect()}
@@ -422,7 +431,7 @@ impl<'a> Tree<'a>{
     }
     pub(in crate::proxy::policy::installation) fn receive<R:super::super::release_packet::Reader>(installation:&'a RootDirectory,operation:uuid::Uuid,layout:Layout,packet:&mut super::super::release_packet::Packet<R>,lease:&impl Fn()->Result<()>)->Result<Self>{
         if operation!=layout.operation||packet.operation()!=operation||packet.parts()!=layout.parts
-            ||!layout.entries.iter().filter_map(|e|e.part).eq(0..60){return Err(refused());}
+            ||!layout.entries.iter().filter_map(|e|e.part).eq(0..FILES){return Err(refused());}
         let namespace=Namespace::open(installation,"release-source",true,lease)?;let name=operation.to_string();
         let resumed=if packet.retained_installer_payload(){existing(&namespace.file,&name,true)?}else{None};
         let (root,prefix)=match resumed{
