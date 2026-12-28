@@ -15,11 +15,9 @@ cargo test --locked --lib --features hybrid-channel --color never -- \
   shadow::delivery_tests::concurrent_stale_success_cannot_restore_revoked_authorization \
   | tee "$result/channel"
 
-# Keep the channel-only build and exercise the proxy-enabled build separately.
-# Limit peak compiler memory for the combined library. Test concurrency stays at two.
-cargo test --locked --lib --jobs 1 --features hybrid-channel,portable-proxy --color never -- \
-  --test-threads=2 --format pretty proxy::worker:: \
-  | tee "$result/proxy"
+# Keep the channel-only build and exercise the proxy-enabled build separately, in full:
+# it holds every active library test, including those of the three other builds.
+python3 -I -S scripts/test-linux-agent.py hybrid | tee "$result/proxy"
 
 # This integration target is empty without hybrid-channel. Require both
 # signature verifiers to run on the public ACVP vectors in the proxy build.

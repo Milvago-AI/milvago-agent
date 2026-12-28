@@ -1,0 +1,28 @@
+# The ignored fixtures of the macOS installer, one process each with the four capabilities they
+# name: too long for every push. A failure here blocks nothing, and is still a failure.
+name: Isolated tests
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  isolated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      RUST_TEST_THREADS: "4"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-14
+        with:
+          toolchain: 1.100.1
+      # The service account of the fixtures crosses this directory: 0755, unlike the main CI.
+      - run: sudo install -d -m 0755 -o root -g root /milvago-isolated-tmp
+      - run: sudo -E env "PATH=$PATH" TMPDIR=/milvago-isolated-tmp python3 -I -S scripts/test-linux-agent.py isolated

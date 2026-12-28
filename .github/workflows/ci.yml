@@ -31,7 +31,11 @@ jobs:
           toolchain: 1.100.1
       - name: Prepare root-owned discovery fixtures
         if: runner.os == 'Linux'
-        run: sudo install -d -m 0700 -o root -g root /milvago-test-tmp
+        # Tests also run as root without its permission bypass, and as another account: both
+        # must reach the checkout below the private runner home.
+        run: |
+          sudo install -d -m 0700 -o root -g root /milvago-test-tmp
+          chmod o+x "$HOME"
       # Process-wide handle counts need an isolated process: concurrent tests
       # legitimately open their own handles during this leak measurement.
       - run: cargo test --locked -- --skip discovery_wsl::input_section::tests::one_thousand_private_sections_release_views_and_handles
@@ -63,30 +67,25 @@ jobs:
         if: runner.os == 'Linux'
       - run: sudo python3 deploy/discovery/test-install-discovery.py
         if: runner.os == 'Linux'
-      # What that root run downloaded or built goes back to the runner user for the next steps.
-      - run: sudo chown -R "$(id -u):$(id -g)" "$HOME/.cargo" target
+      # Every active library test, each as the account it needs: no name filter to maintain.
+      - name: Test the whole library of the proxy build
+        run: sudo -E env "PATH=$PATH" TMPDIR=/milvago-test-tmp python3 -I -S scripts/test-linux-agent.py proxy
         if: runner.os == 'Linux'
       - name: Test the hybrid agent channel
         if: runner.os == 'Linux'
-        run: bash scripts/test-hybrid-channel.sh
+        run: sudo -E env "PATH=$PATH" TMPDIR=/milvago-test-tmp bash scripts/test-hybrid-channel.sh
+      # What that root run downloaded or built goes back to the runner user for the next steps.
+      - run: sudo chown -R "$(id -u):$(id -g)" "$HOME/.cargo" target
+        if: runner.os == 'Linux'
       - run: cargo test --locked --manifest-path browser-engine/Cargo.toml
       - run: cargo test --locked --manifest-path dlp-engine/Cargo.toml
       - run: cargo test --locked --manifest-path proxy-core/Cargo.toml
       - run: cargo test --locked --manifest-path proxy-inspection/Cargo.toml
       - run: cargo test --locked --manifest-path proxy-transport/Cargo.toml
       - run: cargo check --tests --locked --features portable-proxy
-      - run: cargo test --locked --lib --features portable-proxy proxy_policy_
-      - run: cargo test --locked --lib --features portable-proxy proxy_lifecycle_
-      - run: cargo test --locked --lib --features portable-proxy proxy_owner_
-      - run: cargo test --locked --lib --features portable-proxy proxy_installed_
-        if: runner.os == 'Linux'
-      - run: cargo test --locked --lib --features portable-proxy proxy_service_
-        if: runner.os == 'Linux'
-        # The launchd plan comparison runs Python as the unprivileged runner.
-        env:
-          TMPDIR: ${{ runner.temp }}
-      - run: cargo test --locked --lib --features portable-proxy proxy_runtime_
-        if: runner.os == 'Linux'
+      # Linux already ran them all above, with the required accounts.
+      - run: cargo test --locked --lib --features portable-proxy
+        if: runner.os == 'Windows'
       - run: cargo test --locked --manifest-path discovery-engine/Cargo.toml
       - run: sudo -E env "PATH=$PATH" TMPDIR=/milvago-test-tmp cargo test --locked --manifest-path discovery-collector/Cargo.toml
         if: runner.os == 'Linux'
