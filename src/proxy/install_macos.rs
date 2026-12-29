@@ -322,6 +322,13 @@ impl Source{
 #[derive(Clone,Copy)]
 struct BootstrapBudget { started: Instant, deadline: Instant }
 impl BootstrapBudget {
+    fn first_setup()->Result<Self>{
+        let started=Instant::now();
+        let deadline=started.checked_add(crate::proxy::install_operation::FIRST_SETUP_WINDOW).ok_or_else(refused)?;
+        let budget=Self{started,deadline};
+        budget.check()?;
+        Ok(budget)
+    }
     fn complete()->Result<Self>{
         let started=Instant::now();
         let value=Self{started,deadline:started.checked_add(crate::proxy::install_operation::COMPLETE_BUDGET).ok_or_else(refused)?};
@@ -337,7 +344,10 @@ impl BootstrapBudget {
     fn limit(self)->std::time::Duration{self.deadline.saturating_duration_since(self.started)}
     fn check(&self) -> Result<()> {
         let now=Instant::now();
-        if self.started>now||self.deadline<=self.started||self.limit()>crate::proxy::install_operation::COMPLETE_BUDGET||now>=self.deadline{Err(refused())}else{Ok(())}
+        let limit=self.limit();
+        let allowed=limit<=crate::proxy::install_operation::COMPLETE_BUDGET
+            || limit==crate::proxy::install_operation::FIRST_SETUP_WINDOW;
+        if self.started>now||self.deadline<=self.started||!allowed||now>=self.deadline{Err(refused())}else{Ok(())}
     }
     fn remaining(&self) -> Result<std::time::Duration> {
         self.check()?;

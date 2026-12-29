@@ -29,6 +29,9 @@ pub const COMPONENT_START_WORKER:&str="--macos-component-start-worker";
 pub(super) mod discovery;
 const BUDGET:Duration=Duration::from_secs(40);
 pub(super) const COMPLETE_BUDGET:Duration=Duration::from_secs(120);
+// One pass covers enrollment, preparation, publication and service startup.
+// No other operation may request this longer window through its input.
+pub(super) const FIRST_SETUP_WINDOW:Duration=Duration::from_secs(300);
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) enum Operation{UpdateRelease,ExchangeSuccessor,PrepareReleaseExecutable,PrepareReleaseHandoff,ImportRelease,StageRelease,PrepareRelease,PrepareCampaign,PrepareEnrolledPackage,RepairServiceStart,RepairSelector,MigrateCoordinator,ReconcileFrozenQuota,FreezeCoordinator,SealLifecycle,RetiredProcesses,ProbeCoordinator,AuthorizeProviderRetirement,UnpublishServiceJobs,RetireServiceJobs,Complete,Bootstrap,Directories,Account,Runtime,Provision,Enroll,Anchor,Handoff,ServiceLayout,ServiceJobs,PublishServiceJobs,StartServiceJobs,Binaries,ReviewBundle,ApplicationBundle,Components,ServicePreflight,Preparation,Finish,ReviewLayout,Tls,Issue,Renew,PrepareMaintenance,Maintain,Upstreams,Profile,Policy}
 impl Operation{
@@ -124,10 +127,10 @@ impl Operation{
     fn stdin(self)->bool{matches!(self,Self::RepairServiceStart|Self::ImportRelease|Self::PrepareRelease|Self::Complete|Self::Bootstrap|Self::Account|Self::Runtime|Self::Provision|Self::Upstreams|Self::Policy|Self::ReviewLayout|Self::Preparation|Self::Finish)}
     // The complete transaction performs all standalone operations. Its fixed
     // allowance is selected by the closed operation, never by request data.
-    fn budget(self)->Duration{if matches!(self,Self::Complete|Self::UpdateRelease|Self::PrepareCampaign|Self::PrepareEnrolledPackage|Self::RepairServiceStart){COMPLETE_BUDGET}else{BUDGET}}
+    fn budget(self)->Duration{if self==Self::Complete{FIRST_SETUP_WINDOW}else if matches!(self,Self::UpdateRelease|Self::PrepareCampaign|Self::PrepareEnrolledPackage|Self::RepairServiceStart){COMPLETE_BUDGET}else{BUDGET}}
     fn deadline(self,started:Instant)->Result<Instant,Error>{started.checked_add(self.budget()).ok_or(Error::Preparation)}
     fn fallback_seconds(self)->u32{self.budget().as_secs()as u32+5}
-    fn cpu_ceiling(self)->libc::rlim_t{if matches!(self,Self::Complete|Self::UpdateRelease|Self::PrepareCampaign|Self::PrepareEnrolledPackage|Self::RepairServiceStart){90}else{30}}
+    fn cpu_ceiling(self)->libc::rlim_t{if self==Self::Complete{180}else if matches!(self,Self::UpdateRelease|Self::PrepareCampaign|Self::PrepareEnrolledPackage|Self::RepairServiceStart){90}else{30}}
 }
 #[derive(Debug,PartialEq,Eq)]
 pub(super) enum Error{Preparation,Expired,Operation,Cleanup}
@@ -564,7 +567,7 @@ pub(super) fn mutation_worker()->crate::Result<()>{
     identity(unsafe{libc::getuid()},unsafe{libc::geteuid()}).map_err(|_|"Root mutation child required")?;
     let parent=unsafe{libc::getppid()};
     if parent<=1||unsafe{libc::getpgrp()}!=parent||unsafe{libc::getsid(0)}!=parent{return Err("mutation child requires its owned Root parent".into());}
-    worker_limits_for(Operation::Complete).map_err(|_|"mutation child limits unavailable")?;
+    worker_limits_for(Operation::UpdateRelease).map_err(|_|"mutation child limits unavailable")?;
     unsafe{libc::signal(libc::SIGALRM,libc::SIG_DFL);libc::alarm(COMPLETE_BUDGET.as_secs()as u32+5);}
     super::policy::installation::mutation_worker()
 }

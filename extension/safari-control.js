@@ -33,8 +33,18 @@
    let reply=null;try{reply=await call({type:'request',url:request.url,method:request.method,body:request.body});}catch{/* refused below */}
    answer(request.id,reply?.ok===true&&reply.allow===true);
   }
+  // Observation never forwards the draft. Recheck even in an old tab and
+  // discard late replies after a transition to a different document policy.
+  async function passive(id){
+   const token=binding;
+   let reply;
+   try{reply=await send({type:'safari-passive',binding:token});}catch{/* refused below */}
+   answer(id,phase==='open'&&binding===token&&reply?.ok===true&&reply.allow===true);
+  }
+  document.addEventListener('milvago-page-inspecting',event=>{if(phase==='control'){event.preventDefault();}});
   function settle(request){
-   if(phase==='open'){answer(request.id,true);}
+   if(phase==='open'){void passive(request.id);}
+   else if(phase==='control'&&request.passive===true){answer(request.id,false);}
    else if(phase==='control'){void decide(request);}
    else if(['waiting','starting'].includes(phase)&&held.length<HELD){held.push(request);}
    else{answer(request.id,false);}
@@ -47,7 +57,7 @@
   // True when this document is controlled here: the observing collector then stands down.
   function accept(reply){
    if(phase==='control'||phase==='starting'){return true;}
-   if(reply.page_control!==true){phase='open';release();return false;}
+   if(reply.page_control!==true){binding=reply.binding;phase='open';release();return false;}
    phase='starting';binding=reply.binding;
    void (async()=>{
     try{const answered=await send({type:'safari-catalog',binding});globalThis.MilvagoAdapters.applyCatalog(answered?.catalog);}catch{/* bundled selectors */}
@@ -57,7 +67,7 @@
    })().catch(()=>{phase='closed';release();});
    return true;
   }
-  function refuse(){for(const request of held.splice(0)){answer(request.id,false);}}
+  function refuse(){if(phase==='open'){phase='waiting';binding=undefined;}for(const request of held.splice(0)){answer(request.id,false);}}
   return Object.freeze({accept,refuse,call,phase:()=>phase});
  }
  globalThis.MilvagoSafariControlFactory=create;

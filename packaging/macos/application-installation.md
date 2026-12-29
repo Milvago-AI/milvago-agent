@@ -32,7 +32,7 @@ the flag; changed names/identities, elapsed budgets or later errors refuse ACK.
 The installed composite is independently revalidated before private completion
 is written and again before all retained handles close and final budgets pass.
 
-Root600 intent binds the installation source and all53 measurements by digest;
+Root600 intent binds the installation source and all 59 measurements by digest;
 completion binds that intent, the containing inode and78 descendant identities.
 Existing intent, completion, pending or final names are never adopted,
 overwritten, removed or automatically retried. Errors may leave private code,

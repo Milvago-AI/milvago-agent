@@ -24,6 +24,21 @@ function pageDomains(snapshot){
  }
  return open;
 }
+// An observing tab can still be open when the Agent receives a new rule.
+// Install the gate before then, without giving it permission to inspect.
+function passiveDomains(snapshot,pages){
+ const result=new Set(),config=snapshot.policy.config;
+ if(config.browser_control?.page_control!==true){return result;}
+ const closed=new Set(guardedDomains(snapshot,pages));
+ for(const service of config.services){
+  if(!service.enabled||['block','redirect'].includes(service.mode)){continue;}
+  for(const host of service.domains){
+   if(domain(host)&&!pages.has(host)&&!closed.has(host)&&!Object.hasOwn(apiHosts,host)
+    &&globalThis.MilvagoAdapters.resolve('https://'+host+'/')){result.add(host);}
+  }
+ }
+ return result;
+}
 function guardedDomains(snapshot,pages=pageDomains(snapshot)){
  const selected=new Set();
  for(const target of snapshot.requirements){if(target.control||target.legacy){const host=snapshot.policy.config.services[target.service].domains[target.domain];if(!pages.has(host)){selected.add(host);}}}
@@ -186,15 +201,18 @@ export function startSafariBackground(api){
  const detection=detectionRuntime(api,detectionRequest,'safari',policy,async()=>{await ensure();return policy();},undefined,authorityReader);
  const control=safariControl(api,native,detection);
  // The guard is registered before the rules that open its sites are installed.
- let armed='';
+ let armed='',controlledPages=new Set();
  async function armPages(pages){
-  const key=[...pages].sort((a,b)=>a.localeCompare(b)).join('|');if(key===armed){return new Set();}
+  const key=[...pages].sort((a,b)=>a.localeCompare(b)).join('|');if(key===armed){return {key,reload:new Set()};}
+  // Only a published rule set can finish arming. After an interrupted
+  // replacement, recheck WebKit and reload even if the old policy returns.
+  armed=null;
   const ids=(await api.scripting.getRegisteredContentScripts()).filter(script=>script.id===PAGE_GUARD).map(script=>script.id);
   if(ids.length){await api.scripting.unregisterContentScripts({ids});}
   if(pages.size){
    await api.scripting.registerContentScripts([{id:PAGE_GUARD,matches:[...pages].map(host=>'https://'+host+'/*'),js:['safari-page-guard.js'],runAt:'document_start',allFrames:false,world:'MAIN',persistAcrossSessions:false}]);
   }
-  armed=key;return pages;
+  return {key,reload:pages};
  }
  // A document opened before its guard existed has unguarded sends: start it again.
  async function reloadPages(pages){
@@ -382,13 +400,17 @@ export function startSafariBackground(api){
     for(const service of snapshot.policy.config.services){if(service.enabled){for(const host of service.domains){if(domain(host)){candidateDomains.add(host);}}}}
     const {rules,routes}=safariNetworkRules(api,snapshot.policy,domains);
     rules.push(...closedRules(domains));
-    const reload=await armPages(pages);
+    const passive=passiveDomains(snapshot,pages);
+    const {key,reload}=await armPages(new Set([...pages,...passive]));
+    for(const host of pages){if(!controlledPages.has(host)){reload.add(host);}}
+    for(const host of controlledPages){if(passive.has(host)){reload.add(host);}}
     const receipt=await replace(rules,{snapshot});await cache.requireCurrent(snapshot);
     if(dnrTicket!==receipt){throw refused();}
     knownDomains=candidateDomains;publishedRoutes=routes;published=snapshot;armDeadline(snapshot);
     platformRules=rules.filter(keptWhenSealed);
     void applyTabs(platformRules.length?snapshot.policy.config.blocked_platforms:null).catch(()=>{});
-    void reloadPages(reload).catch(()=>{});
+    controlledPages=pages;armed=key;
+    void reloadPages(reload).catch(()=>{if(armed===key){armed=null;}});
     status(snapshot);observeLater();return snapshot;
    }catch{
     // A late refusal can follow a confirmed local seal. Do not report
@@ -429,7 +451,7 @@ export function startSafariBackground(api){
    if(!fields(message,['type'])||sender?.id!==api.runtime.id||sender.tab||typeof sender.url!=='string'||!sender.url.startsWith(api.runtime.getURL(''))){throw refused();}
    await refresh();return {ok:true};
   }
-  const shapes={'safari-policy':['type','binding'],'safari-catalog':['type','binding'],'safari-event':['type','binding','event','capture_id'],'safari-control':['type','binding','message']};
+  const shapes={'safari-passive':['type','binding'],'safari-policy':['type','binding'],'safari-catalog':['type','binding'],'safari-event':['type','binding','event','capture_id'],'safari-control':['type','binding','message']};
   if(!Object.hasOwn(shapes,message.type)||!fields(message,shapes[message.type])||!trustedProvider(sender?.url)){throw refused();}
   // A held request is decided on local state: a native round trip each would stall the page.
   const snapshot=pageRequest(message)&&policy()?published:await ensure();
@@ -439,6 +461,23 @@ export function startSafariBackground(api){
    return {ok:true,binding,policy:controlled?snapshot.policy:contentPolicy(snapshot.policy),tool:'safari',request_custody:false,...(controlled?{page_control:true}:{})};
   }
   await documents.requireBound(sender,message.binding,snapshot);checkDocumentSnapshot(snapshot);
+  if(message.type==='safari-passive'){
+   const host=hostOf(new URL(sender.url));
+   if(!passiveDomains(snapshot,pageDomains(snapshot)).has(host)){throw refused();}
+   // Read the Agent now. A cached browser lease can outlive a policy change.
+   // This read must never replace a published snapshot or extend its deadline.
+   const probe=safariPolicyState(native),latest=await probe.refresh();
+   checkDocumentSnapshot(snapshot);
+   if(latest.authority!==snapshot.authority||latest.policy.version!==snapshot.policy.version
+    ||latest.policy.revision!==snapshot.policy.revision||!passiveDomains(latest,pageDomains(latest)).has(host)){
+    void refresh().catch(()=>{});
+    throw refused();
+   }
+   await documents.requireBound(sender,message.binding,snapshot);
+   checkDocumentSnapshot(snapshot);
+   if(probe.current()!==latest){throw refused();}
+   return {ok:true,allow:true};
+  }
   if(message.type==='safari-catalog'){await checkSnapshot(snapshot);return {ok:true,catalog:detection.catalog()};}
   if(message.type==='safari-control'){
    if(!pageDomains(snapshot).has(hostOf(new URL(sender.url)))){throw refused();}

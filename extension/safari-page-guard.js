@@ -17,11 +17,13 @@
  });
  document.addEventListener(PING,()=>document.dispatchEvent(new win.CustomEvent(PONG)));
  // No answer is a refusal: a silent extension must not become an open door.
+ const inspecting=()=>!document.dispatchEvent(new win.CustomEvent('milvago-page-inspecting',{cancelable:true}));
  function ask(url,method,body){
   return new Promise(resolve=>{
    const id=win.crypto.randomUUID(),timer=win.setTimeout(()=>{waiting.delete(id);resolve(false);},WAIT_MS);
    waiting.set(id,allow=>{win.clearTimeout(timer);resolve(allow);});
-   document.dispatchEvent(new win.CustomEvent(REQUEST,{detail:JSON.stringify({id,url,method,body})}));
+   const message=body===undefined?{id,passive:true}:{id,url,method,body};
+   document.dispatchEvent(new win.CustomEvent(REQUEST,{detail:JSON.stringify(message)}));
   });
  }
  function bytes(view){
@@ -59,6 +61,7 @@
   // The copy is taken before waiting, so what is sent is what was described.
   let request,described;
   try{
+   if(!inspecting()){return send(new NativeRequest(input,init));}
    described=init?.body!==undefined&&init.body!==null?describe(init.body):null;
    request=new NativeRequest(input,init);
    described||=wrapped?request.clone().arrayBuffer().then(raw=>bytes(new Uint8Array(raw))):{kind:'none'};
@@ -82,7 +85,7 @@
   let copy=body;
   if(ArrayBuffer.isView(body)){copy=new Uint8Array(body.buffer,body.byteOffset,body.byteLength).slice();}
   else if(Object.prototype.toString.call(body)==='[object ArrayBuffer]'){copy=body.slice(0);}
-  void ask(state.url,state.method,describe(copy)).then(allow=>{
+  void ask(state.url,state.method,inspecting()?describe(copy):undefined).then(allow=>{
    if(opened.get(this)!==state||state.aborted){return;}
    if(allow){Reflect.apply(nativeSend,this,[copy]);return;}
    for(const type of ['error','loadend']){this.dispatchEvent(new win.ProgressEvent(type));}
@@ -92,7 +95,7 @@
   win.navigator.sendBeacon=function sendBeacon(url,data){
    const target=new win.URL(String(url),document.baseURI),same=target.origin===win.location.origin;
    const request=new NativeRequest(target.href,{method:'POST',body:data??undefined,keepalive:true,credentials:'include',mode:same?'same-origin':'no-cors'});
-   void send(request,describe(data)).catch(()=>{});return true;
+   void send(request,inspecting()?describe(data):undefined).catch(()=>{});return true;
   };
  }
 })();

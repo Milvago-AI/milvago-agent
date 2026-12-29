@@ -35,7 +35,8 @@ def transport_files(edition):
         limits[app+'Resources/'+language+'.lproj/InfoPlist.strings']=4096
         limits[provider+'Resources/'+language+'.lproj/InfoPlist.strings']=4096
     for name in resources.ASSETS:limits[safari+'Resources/'+name]=resources.FILE_LIMIT
-    require(len(limits)==50)
+    # Eight fixed entries, three entitlement files and three strings files per locale.
+    require(len(limits)==11+3*len(resources.LANGUAGES)+len(resources.ASSETS))
     return limits
 
 
@@ -79,8 +80,9 @@ def compose(freeze,reservation,target,phases,summaries,captures,pin_context,app_
     provider_pins=resources.canonical({'schema':1,'edition':pins['edition'],'release':pins['release'],'team_id':pins['team_id'],'agent':{'cdhashes':pins['agent_cdhashes']}})
     require(0<len(provider_pins)<=8192)
     output[provider+'Resources/milvago-agent-pins.json']=provider_pins
-    expected={primary(freeze['edition']),*transport_files(freeze['edition'])}-{RECEIPT}
-    require(set(output)==expected and len(output)==50)
+    limits=transport_files(freeze['edition'])
+    expected={primary(freeze['edition']),*limits}-{RECEIPT}
+    require(set(output)==expected and len(output)==len(limits))
     require(all(type(raw)is bytes and 0<len(raw)<=64*1024*1024 for raw in output.values()))
     require(sum(len(raw)for path,raw in output.items()if path.startswith(app))<=128*1024*1024)
     receipt={'schema':1,'kind':'unsigned-containing-application-assembly','edition':freeze['edition'],'release':freeze['release'],

@@ -4,6 +4,8 @@ import hashlib
 import struct
 import subprocess
 import tempfile
+import runpy
+import sys
 import importlib.util
 import io
 import json
@@ -42,7 +44,7 @@ def signed_firefox(files, addon, work, damage_cose=False):
             '-nodes', '-keyout', cert + '.key', '-subj', subject, '-out', cert + '.csr')
         (work / 'extensions').write_text(usage + '\n')
         run('x509', '-req', '-in', cert + '.csr', '-CA', issuer + '.pem', '-CAkey', issuer + '.key',
-            '-days', '1', '-extfile', 'extensions', '-out', cert + '.pem')
+            '-CAcreateserial', '-days', '1', '-extfile', 'extensions', '-out', cert + '.pem')
 
     def digests(raw, suffix=b''):
         return b''.join(label + b'-Digest' + suffix + b': ' + base64.b64encode(fn(raw).digest()) + b'\n'
@@ -74,6 +76,46 @@ def signed_firefox(files, addon, work, damage_cose=False):
               '-certfile', 'ca.pem', '-outform', 'DER', '-md', 'sha256', raw=sf)
     return (work / 'root.pem').read_bytes(), {**signed_files, 'META-INF/mozilla.sf': sf,
             'META-INF/manifest.mf': pkcs_manifest, 'META-INF/mozilla.rsa': cms}
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'Linux application assembly sandbox')
+class ApplicationLayout(unittest.TestCase):
+    def test_composite_includes_every_safari_file_and_a_separate_receipt(self):
+        assembly = runpy.run_path(str(Path(__file__).with_name('assemble-macos-application.py')))
+        for edition in ('community', 'commercial'):
+            with self.subTest(edition=edition):
+                limits = assembly['transport_files'](edition)
+                app, safari, provider = assembly['roots'](edition)
+                self.assertEqual(len(limits), 56)
+                names = ['manifest.json', *builder.resources.ASSETS]
+                self.assertEqual({name for name in limits if name.startswith(safari + 'Resources/')},
+                                 {safari + 'Resources/' + name for name in names})
+                sources = ('Application/' + app, 'Safari/Milvago Safari.appex/Contents/',
+                           'Provider/ai.milvago.' + edition + '.network-proxy.systemextension/Contents/')
+                phases = {role: {'Signing/' + role + '.entitlements': b'test'} for role in assembly['ROLES']}
+                for name in [assembly['primary'](edition), *limits]:
+                    if name.startswith('Signing/') or name in (assembly['RECEIPT'], provider + 'Resources/milvago-agent-pins.json'):
+                        continue
+                    for role, src, dest in reversed(list(zip(assembly['ROLES'], sources, (app, safari, provider)))):
+                        if name.startswith(dest):
+                            phases[role][src + name[len(dest):]] = b'test'
+                            break
+                freeze = dict(edition=edition, release='9.99.1', source_sha256='1' * 64)
+                reservation = dict(resources_sha256='2' * 64, reservation_id='test')
+                summaries = {role: {key: {}} for role, key in zip(assembly['ROLES'], ('application', 'safari', 'provider'))}
+                frame = b'X' * 128
+                pins = dict(edition=edition, release=freeze['release'], team_id='AAAAAAAAAA',
+                            agent_cdhashes=[frame[92:112].hex()])
+                context = dict(binding_sha256='3' * 64, pins_sha256='4' * 64)
+                args = (freeze, reservation, 'aarch64-apple-darwin', phases, summaries, {},
+                        dict(context, bytes=builder.resources.canonical(pins)), dict(context, bytes=frame))
+                output, receipt = assembly['compose'](*args)
+                self.assertEqual(set(output), set(receipt['files']))
+                self.assertEqual(len(output) + 1, 57)
+                scripts = phases['safari-extension']
+                del scripts[sources[1] + 'Resources/safari-page-guard.js']
+                with self.assertRaises(assembly['resources'].Refused):
+                    assembly['compose'](*args)
 
 
 class BrowserPackages(unittest.TestCase):
@@ -148,6 +190,8 @@ class BrowserPackages(unittest.TestCase):
 
     def test_features_and_public_inputs_are_bound_to_the_source(self):
         profile = self.channel()
+        features, _ = builder.channel_build(profile, 'agent')
+        self.assertEqual(features, ['portable-proxy', 'safari-browser', 'safari-page-control', 'hybrid-channel'])
         for role in builder.ROLES:
             features, environment = builder.channel_build(profile, role)
             expected = role not in ('safari-extension', 'containing-app')

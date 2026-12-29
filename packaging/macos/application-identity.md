@@ -59,11 +59,11 @@ both opaque Apple profiles and the Agent pins. They have 55 files and 77 retaine
 nodes: the three signature directories and their three resource seals must be
 absent. All other fixed names match the signed 83-node/58-file inventory.
 
-The constructor binds the46 non-executable prepared captures to their signed
+The constructor binds the 52 non-executable prepared captures to their signed
 counterparts. Each executable must be a smaller thin Mach-O for the same one
 architecture. The native reader retains both complete trees, refuses aliases
 between all nodes and roots, hashes every payload before/after and compares
-the46 resources byte-for-byte. Only the existing bounded signing allocation
+the 52 resources byte-for-byte. Only the existing bounded signing allocation
 delta is accepted for each executable. All three real signed-role observations
 are then required using the retained descriptors, without opening a third tree.
 Failure or a close error discards all three results together.
@@ -71,7 +71,7 @@ Failure or a close error discards all three results together.
 CLI `build_input`, if present, must be a nonnull closed object with the one
 outer `artifact` path, `executable`, `info`, `provisioning_profile`, eight
 `locales`, and two fixed nested capture objects. `safari` contains `executable`,
-`info` and28 `resources`; `provider` contains `executable`, `info`, `pins`,
+`info` and 34 `resources`; `provider` contains `executable`, `info`, `pins`,
 `provisioning_profile` and four `locales`. They have no paths, seals, pins input
 strings or identity overrides. Invalid input never falls back to signed-only
 inspection. The whole request remains bounded to16KiB.

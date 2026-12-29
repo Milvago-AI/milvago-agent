@@ -72,6 +72,25 @@ async function submitted(state,text){
  assert.equal(answer.ok,true,JSON.stringify(answer));
 }
 
+test('a refused replay cannot change the event of a delivered prompt without a model rule',async()=>{
+ const state=await worker();
+ try{
+  const text='Équipe À — [DOSSIER1] / [DOSSIER2] — fin';
+  const page='https://chatgpt.com/c/11111111-1111-4111-8111-111111111111';
+  const reply=await state.ask({type:'submit',text,upload:false,event:{kind:'prompt',action:'observed',characters:text.length,labels:[],url:page}},{...sender,url:page});
+  assert.equal(reply.ok,true);
+  const first=chatgpt(text);
+  assert.notEqual(state.handlers.onBeforeRequest(first).cancel,true);
+  const headers={...first,requestBody:undefined,requestHeaders:[{name:'Content-Type',value:'application/json'}]};
+  assert.notEqual(state.handlers.onBeforeSendHeaders(headers).cancel,true);
+  state.handlers.onCompleted({...headers,statusCode:200});
+  assert.equal(state.handlers.onBeforeRequest(chatgpt(text)).cancel,true);
+  await settle();
+  assert.equal(state.ops('browser_complete').length,0,'the delivered send must remain observed');
+  assert.equal(blockedPrompts(state).length,1,'the replay is its own refusal');
+ }finally{state.close();}
+});
+
 test('a send sealed after its DOM record completes that record: one event, blocked',async()=>{
  const state=await worker();
  try{

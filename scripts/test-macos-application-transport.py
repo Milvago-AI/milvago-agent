@@ -32,7 +32,7 @@ class ApplicationTransport(unittest.TestCase):
     def carrier(self):return json.loads((self.root/'resources.json').read_bytes())
     def replace(self,value):(self.root/'resources.json').write_bytes(b.canonical(value))
     def test_full_composite_roundtrip_preserves_three_roles_and_same_agent_pins(self):
-        values,summary=self.verify();self.assertEqual(len(values),51)
+        values,summary=self.verify();self.assertEqual(len(values),57)
         self.assertEqual(values,{**self.output,assembly.RECEIPT:b.canonical(self.receipt)+b'\n'})
         self.assertEqual(summary['provider_pins_sha256'],b.sha(values[self.provider+'Resources/milvago-agent-pins.json']))
         for key in ('signed','installable','agent_pins_authenticated','network_activation_qualified','source_provenance_verified','source_to_signed_artifact_verified','global_release_availability_verified','signing_authorized'):self.assertIs(summary[key],False)

@@ -211,25 +211,26 @@ fn fixture_observation_exchange(request:&ServiceObservation<'_>,path:&Path,mode:
     for bad in ["",WORKER,"issue-macos-tls ","ISSUE-MACOS-TLS","issue-macos-tls\0", "issue-macos-tls;echo hi","../issue-macos-tls"]{assert_eq!(Operation::parse(OsStr::new(bad)),None);}
     assert_eq!(names.len(),49);assert_eq!(BUDGET,Duration::from_secs(40));
     for operation in operations{
-        assert_eq!(operation.budget(),Duration::from_secs(if matches!(operation,Operation::Complete|Operation::UpdateRelease|Operation::PrepareCampaign|Operation::PrepareEnrolledPackage|Operation::RepairServiceStart){120}else{40}));
-        assert_eq!(operation.fallback_seconds(),if matches!(operation,Operation::Complete|Operation::UpdateRelease|Operation::PrepareCampaign|Operation::PrepareEnrolledPackage|Operation::RepairServiceStart){125}else{45});
-        assert_eq!(operation.cpu_ceiling(),if matches!(operation,Operation::Complete|Operation::UpdateRelease|Operation::PrepareCampaign|Operation::PrepareEnrolledPackage|Operation::RepairServiceStart){90}else{30});
+        assert_eq!(operation.budget(),Duration::from_secs(if operation==Operation::Complete{300}else if matches!(operation,Operation::UpdateRelease|Operation::PrepareCampaign|Operation::PrepareEnrolledPackage|Operation::RepairServiceStart){120}else{40}));
+        assert_eq!(operation.fallback_seconds(),if operation==Operation::Complete{305}else if matches!(operation,Operation::UpdateRelease|Operation::PrepareCampaign|Operation::PrepareEnrolledPackage|Operation::RepairServiceStart){125}else{45});
+        assert_eq!(operation.cpu_ceiling(),if operation==Operation::Complete{180}else if matches!(operation,Operation::UpdateRelease|Operation::PrepareCampaign|Operation::PrepareEnrolledPackage|Operation::RepairServiceStart){90}else{30});
     }
     assert!(Operation::parse(OsStr::new("finish-macos-installation")).is_some());
 }
 #[test]fn root_operation_complete_supervision_keeps_its_original_fixed_deadline(){
     let f=Fixture::new();let started=Instant::now();
     let deadline=Operation::Complete.deadline(started).unwrap();
-    assert_eq!(deadline,started+COMPLETE_BUDGET);
-    let mut child=f.spawn("pass",&[]);let pid=child.pid.unwrap();
+    assert_eq!(deadline,started+FIRST_SETUP_WINDOW);
+    let mut child=f.program(Path::new("/usr/bin/true"),&[]);let pid=child.pid.unwrap();
     while !child.observe().unwrap(){assert!(started.elapsed()<Duration::from_secs(2));std::thread::sleep(Duration::from_millis(5));}
-    let after_old_limit=started+Duration::from_secs(41);
+    let after_old_limit=started+Duration::from_secs(121);
+    assert!(after_old_limit>=Operation::UpdateRelease.deadline(started).unwrap());
     assert!(after_old_limit>=Operation::Bootstrap.deadline(started).unwrap());
     assert_eq!(supervise_clock(child,deadline,||Ok(()),||after_old_limit),Ok(()));gone(pid);
 }
 #[test]fn root_operation_complete_supervision_refuses_success_after_its_original_ceiling(){
     let f=Fixture::new();let started=Instant::now();let deadline=Operation::Complete.deadline(started).unwrap();
-    let mut child=f.spawn("pass",&[]);let pid=child.pid.unwrap();
+    let mut child=f.program(Path::new("/usr/bin/true"),&[]);let pid=child.pid.unwrap();
     while !child.observe().unwrap(){assert!(started.elapsed()<Duration::from_secs(2));std::thread::sleep(Duration::from_millis(5));}
     let mut observations=0;
     assert_eq!(supervise_clock(child,deadline,||Ok(()),||{observations+=1;if observations==1{deadline-Duration::from_millis(1)}else{deadline}}),Err(Error::Expired));
@@ -243,12 +244,17 @@ fn fixture_observation_exchange(request:&ServiceObservation<'_>,path:&Path,mode:
 #[test]#[ignore="owned process changes only its resource limits and group fallback"]
 fn complete_limits_probe(){
     let limit=|kind|{let mut value=libc::rlimit{rlim_cur:0,rlim_max:0};assert_eq!(unsafe{libc::getrlimit(kind,&mut value)},0);value};
-    let before=limit(libc::RLIMIT_CPU);worker_limits_for(Operation::UpdateRelease).unwrap();worker_limits_for(Operation::Complete).unwrap();let value=limit(libc::RLIMIT_CPU);
+    let before=limit(libc::RLIMIT_CPU);
+    worker_limits_for(Operation::Complete).unwrap();
+    let setup=limit(libc::RLIMIT_CPU);
+    assert_eq!((setup.rlim_cur,setup.rlim_max),(before.rlim_cur.min(before.rlim_max).min(180),before.rlim_max.min(180)));
+    worker_limits_for(Operation::UpdateRelease).unwrap();worker_limits_for(Operation::Complete).unwrap();let value=limit(libc::RLIMIT_CPU);
     assert_eq!((value.rlim_cur,value.rlim_max),(before.rlim_cur.min(before.rlim_max).min(90),before.rlim_max.min(90)));
     for(kind,maximum)in [(libc::RLIMIT_FSIZE,128*1024*1024),(libc::RLIMIT_NOFILE,1024),(libc::RLIMIT_CORE,0)]{
         let value=limit(kind);assert!(value.rlim_cur<=maximum&&value.rlim_max<=maximum);
     }
-    for operation in [Operation::UpdateRelease,Operation::Complete,Operation::PrepareCampaign,Operation::PrepareEnrolledPackage,Operation::RepairServiceStart]{arm_fallback(operation).unwrap();let seconds=unsafe{libc::alarm(0)};assert!((124..=125).contains(&seconds));}
+    arm_fallback(Operation::Complete).unwrap();let seconds=unsafe{libc::alarm(0)};assert!((304..=305).contains(&seconds));
+    for operation in [Operation::UpdateRelease,Operation::PrepareCampaign,Operation::PrepareEnrolledPackage,Operation::RepairServiceStart]{arm_fallback(operation).unwrap();let seconds=unsafe{libc::alarm(0)};assert!((124..=125).contains(&seconds));}
     arm_fallback(Operation::Bootstrap).unwrap();let seconds=unsafe{libc::alarm(0)};assert!((44..=45).contains(&seconds));
     worker_limits_for(Operation::Binaries).unwrap();let ordinary=limit(libc::RLIMIT_CPU);assert!(ordinary.rlim_cur<=30&&ordinary.rlim_max<=30);
     let tight=libc::rlimit{rlim_cur:7,rlim_max:7};assert_eq!(unsafe{libc::setrlimit(libc::RLIMIT_CPU,&tight)},0);

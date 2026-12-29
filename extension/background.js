@@ -484,10 +484,15 @@ function holdBeacon(details,platform){
 // that one. The `Referer` removal, on the other hand, is not memorized: it is RECOMPUTED on
 // send, so that no queue saturation can make it forgotten.
 function spendApproval(details,platform,decision){
+ // The send approval identifies the request even without a model header check.
+ // A later refusal must leave this delivery intact. Paste and file approvals
+ // alone do not identify the send.
+ if(decision.consumed?.some(entry=>entry.kind==='send')){bindSubmit(details,platform.id);}
  consume(details.tabId,decision.consumed);lend(details,platform.id,decision.consumed);
  if(approved.size>=64){approved.delete(approved.keys().next().value);}
  approved.set(details.requestId,bindingFor(policy));
 }
+let listenersRegistered=false;
 try{
  api.webRequest.onBeforeRequest.addListener(details=>{
   if(!authorized()){return blockedWithoutPolicy(details);}
@@ -526,8 +531,23 @@ try{
  const finish=details=>{decisions.delete(details.requestId);beacons.delete(details.requestId);reported.delete(details.requestId);approved.delete(details.requestId);};
  api.webRequest.onCompleted.addListener(finish,{urls:['<all_urls>']});
  api.webRequest.onErrorOccurred.addListener(finish,{urls:['<all_urls>']});
- blocking=true;
+ listenersRegistered=true;
 }catch{/* An unmanaged Chromium install cannot grant blocking permission. DNR below seals restricted platforms. */}
+// Chromium MV3 may log a denied registration without throwing. Require
+// evidence from the browser before removing the declarative fallback.
+async function blockingAvailable(){
+ if(!listenersRegistered){return false;}
+ try{
+  const url=api.runtime.getURL('');
+  const firefox=url.startsWith('moz-extension://');
+  if(!firefox&&!url.startsWith('chrome-extension://')){return false;}
+  const [granted,self]=await within(Promise.all([
+   api.permissions.contains({permissions:['webRequestBlocking']}),
+   firefox?null:api.management.getSelf(),
+  ]),1500);
+  return granted===true&&(firefox||self?.installType==='admin');
+ }catch{return false;}
+}
 function fallbackRules(active){
  if(blocking){return [];}
  let id=10000;
@@ -650,6 +670,14 @@ function policyStatus(active,online){
 let generation=0;
 async function updatePolicy(run){
  const live=()=>{if(run!==generation){throw new Error('refresh superseded');}};
+ const capability=await blockingAvailable();
+ live();
+ if(blocking&&!capability){
+  // A transient broker failure must not retain an unguarded policy.
+  blocking=false;mode='blocked';refreshedAt=-Infinity;
+  await sealDnr();live();
+ }
+ blocking=capability;
  // The browser travels with the poll so the agent knows which extensions are still
  // running: a user who disables one must not simply vanish from the console.
  const guardedAnswer=await guarded('browser_policy',{tool},{op:'policy_v3',tool});live();adopt(guardedAnswer);if(!guardedAnswer.legacy&&(mode==='blocked'||guardedAnswer.mode==='blocked')){throw new Error('Broker blocked');}const answer=guardedAnswer.legacy?guardedAnswer.reply:{ok:true,online:guardedAnswer.reply.online,policy:guardedAnswer.reply.policy};if(![2,3,4,5].includes(answer.policy?.version)||!validPolicy(answer.policy)){throw new Error('Invalid policy');}

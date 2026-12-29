@@ -6,7 +6,7 @@ Each must verify against the same frozen source, resource reservation, edition
 and architecture. The Safari expected pin input and its digest come separately
 from the coordinator. No path or receipt is treated as continuing authority.
 
-The private output contains 51 files. Inside the fixed edition app are:
+The private output contains 57 files. The app contains the following components.
 
 - the app executable, its byte-exact Info and eight files for four locales;
 - `Contents/PlugIns/Milvago Safari.appex`, with its executable, Info, manifest
@@ -56,7 +56,7 @@ summary; omitted, mixed and modified commitments cannot silently downgrade to
 the historical path. The expected Safari pin input remains a separate dependency.
 
 Configurations are owned snapshots preserving planner manifest order. Candidate
-names use the verified edition and release. The existing 51-file layout, per-file,
+names use the verified edition and release. The 57-file layout, per-file,
 total-tree and two-carrier bounds remain in effect. These complete bundles retain
 their own verifier and do not enter the individual-role three-leaf accepted export.
 

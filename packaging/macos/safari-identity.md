@@ -29,10 +29,10 @@ attributes and deny-only ACLs. It refuses installed copies under `.app` ancestor
 It does not supply a sandbox and must not be used directly on the host as a
 substitute for the authorized native qualification bench.
 
-The inventory is closed: four directories and31 files. These are Info.plist,
-the executable, manifest.json, the27 compiled web-resource names from the frozen
+The inventory is closed: four directories and 37 files. These are Info.plist,
+the executable, manifest.json, the 33 compiled web-resource names from the frozen
 resource recipe, and `_CodeSignature/CodeResources`. Expected lengths and hashes
-come from independent post-sign captures. All35 descriptors stay retained and
+come from independent post-sign captures. All 41 descriptors stay retained and
 their names, identities and hashes are rechecked around Security.framework's
 path-based inspections. A close error consumes all owned handles and invalidates
 the result. There is no silent allowance for another file or embedded profile.
@@ -65,9 +65,9 @@ containing-app/composite observer remains a separate installation dependency.
 
 `ExpectedUnsignedSafariBundle` and `inspect_safari_bundle_build` additionally
 retain both prepared before-sign and signed captures. The unsigned tree has
-exactly three directories and30 files; signature-directory/seal slots remain
+exactly three directories and 36 files; signature-directory/seal slots remain
 absent. Both roots and all retained nodes must be distinct across captures.
-Info and all28 web resources must have identical lengths, hashes and bytes.
+Info and all 34 web resources must have identical lengths, hashes and bytes.
 The executable may differ only by the existing bounded thin Mach-O signing
 allocation predicate. The native signed observer is then called while both
 trees remain held; all hashes and path/descriptor identities are checked again.

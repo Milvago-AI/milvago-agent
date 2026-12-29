@@ -38,7 +38,7 @@ fn run(parent:RootDirectory,request:&Request,budget:BootstrapBudget,host:impl bo
 }
 #[cfg(target_os="macos")]
 pub(super) fn installed()->Result<()>{
-    let budget=BootstrapBudget::complete()?;
+    let budget=BootstrapBudget::first_setup()?;
     let result=(||->Result<()>{
         if unsafe{libc::getuid()}!=0||unsafe{libc::geteuid()}!=0{return Err(denied());}
         let bytes=provision::read_input_bounded(libc::STDIN_FILENO,budget.deadline,LIMIT)?;

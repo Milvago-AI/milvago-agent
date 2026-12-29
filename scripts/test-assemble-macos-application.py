@@ -48,7 +48,7 @@ class ApplicationAssembly(unittest.TestCase):
         for role,name in [('containing-app',app+'MacOS/milvago-safari-app'),('safari-extension',safari+'MacOS/milvago-safari-extension'),('network-provider',provider+'MacOS/milvago-network-proxy')]:
             self.assertEqual((Path(path)/name).read_bytes(),self.roles[role]['binary'])
         with b.root_directory(path)as fd:files,_=worker.inventory(fd)
-        self.assertEqual(len(files),51);self.assertEqual(files,set(receipt['files'])|{assembly.RECEIPT})
+        self.assertEqual(len(files),57);self.assertEqual(files,set(receipt['files'])|{assembly.RECEIPT})
     def test_provider_pins_are_derived_from_the_same_canonical_safari_input(self):
         path,receipt=self.build();_,_,provider=assembly.roots(fixture.settings()[1]['edition'])
         raw=(Path(path)/(provider+'Resources/milvago-agent-pins.json')).read_bytes();value=json.loads(raw);pins=self.binding['pins']
@@ -118,7 +118,7 @@ class ApplicationAssembly(unittest.TestCase):
     def test_verified_bytes_survive_removal_of_the_original_transports(self):
         output,receipt=assembly.prepare(*self.args(),**fixture.application_input_args())
         for root in self.carriers.values():shutil.rmtree(root)
-        self.assertEqual(len(output),50);self.assertEqual(output[assembly.primary(fixture.settings()[1]['edition'])],self.roles['containing-app']['binary'])
+        self.assertEqual(len(output),56);self.assertEqual(output[assembly.primary(fixture.settings()[1]['edition'])],self.roles['containing-app']['binary'])
         self.assertFalse(receipt['signing_authorized'])
     def test_nonprivate_output_is_refused_without_repair(self):
         self.output.chmod(0o755)
@@ -142,8 +142,8 @@ class ApplicationAssembly(unittest.TestCase):
         self.assertEqual(result.returncode,0,result.stderr);self.assertEqual(json.loads(result.stdout)['status'],'unsigned_containing_application_assembled')
         if os.environ.get('APPLICATION_BUNDLE_EXPORT_ROOT'):
             with b.root_directory(os.environ['APPLICATION_BUNDLE_EXPORT_ROOT'])as fd:values={name:b.read_file(fd,name,worker.ARTIFACT_LIMIT)for name in assembly.transport.FILES}
-            self.assertEqual(len(json.loads(values['resources.json'])['files']),50)
-            print('FIXTURE_CARRIERS:'+json.dumps({'files':{name:{'bytes':len(raw),'sha256':b.sha(raw)}for name,raw in values.items()},'candidate_files':51,'source_provenance_verified':False}))
+            self.assertEqual(len(json.loads(values['resources.json'])['files']),56)
+            print('FIXTURE_CARRIERS:'+json.dumps({'files':{name:{'bytes':len(raw),'sha256':b.sha(raw)}for name,raw in values.items()},'candidate_files':len(json.loads(values['resources.json'])['files'])+1,'source_provenance_verified':False}))
 
 
 if __name__=='__main__':

@@ -21,8 +21,7 @@ pub(super) fn origin_stamp(source:&Identity)->[u8;32]{
 pub(super) fn installed(source:Source,observe:impl FnMut()->Result<(Account,String)>)->Result<()>{
     let global=RootDirectory::open(std::path::Path::new("/Library/LaunchDaemons"),false)?;
     if preparation::has_records(&source)? {
-        preparation::publish_jobs(source,global,|inputs|crate::proxy::routing_scope::RoutingScope::installed(inputs)
-            .map(|scope|scope.native_tls_hosts()).map_err(|_|refused()),observe,preflight::bound::Native,preflight::bound::Native,service_artifacts::native)
+        preparation::publish_jobs(source,global,|inputs|crate::proxy::routing_scope::RoutingScope::installed_tls_hosts(inputs).map_err(|_|refused()),observe,preflight::bound::Native,preflight::bound::Native,service_artifacts::native)
     } else {
         perform(source,global,observe,service_artifacts::native)
     }

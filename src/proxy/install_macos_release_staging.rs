@@ -129,7 +129,7 @@ impl Retained{
             let layouts=release_parent::metadata::capture_layouts(&self.source,operation,&expected,self.observation,self.publication,&|uid|crate::proxy::review_user::observe(uid).map_err(|_|refused()),guard)?;
             let components=release_parent::metadata::capture_components(&self.source,operation,&expected,self.observation,self.publication,guard)?;
             let read=release_parent::metadata::capture_read_context(&self.source,operation,&expected,self.observation,self.publication,
-                |inputs|crate::proxy::routing_scope::RoutingScope::installed(inputs).map(|scope|scope.native_tls_hosts()).map_err(|_|refused()),guard)?;
+                |inputs|crate::proxy::routing_scope::RoutingScope::installed_tls_hosts(inputs).map_err(|_|refused()),guard)?;
             let preparation=release_parent::metadata::capture_preparation(&self.source,operation,&expected,self.observation,self.publication,guard)?;
             let global=RootDirectory::open(std::path::Path::new(crate::proxy::service_launchd::DIRECTORY),false)?;
             let launchd=release_parent::metadata::capture_launchd(&self.source,global,operation,&expected,self.observation,self.publication,guard)?;

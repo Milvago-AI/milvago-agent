@@ -794,6 +794,5 @@ pub(super) fn installed(source: Source, bytes: &[u8], observe: impl FnMut() -> R
         Ok(stages) => stages,
         Err(error) => return Err::<(), _>(error).and(source.finish()),
     };
-    perform(source, bytes, |inputs| crate::proxy::routing_scope::RoutingScope::installed(inputs)
-        .map(|scope| scope.native_tls_hosts()).map_err(|_| refused()), observe, stages, bound::Native, bound::Native)
+    perform(source, bytes, |inputs| crate::proxy::routing_scope::RoutingScope::installed_tls_hosts(inputs).map_err(|_| refused()), observe, stages, bound::Native, bound::Native)
 }

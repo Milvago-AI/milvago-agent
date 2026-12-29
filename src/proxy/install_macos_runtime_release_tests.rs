@@ -119,6 +119,10 @@ fn predecessor_manifest()->Value{let mut value=application_manifest();value["rel
     let near_expiry = next.release.expires - time::Duration::seconds(2);
     assert_eq!(next.publication_budget_at(near_expiry, now, complete).unwrap().deadline, now + Duration::from_secs(2));
     assert!(next.publication_budget_at(next.release.expires, now, complete).is_err());
+    let setup=super::super::super::BootstrapBudget::first_setup().unwrap();
+    let observed=Instant::now();
+    assert_eq!(next.publication_budget_at(near_expiry,observed,setup).unwrap().deadline,observed+Duration::from_secs(2));
+    assert!(next.publication_budget_at(next.release.expires,observed,setup).is_err());
     let spent = super::super::super::BootstrapBudget::from(now - Duration::from_secs(31));
     assert!(next.publication_budget_at(utc, now, spent).is_err());
 }

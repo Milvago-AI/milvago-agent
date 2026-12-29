@@ -104,7 +104,7 @@ fn observe(path:&std::path::Path,expected:&Expected,facts:&Facts,snapshot:&Snaps
         super::super::super::installed::preflight_release_macos(&expected.binding,snapshot,|inputs|{
             check()?;
             let facts=measure_inputs(expected,&base,account,&machine,Some(facts),inputs,deadline,
-                |inputs|crate::proxy::routing_scope::RoutingScope::installed(inputs).map(|scope|scope.native_tls_hosts()).map_err(|_|"release service routing unavailable".into()))?;
+                |inputs|crate::proxy::routing_scope::RoutingScope::installed_tls_hosts(inputs).map_err(|_|"release service routing unavailable".into()))?;
             check()?;observed=Some(facts);Ok(())
         })?;
         check()?;observed.ok_or_else(||"release service observation missing".into())

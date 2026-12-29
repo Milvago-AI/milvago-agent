@@ -10,7 +10,7 @@ pub(in crate::proxy) const LIMIT:usize=2*1024*1024;
 struct Version{device:u64,inode:u64,size:u64,modified:i64,modified_ns:i64,changed:i64,changed_ns:i64}
 fn version(value:&Metadata)->Version{Version{device:value.dev(),inode:value.ino(),size:value.len(),modified:value.mtime(),modified_ns:value.mtime_nsec(),changed:value.ctime(),changed_ns:value.ctime_nsec()}}
 fn refused()->Box<dyn std::error::Error+Send+Sync>{"macOS signed TLS policy transport unavailable".into()}
-fn close(file:File)->Result<()>{if unsafe{libc::close(file.into_raw_fd())}!=0{Err(std::io::Error::last_os_error().into())}else{Ok(())}}
+pub(in crate::proxy) fn close(file:File)->Result<()>{if unsafe{libc::close(file.into_raw_fd())}!=0{Err(std::io::Error::last_os_error().into())}else{Ok(())}}
 pub(in crate::proxy) fn verify_writer(parent:&Directory,gid:u32)->Result<()>{
     close(parent.tls_policy_input(gid,true)?)
 }

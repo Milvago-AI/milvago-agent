@@ -4,7 +4,7 @@ import {readFile} from 'node:fs/promises';
 import {safariManifest,safariAssets} from './safari-package.js';
 const base=JSON.parse(await readFile(new URL('./manifest.json',import.meta.url),'utf8'));
 const options=()=>({version:'1.2.3',minimumSafariVersion:'26.0'});
-test('Safari package source selects a persistent module page and the passive collector',()=>{
+test('Safari package source selects a persistent module page and the isolated content scripts',()=>{
  const result=safariManifest(base,options());assert.equal(result.manifest_version,2);assert.equal(result.version,'1.2.3');
  assert.deepEqual(result.background,{scripts:['safari-entry.js'],type:'module',persistent:true});assert.equal(result.browser_specific_settings.safari.strict_min_version,'26.0');
  assert.deepEqual(result.content_scripts,[{matches:base.content_scripts[0].matches,js:['adapters.js','restored-view.js','capture.js','safari-control.js','safari-capture.js'],run_at:'document_start',all_frames:false}]);
@@ -55,7 +55,9 @@ test('every closed macOS list names exactly the packaged Safari files in the sam
  assert.deepEqual(names(rust,'SAFARI_RESOURCES:[&str;SAFARI_RESOURCE_COUNT]=[',']'),expected);
  const first=native.indexOf('"manifest.json"');assert.deepEqual(names(native.slice(first-1),native[first-1],'}').filter(name=>name!=='CodeResources'),expected);
  assert.deepEqual(names(await read('scripts/pack-macos-release.py'),'\nASSETS = (','\n)'),expected);
- assert.deepEqual(names(await read('scripts/assemble-safari-resources.py'),'\nASSETS = (','\n)'),safariAssets);
+ const assembler=await read('scripts/assemble-safari-resources.py');
+ assert.deepEqual(names(assembler,'\nASSETS = (','\n)'),safariAssets);
+ assert.deepEqual(names(assembler,"'js': [",']'),safariManifest(base,options()).content_scripts[0].js);
  assert.equal(Number((await read('macos-artifact-identity/native/identity.h')).match(/MLV_SAFARI_RESOURCES=(\d+)/)[1]),expected.length);
  assert.equal(Number(rust.match(/SAFARI_RESOURCE_COUNT:usize=(\d+)/)[1]),expected.length);
 });

@@ -441,7 +441,7 @@ impl RuntimeSwap{
     #[cfg(target_os="macos")]
     pub(super) fn observe_service_native(&mut self,guard:&impl Fn()->Result<()>,lease:&impl Fn()->Result<()>)->Result<()>{
         let uid=self.identity.account.uid;
-        self.observe_service(|inputs|crate::proxy::routing_scope::RoutingScope::installed(inputs).map(|scope|scope.native_tls_hosts()).map_err(|_|refused()),
+        self.observe_service(|inputs|crate::proxy::routing_scope::RoutingScope::installed_tls_hosts(inputs).map_err(|_|refused()),
             ||Ok((Account::installed(uid)?,format!("macos|{}",crate::macos::platform_uuid().ok_or_else(refused)?))),&mut preflight::release::bound::Native(crate::proxy::install_operation::ReleaseReader::Mutator),guard,lease)
     }
     pub(super) fn service_facts(&self,guard:&impl Fn()->Result<()>,lease:&impl Fn()->Result<()>)->Result<[u8;32]>{

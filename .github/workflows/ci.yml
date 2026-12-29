@@ -138,12 +138,12 @@ jobs:
         if: always()
       - run: cargo test --locked --manifest-path macos-safari/Cargo.toml
         if: always()
-      - run: cargo check --locked --manifest-path macos-account-observer/Cargo.toml
+      - run: cargo test --locked --manifest-path macos-account-observer/Cargo.toml
         if: always()
       - run: cargo build --locked --manifest-path macos-review/Cargo.toml
         if: always()
       - name: Build the agent with its macOS features
-        run: cargo build --locked --features portable-proxy,safari-browser
+        run: cargo build --locked --features portable-proxy,safari-browser,safari-page-control
         if: always()
         env:
           MILVAGO_EMBED_EXTENSION: '0'

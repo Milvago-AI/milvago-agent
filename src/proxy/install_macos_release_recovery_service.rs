@@ -126,7 +126,7 @@ impl<'c,'p,'a> Ready<'c,'p,'a>{
     #[cfg(target_os="macos")]
     pub(in crate::proxy::policy::installation) fn open_native(catalog:&'c Catalog<'p,'a>,code:&mut code::Recovered<'_,code::Native>,original:&'c crate::proxy::clock::Cap,users:&impl Fn(u32)->Result<User>,guard:&impl Fn()->Result<()>)->Result<Self>{
         let i=catalog.prepared.context.identity();
-        Self::open(catalog,code,original,|inputs|crate::proxy::routing_scope::RoutingScope::installed(inputs).map(|scope|scope.native_tls_hosts()).map_err(|_|refused()),
+        Self::open(catalog,code,original,|inputs|crate::proxy::routing_scope::RoutingScope::installed_tls_hosts(inputs).map_err(|_|refused()),
             ||Ok((Account::installed(i.account.uid)?,format!("macos|{}",crate::macos::platform_uuid().ok_or_else(refused)?))),&mut bound::Native(crate::proxy::install_operation::ReleaseReader::Recovery),users,guard)
     }
 }

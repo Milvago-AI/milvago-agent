@@ -288,13 +288,28 @@ fn managed_browser_receipts_survive_retry_but_do_not_authorize_sends() -> crate:
     let lookup = request("browser_receipt", token);
     let initial = bytes()?;
     let read = crate::Store::read_existing(&home)?;
+    let start = std::time::Instant::now();
     assert!(send(&event).is_err());
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
     assert_eq!(send(&lookup)?["durable"], false);
     assert_eq!(initial, bytes()?);
-    drop(read);
-    let success = send(&event)?;
+    // Short, concurrent activity must not turn a valid receipt into a denial.
+    // Keep the original assertion above for a reader that never releases.
+    let release = |store| std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        drop(store);
+    });
+    let reader = release(read);
+    let attempt = send(&event);
+    reader.join().unwrap();
+    let success = attempt?;
     assert_eq!(success["durable"], true);
     let sealed = bytes()?;
+    let writer = release(crate::Store::open(&home)?);
+    let answer = send(&lookup);
+    writer.join().unwrap();
+    assert_eq!(answer?, success);
+    assert_eq!(sealed, bytes()?);
     event["challenge"] = json!(STANDARD.encode([8u8;32]));
     assert_eq!(send(&event)?, success);
     assert_eq!(send(&lookup)?, success);
@@ -2074,4 +2089,139 @@ fn a_fact_sent_twice_by_the_service_is_acknowledged_and_kept_once() {
     }
     assert_eq!(state.shadow_queue[0].delivery_intent, Some(token));
     assert_eq!(state.shadow_queue[0].delivery_format, Some(2));
+}
+
+#[cfg(all(target_os = "macos", feature = "hybrid-channel", feature = "portable-proxy", feature = "safari-page-control"))]
+#[test]
+fn managed_safari_page_masks_before_submit_and_keeps_generic_requests_closed() -> crate::Result<()> {
+    safari_page_mask_case(false)
+}
+
+#[cfg(all(target_os = "macos", feature = "hybrid-channel", feature = "portable-proxy", feature = "safari-page-control"))]
+#[test]
+fn managed_safari_page_records_metadata_without_retaining_drafts() -> crate::Result<()> {
+    safari_page_mask_case(true)
+}
+
+#[cfg(all(target_os = "macos", feature = "hybrid-channel", feature = "portable-proxy", feature = "safari-page-control"))]
+fn safari_page_mask_case(journal: bool) -> crate::Result<()> {
+    if crate::hybrid::PIN.is_none() { return Ok(()); }
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let key = authority();
+    let mut state = managed_warning(journal, &key)?;
+    let mut policy = shadow::cached(&state)?;
+    policy.revision += 1;
+    policy.config["collection"]["store_content"] = json!(false);
+    policy.config["dlp"]["detectors"] = json!([{
+        "id":"ref","name":"Ticket",
+        "definition":{"kind":"regex","pattern":"MVG-REC-[0-9]{6}","ignore_case":false}
+    }]);
+    policy.config["dlp"]["rules"].as_array_mut().unwrap().push(json!({
+        "id":"mask","revision":1,"name":"Mask","mode":"active","priority":3,
+        "condition":{"op":"matches","field":"prompt","detector":"ref","minimum":1},
+        "scope":{"op":"true"},"consequence":{"action":"mask","detector":"ref","label":"DOSSIER"},
+        "review":false,"message":""
+    }));
+    issue(&mut state, &key, &policy, &signed(&key, &catalog_header()));
+    managed_commit(&home, &mut state)?;
+    broker::macos::prepare(&home)?;
+    let context = crate::native::safari_browser_context(&state)?;
+    let send = |mut body: Value| {
+        body["tool"] = json!("safari");
+        body["browser_authority"] = json!(context);
+        crate::browser_macos::test_safari_page(&home, body)
+    };
+    let inspect = |text: &str| json!({"op":"safari_inspect","provider":"chatgpt.com","text":text,"upload":false});
+    let source = "Équipe À — MVG-REC-123456 / MVG-REC-234567 — fin";
+    let masked = "Équipe À — [DOSSIER1] / [DOSSIER2] — fin";
+    let generic = json!({"op":"inspect","tool":"safari","provider":"chatgpt.com","text":source,"upload":false});
+    assert!(crate::native::inspect_request(&policy, &generic).is_err());
+    assert!(crate::native::inspect_authorized_request(&policy, &generic).is_err());
+    let mut stale = inspect(source);
+    stale["tool"] = json!("safari");
+    stale["caller"] = json!({"uid":501,"user":"test"});
+    stale["browser_authority"] = json!("0".repeat(64));
+    assert!(crate::browser_macos::test_safari_page(&home, stale.clone()).is_err());
+    stale["browser_authority"] = json!(context);
+    assert!(crate::native::native_message(&home, stale).is_err());
+    let result = send(inspect(source))?;
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["text"], masked);
+    assert_eq!(send(inspect("MVG-REC-12345"))?["action"], "observe");
+    let denied = send(inspect("refused draft MVG-REC-123456"))?;
+    assert_eq!(denied["action"], "block");
+    assert_eq!(denied["dlp_recorded"] == true, journal);
+    let submit = |text:&str| json!({"op":"safari_submit","delivery_id":uuid::Uuid::new_v4(),
+        "provider":"chatgpt.com","text":text,"upload":false,
+        "event":{"source":"browser","tool":"safari","provider":"chatgpt.com"}});
+    assert!(send(submit(source)).is_err());
+    let mut prepared = submit(masked);
+    if journal {
+        assert_eq!(result["confirmation"], true);
+        let receipt = &result["dlp_receipt"];
+        assert!(receipt.is_string());
+        prepared["approval_id"] = receipt.clone();
+        assert!(send(prepared.clone()).is_err());
+        assert_eq!(send(json!({"op":"safari_confirm","delivery_id":receipt}))?["applied"], true);
+        let mut edited = submit("different draft");
+        edited["approval_id"] = receipt.clone();
+        assert!(send(edited).is_err());
+    } else {
+        assert!(result.get("dlp_receipt").is_none());
+    }
+    let accepted = send(prepared)?;
+    assert_eq!(accepted["action"], "observe");
+    assert_eq!(accepted["text"], masked);
+    let saved = crate::Store::read_existing(&home)?.load()?;
+    if journal {
+        assert_eq!(accepted["durable"], true);
+        assert_eq!(saved.shadow_queue.len(), 2);
+        for event in &saved.shadow_queue {
+            assert_eq!(event.tool, "safari");
+            assert!(event.prompt.is_none() && event.response.is_none() && event.files.is_empty());
+        }
+        let refusal = &saved.shadow_queue[0];
+        assert_eq!(json!(refusal.id), denied["id"]);
+        assert_eq!(refusal.detector.as_deref(), Some("dom"));
+        assert!(refusal.model.is_none() && refusal.body_bytes.is_none());
+        let completion = shadow::ShadowCompletion::parse_for(refusal.id, &json!({"model":"fixture"}))?;
+        let mut unchanged = refusal.clone();
+        completion.apply(&mut unchanged);
+        assert_eq!(json!(unchanged), json!(refusal));
+        assert_eq!(refusal.action, "blocked");
+        let trace = refusal.dlp.as_ref().unwrap();
+        assert_eq!(trace.delivery, "not_sent");
+        assert_eq!(trace.action, "block");
+        assert_eq!(trace.decisions[0].rule_id, "deny");
+        assert_eq!(trace.decisions[0].outcome, "blocked");
+        assert_eq!(trace.fingerprint, shadow::cached(&saved)?.config["dlp_fingerprint"]);
+        let sent = &saved.shadow_queue[1];
+        assert_eq!(sent.action, "observed");
+        assert_eq!(sent.characters as usize, masked.chars().count());
+        let trace = sent.dlp.as_ref().unwrap();
+        assert_eq!(trace.action, "transform");
+        assert_eq!(trace.delivery, "prepared");
+        assert_eq!(trace.decisions[0].rule_id, "mask");
+        assert_eq!(trace.decisions[0].outcome, "prepared");
+        let mut replay = submit(masked);
+        replay["approval_id"] = result["dlp_receipt"].clone();
+        assert!(send(replay).is_err());
+        let another = send(inspect(source))?;
+        let cancel = json!({"op":"safari_cancelled","delivery_id":another["dlp_receipt"]});
+        assert_eq!(send(cancel.clone())?["applied"], true);
+        assert_eq!(send(cancel)?["applied"], false);
+        let saved = crate::Store::read_existing(&home)?.load()?;
+        assert_eq!(saved.shadow_queue.len(), 3);
+        let cancelled = &saved.shadow_queue[2];
+        assert!(cancelled.prompt.is_none() && cancelled.files.is_empty() && cancelled.characters == 0);
+        let trace = cancelled.dlp.as_ref().unwrap();
+        assert_eq!(trace.action, "review");
+        assert_eq!(trace.delivery, "cancelled");
+        assert_eq!(trace.decisions[0].rule_id, "mask");
+        assert_eq!(trace.decisions[0].outcome, "cancelled");
+    } else {
+        assert!(saved.shadow_queue.is_empty());
+    }
+    Ok(())
 }

@@ -19,8 +19,68 @@ pub(super) fn verify()->crate::Result<()>{
     super::policy::installation::verify_service_credentials(unsafe{libc::getuid()},unsafe{libc::getgid()})
 }
 
+// This wait coordinates the first watch pass only. IPC and authenticated
+// health probes are already running. A timeout resumes normal synchronization.
+// The installer still requires both exact commitments and its original deadline.
+fn wait_for_checks(
+    writer:&std::fs::File,
+    mut stop_or_timeout:impl FnMut()->bool,
+)->std::io::Result<()>{
+    while !stop_or_timeout() {
+        match fs2::FileExt::try_lock_exclusive(writer){
+            Ok(())=>break,
+            Err(error) if error.kind()==std::io::ErrorKind::WouldBlock=>
+                std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(error)=>return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os="macos")]
+pub(super) fn before_watch(home:&std::path::Path,stop:&std::sync::atomic::AtomicBool)->crate::Result<()>{
+    if !super::service_health::installed_home(home){return Err("unexpected service state directory".into());}
+    let root=crate::protected_unix::Directory::open(home.parent().ok_or("missing installation directory")?,0,false)?;
+    // The usual non-truncating, write-only descriptor. Its lock is advisory
+    // and grants no right to publish or apply a policy.
+    let writer=root.tls_policy_input(unsafe{libc::getegid()},true)?;
+    let start=std::time::Instant::now();
+    let result=wait_for_checks(&writer,||super::service_stopping(stop)||start.elapsed()>=std::time::Duration::from_secs(30));
+    let closed=super::tls_policy_mailbox::close(writer);
+    root.close()?;
+    result?;
+    closed?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn macos_service_refresh_wait_is_bounded_and_preserves_concurrent_readers(){
+        use std::fs::{File,OpenOptions};
+        let tmp=tempfile::tempdir().unwrap();
+        let path=tmp.path().join("mailbox");
+        std::fs::write(&path,b"unchanged").unwrap();
+        let reader=||File::open(&path).unwrap();
+        let writer=OpenOptions::new().write(true).open(&path).unwrap();
+        let installer=reader();
+        fs2::FileExt::try_lock_shared(&installer).unwrap();
+        let maintenance=reader();
+        fs2::FileExt::try_lock_shared(&maintenance).unwrap();
+        let mut calls=0;
+        super::wait_for_checks(&writer,||{calls+=1;calls==2}).unwrap();
+        assert_eq!(calls,2);
+        drop(installer);
+        assert!(fs2::FileExt::try_lock_exclusive(&writer).is_err());
+        drop(maintenance);
+        super::wait_for_checks(&writer,||{calls+=1;calls>4}).unwrap();
+        assert_eq!(calls,3);
+        assert!(fs2::FileExt::try_lock_shared(&reader()).is_err());
+        super::super::tls_policy_mailbox::close(writer).unwrap();
+        fs2::FileExt::try_lock_shared(&reader()).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(),b"unchanged");
+    }
+
     use super::*;
     use std::ffi::OsStr;
     #[test]fn macos_service_startup_accepts_distinct_bounded_numeric_ids(){

@@ -42,6 +42,9 @@ fn may_enforce(policy:&dlp::Policy,facts:&BTreeMap<String,String>)->Result<bool,
     let result=dlp::evaluate(&dlp::Input{policy:probe,texts:BTreeMap::new(),facts:facts.clone(),upload:None}).map_err(|_|Error::Policy)?;
     Ok(!result.decisions.is_empty())
 }
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Purpose { Network, NativeTls }
+
 impl RoutingScope{
     #[cfg(test)]
     pub(super) fn for_test(inputs:&VerifiedInputs,system:&QualifiedSystem)->Result<Self,Error>{Self::from_system(inputs,system)}
@@ -51,6 +54,20 @@ impl RoutingScope{
         Self::from_system(inputs,&system)
     }
     fn from_system(inputs:&VerifiedInputs,system:&QualifiedSystem)->Result<Self,Error>{
+        Self::select(inputs,system,Purpose::Network)
+    }
+    // Installation, preflight and renewal consume only the native issuer's host list.
+    // Never return a partial flow scope to a network client.
+    #[cfg(target_os="macos")]
+    pub(super) fn installed_tls_hosts(inputs:&VerifiedInputs)->Result<Vec<String>,Error>{
+        let system=super::macos::current_application_system().map_err(|_|Error::Unavailable)?;
+        Self::tls_hosts_for_system(inputs,&system)
+    }
+    #[cfg(any(target_os="macos",test))]
+    fn tls_hosts_for_system(inputs:&VerifiedInputs,system:&QualifiedSystem)->Result<Vec<String>,Error>{
+        Self::select(inputs,system,Purpose::NativeTls).map(|scope|scope.native_tls_hosts())
+    }
+    fn select(inputs:&VerifiedInputs,system:&QualifiedSystem,purpose:Purpose)->Result<Self,Error>{
         inputs.remaining_at(Instant::now(),milvago_browser_agent::Timestamp::now()).map_err(|_|Error::Unavailable)?;
         let policy:dlp::Policy=serde_json::from_value(inputs.policy().config.get("dlp").ok_or(Error::Unavailable)?.clone()).map_err(|_|Error::Policy)?;
         dlp::validate(&policy).map_err(|_|Error::Policy)?;
@@ -58,7 +75,13 @@ impl RoutingScope{
         let capture_tools=super::edition_native_capture_tools(inputs).map_err(|_|Error::Policy)?;
         let active=policy.inspection&&policy.rules.iter().any(|rule|rule.mode==dlp::Mode::Active&&!matches!(rule.consequence,dlp::Effect::Observe));
         let model_tools=if policy.inspection&&policy.native_inspection{super::edition_native_model_tools(inputs).map_err(|_|Error::Policy)?}else{BTreeSet::new()};
-        if !active&&model_tools.is_empty()&&service_blocks.is_empty()&&capture_tools.is_empty(){return Ok(Self{bindings:Vec::new()});}
+        // A page-only rule needs no native TLS identity. Keep all other route
+        // requirements, including service restrictions independent of inspection.
+        let requires_routes=active&&(purpose==Purpose::Network||policy.native_inspection);
+        if !requires_routes&&model_tools.is_empty()&&service_blocks.is_empty()&&capture_tools.is_empty(){
+            inputs.remaining_at(Instant::now(),milvago_browser_agent::Timestamp::now()).map_err(|_|Error::Unavailable)?;
+            return Ok(Self{bindings:Vec::new()});
+        }
         let catalogue=inputs.catalog().content.proxy_applications.as_ref().ok_or(Error::Unavailable)?;
         let mut base=BTreeMap::from([("device_id".to_owned(),inputs.device_id().to_owned())]);
         for key in ["group_id","organization_id"]{
@@ -151,7 +174,7 @@ pub(super) mod tests{
     }
     pub(in crate::proxy) fn installed_state(change:impl FnOnce(&mut serde_json::Value,&mut serde_json::Value))->(super::super::policy::InstalledInputs,crate::State){
         use base64::{Engine,engine::general_purpose::STANDARD};
-        let(mut state,pin,_,_)=super::super::policy::tests::fixture();
+        let(mut state,pin,_)=super::super::policy::tests::fixture_template();
         let mut signed_policy=super::super::policy::tests::decoded(state.shadow_policy.as_ref().unwrap());
         signed_policy["config"]["dlp"]=serde_json::to_value(policy(json!({"op":"true"}),json!({"op":"true"}))).unwrap();
         let mut header=super::super::policy::tests::decoded(state.detection.envelope.as_ref().unwrap());
@@ -167,6 +190,16 @@ pub(super) mod tests{
         let raw=serde_json::to_vec(&content).unwrap();header["content_hash"]=json!(crate::sha256_hex(&raw));header["content"]=json!(STANDARD.encode(raw));header["min_engine"]["bridge"]=json!(if content["proxy_applications"]["schema"]==2{"0.9.0"}else{"0.8.0"});
         state.detection.content_hash=header["content_hash"].as_str().unwrap().into();state.detection.envelope=Some(super::super::policy::tests::signed(&header));
         state.shadow_policy=Some(super::super::policy::tests::signed(&signed_policy));
+        #[cfg(feature="hybrid-channel")]
+        let pin=if crate::hybrid::PIN.is_some(){
+            let key=ed25519_dalek::SigningKey::from_bytes(&[81;32]);
+            let policy=serde_json::from_value(signed_policy).unwrap();
+            let catalog=state.detection.envelope.clone().unwrap();
+            crate::browser_broker_tests::v5::apply(&mut state,&policy,&key,Some(&catalog));
+            let mut pin=pin;
+            pin.origin=state.server_url.trim_end_matches('/').to_owned();
+            pin
+        }else{pin};
         let inputs=super::super::policy::tests::installed_from(&state,&pin).unwrap();(inputs,state)
     }
     pub(in crate::proxy) fn system()->QualifiedSystem{QualifiedSystem{version:"26.1".into(),build:"25B77".into(),architecture:crate::detection::SystemArchitecture::Arm64}}
@@ -234,6 +267,22 @@ pub(super) mod tests{
             0=>policy.rules[0].mode=dlp::Mode::Simulation,1=>policy.rules[0].mode=dlp::Mode::Disabled,
             2=>policy.rules[0].consequence=dlp::Effect::Warn,_=>policy.rules[0].review=true,
         }assert!(!block(&policy,BTreeMap::new()).unwrap());}
+    }
+    #[test]fn proxy_routing_page_only_tls_does_not_grant_network_routes(){
+        for native in [false,true]{
+            let inputs=installed(|policy,content|{
+                policy["config"]["dlp"]["native_inspection"]=json!(native);
+                content.as_object_mut().unwrap().remove("proxy_applications");
+            });
+            assert!(matches!(RoutingScope::from_system(inputs.verified(),&system()),Err(Error::Unavailable)));
+            let hosts=RoutingScope::tls_hosts_for_system(inputs.verified(),&system());
+            if native{assert_eq!(hosts,Err(Error::Unavailable));}else{assert_eq!(hosts,Ok(vec![]));}
+        }
+        let inputs=installed(|policy,_|policy["config"]["dlp"]["native_inspection"]=json!(false));
+        assert_eq!(RoutingScope::tls_hosts_for_system(inputs.verified(),&system()),Ok(vec![]));
+        assert_eq!(RoutingScope::from_system(inputs.verified(),&system()).unwrap().entries().count(),1);
+        let expired=super::super::policy::tests::expired(inputs);
+        assert_eq!(RoutingScope::tls_hosts_for_system(expired.verified(),&system()),Err(Error::Unavailable));
     }
     #[test]fn proxy_routing_empty_policy_does_not_require_an_application_catalogue(){
         for catalogue in [false,true]{

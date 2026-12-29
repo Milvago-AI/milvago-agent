@@ -33,5 +33,5 @@ pub(super) fn perform(source:Source,select:impl FnOnce(&super::super::VerifiedIn
 }
 #[cfg(target_os="macos")]
 pub(super) fn installed(source:Source,observe:impl FnMut()->Result<(Account,String)>)->Result<()>{
-    perform(source,|inputs|crate::proxy::routing_scope::RoutingScope::installed(inputs).map(|scope|scope.native_tls_hosts()).map_err(|_|refused()),observe)
+    perform(source,|inputs|crate::proxy::routing_scope::RoutingScope::installed_tls_hosts(inputs).map_err(|_|refused()),observe)
 }

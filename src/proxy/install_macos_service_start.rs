@@ -484,6 +484,17 @@ pub(super) fn perform_retained(
         retained.durable(&source.installation, &live_lease)?;
     }
     check()?;
+    // Both health checks compare the signed inputs retained before bootstrap.
+    // Keep the new agent's first refresh from replacing them between probes.
+    // Existing processes and repairs are never asked to pause.
+    let startup = if agent.fresh() && !manager.enrolled_repair() {
+        // Use the existing Root-owned policy mailbox. Maintenance can still
+        // read it. No access to the private service state is required.
+        let reader = source.public.directory().tls_policy_input(source.account.gid, false)?;
+        fs2::FileExt::try_lock_shared(&reader)?;
+        check()?;
+        Some(reader)
+    } else { None };
     let agent = match agent {
         Attempt::Accepted(value) => value,
         Attempt::Fresh => start_job(&source.installation, manager, Job::Agent, &agent_bytes, &mut check, &live_lease)?,
@@ -535,6 +546,7 @@ pub(super) fn perform_retained(
         original_namespace()
     })?;
     agent.close().and(maintenance.close()).and(observation.close())?;
+    if let Some(reader) = startup { crate::proxy::tls_policy_mailbox::close(reader)?; }
     if let Some(store) = store { store.close()?; }
     live_lease()?;
     Ok(budget)
@@ -555,7 +567,6 @@ pub(super) fn installed(source: Source, observe: impl FnMut() -> Result<(Account
 #[cfg(target_os = "macos")]
 pub(super) fn installed_with(source: Source, observe: impl FnMut() -> Result<(Account, String)>, manager: impl ServiceManager) -> Result<()> {
     let global = RootDirectory::open(std::path::Path::new(crate::proxy::service_launchd::DIRECTORY), false)?;
-    perform(source, global, |inputs| crate::proxy::routing_scope::RoutingScope::installed(inputs)
-        .map(|scope| scope.native_tls_hosts()).map_err(|_| refused()),
+    perform(source, global, |inputs| crate::proxy::routing_scope::RoutingScope::installed_tls_hosts(inputs).map_err(|_| refused()),
         observe, bound::Native, bound::Native, manager)
 }

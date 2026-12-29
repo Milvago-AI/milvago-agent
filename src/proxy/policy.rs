@@ -643,6 +643,15 @@ pub(super) mod tests {
         input
     }
     pub(in crate::proxy) fn fixture() -> (State, Pin, Timestamp, Instant) {
+        let (state, pin, now) = fixture_template();
+        let started = Instant::now();
+        VerifiedInputs::authenticate_at(&state, &pin, now, started)
+            .unwrap_or_else(|error| panic!("valid baseline must be admitted before mutation: {error}"));
+        (state, pin, now, started)
+    }
+
+    // Test documents only. Each profile must authenticate the resulting state.
+    pub(in crate::proxy) fn fixture_template() -> (State, Pin, Timestamp) {
         let now = Timestamp::now();
         let anchor = STANDARD.encode(SigningKey::from_bytes(&[81; 32]).verifying_key().as_bytes());
         let device = "11111111-1111-4111-8111-111111111111";
@@ -667,10 +676,7 @@ pub(super) mod tests {
         let pin = Pin { installation:"22222222-2222-4222-8222-222222222222".into(),
             edition:crate::extension_update::EDITION.into(),origin:"https://server.example.invalid".into(),
             organization_anchor:anchor,signing_key:STANDARD.encode(SigningKey::from_bytes(&[82; 32]).verifying_key().as_bytes()) };
-        let started = Instant::now();
-        VerifiedInputs::authenticate_at(&state, &pin, now, started)
-            .unwrap_or_else(|error| panic!("valid baseline must be admitted before mutation: {error}"));
-        (state, pin, now, started)
+        (state, pin, now)
     }
     fn admitted(state: &State, pin: &Pin, now: Timestamp, started: Instant) -> VerifiedInputs {
         VerifiedInputs::authenticate_at(state, pin, now, started).unwrap()

@@ -75,5 +75,5 @@ pub(super) fn perform(identity:Identity,select:impl FnOnce(&super::super::Verifi
 pub(super) fn installed(identity:Identity,observe:impl FnMut()->Result<(Account,String)>)->Result<()>{
     let pins=crate::proxy::runtime::read_client(identity.public.directory())?;let(team,_,_)=pins.agent().worker_parts();
     crate::proxy::service_launchd::verify(identity.public.directory(),pins.digest(),team,identity.account.uid,identity.account.gid)?;
-    perform(identity,|inputs|crate::proxy::routing_scope::RoutingScope::installed(inputs).map(|scope|scope.native_tls_hosts()).map_err(|_|refused()),observe)
+    perform(identity,|inputs|crate::proxy::routing_scope::RoutingScope::installed_tls_hosts(inputs).map_err(|_|refused()),observe)
 }

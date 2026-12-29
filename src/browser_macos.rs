@@ -166,7 +166,29 @@ fn prepare(data:&[u8],uid:u32,user:Option<String>)->crate::Result<Value>{
 
 type Current= dyn Fn()->crate::Result<()>+Send+Sync;
 struct BrowserHandler { home:PathBuf, current:Arc<Current>, handler:Arc<crate::ipc::Handler> }
+// Constructed only for a page operation that passed the Safari adapter.
+#[cfg(all(target_os="macos", feature="hybrid-channel", feature="safari-page-control"))]
+pub(crate) struct SafariPage<'a>(&'a Value);
+#[cfg(all(target_os="macos", feature="hybrid-channel", feature="safari-page-control"))]
+impl<'a> SafariPage<'a> {
+    pub(crate) fn request(&self)->&Value { self.0 }
+}
+
+#[cfg(all(test, target_os="macos", feature="portable-proxy", feature="hybrid-channel", feature="safari-page-control"))]
+pub(crate) fn test_safari_page(home:&Path, request:Value)->crate::Result<Value>{
+    let adapter=BrowserHandler{home:home.to_owned(),current:Arc::new(||Ok(())),handler:Arc::new(crate::native::native_message)};
+    adapter.route(prepare(&serde_json::to_vec(&request)?,501,Some("test".into()))?)
+}
+
 impl BrowserHandler {
+    fn route(&self,request:Value)->crate::Result<Value>{
+        #[cfg(all(target_os="macos", feature="hybrid-channel", feature="safari-page-control"))]
+        if matches!(request["op"].as_str(),Some("safari_inspect"|"safari_submit"|"safari_confirm"|"safari_cancelled")){
+            return crate::browser_broker::macos::answer_safari(&self.home,SafariPage(&request));
+        }
+        (self.handler)(&self.home,request)
+    }
+
     fn dispatch(&self,uid:u32,data:&[u8],deadline:&transport::Deadline)->crate::Result<Vec<u8>>{
         deadline.remaining().map_err(|_|"browser deadline expired")?;(self.current)()?;
         // An unknown OS name stays unattributed. The numeric UID remains private
@@ -177,7 +199,7 @@ impl BrowserHandler {
         let user=None;
         let request=prepare(data,uid,user)?;
         deadline.remaining().map_err(|_|"browser deadline expired")?;(self.current)()?;
-        let answer=(self.handler)(&self.home,request);
+        let answer=self.route(request);
         // Even a failed handler may have committed a durable event. Never retry
         // it here or return a success from a withdrawn installation authority.
         deadline.remaining().map_err(|_|"browser deadline expired")?;(self.current)()?;
@@ -461,6 +483,8 @@ mod tests {
     #[test]fn safari_adapter_reporting_cannot_enable_an_unqualified_control_transport(){
         assert!(crate::shadow::BROWSER_TOOLS.contains(&"safari"));
         assert_eq!(crate::shadow::BROWSER_CONTROL_TOOLS.contains(&"safari"),cfg!(feature="safari-page-control"));
+        assert!(!crate::shadow::BROWSER_REQUEST_TOOLS.contains(&"safari"));
+        assert_eq!(crate::shadow::BROWSER_REQUEST_TOOLS, ["chrome", "edge", "firefox", "chromium", "brave"]);
         let state=enrolled_browser_state(true,true);let policy=crate::shadow::cached(&state).unwrap();
         let request=json!({"op":"inspect","tool":"safari","provider":"chatgpt.com","text":"synthetic text","upload":false});
         assert!(crate::native::inspect_request(&policy,&request).is_err());
@@ -468,8 +492,17 @@ mod tests {
         let mut supported=request; supported["tool"]=json!("chrome");
         assert!(crate::native::inspect_request(&policy,&supported).is_ok());
     }
-    // Page control really holds sends, so its build may report them as blocked.
-    #[cfg(not(feature="safari-page-control"))]
+    #[test]fn safari_adapter_page_cannot_report_request_coverage(){
+        let dir = tempfile::tempdir().unwrap();
+        let state = enrolled_browser_state(true, false);
+        { crate::Store::open(dir.path()).unwrap().save(&state).unwrap(); }
+        let report = json!({"op":"dlp_enforcement","tool":"safari","channel":"browser",
+            "browser_authority":browser_context(dir.path()),"mechanism":"browser-request","status":"unavailable"});
+        assert_eq!(crate::native::native_message(dir.path(), report.clone()).unwrap_err().to_string(), "invalid DLP browser");
+        assert_eq!(crate::shadow::dlp_transport::report(&state, &report).unwrap_err().to_string(), "invalid DLP browser");
+        let stored = crate::Store::open(dir.path()).unwrap().load().unwrap();
+        assert!(stored.enforcement_attempts.is_empty());
+    }
     #[test]fn safari_adapter_real_ingress_cannot_invent_request_prevention(){
         let dir=tempfile::tempdir().unwrap();
         {let store=crate::Store::open(dir.path()).unwrap();store.save(&enrolled_browser_state(true,false)).unwrap();}
@@ -482,8 +515,6 @@ mod tests {
         }
         let store=crate::Store::open(dir.path()).unwrap();let state=store.load().unwrap();assert!(state.shadow_queue.is_empty());assert!(state.browser_queue_owners.is_empty());
     }
-    // Page control really holds sends, so its build may report them as blocked.
-    #[cfg(not(feature="safari-page-control"))]
     #[test]fn safari_adapter_completion_cannot_turn_an_observation_into_prevention(){
         let dir=tempfile::tempdir().unwrap();
         {let store=crate::Store::open(dir.path()).unwrap();store.save(&enrolled_browser_state(true,false)).unwrap();}
@@ -902,6 +933,11 @@ mod tests {
             assert_eq!(control["content_services"],if observe{json!([])}else{json!([0])});
             assert_eq!(control["dlp_inspection_services"],json!([0]));
             assert_eq!(control["request_custody"],false);
+            if cfg!(all(feature="safari-page-control",feature="hybrid-channel")) {
+                assert_eq!(control["page_control"],true);
+            } else {
+                assert!(control.get("page_control").is_none());
+            }
         }
     }
     #[test]fn safari_adapter_maximum_service_projection_fits_the_real_native_frame_without_truncation(){

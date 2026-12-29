@@ -122,8 +122,7 @@ pub(super) fn installed_retained(source: &Source, bytes: &[u8], observe: impl Fn
         Err(error) => {components::Stages::close(stages)?;return Err(error);}
     };
     let completed = perform_retained(source, bytes, global,
-        |inputs| crate::proxy::routing_scope::RoutingScope::installed(inputs)
-            .map(|scope| scope.native_tls_hosts()).map_err(|_| refused()), observe, stages,
+        |inputs| crate::proxy::routing_scope::RoutingScope::installed_tls_hosts(inputs).map_err(|_| refused()), observe, stages,
         || (preflight::bound::Native, preflight::bound::Native), service_artifacts::native,
         service_start::native_manager())?;
     browser_hosts::publish(source, || completed.check())?;

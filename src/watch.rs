@@ -82,6 +82,10 @@ pub fn cause(error: &(dyn std::error::Error + Send + Sync + 'static)) -> &'stati
     let text = error.to_string();
     // Exact local error strings become stable support codes. Never include the
     // server response or attacker-controlled detail in the service log.
+    #[cfg(target_os = "macos")]
+    if text == "device keychain unavailable" {
+        return "device_keychain_unavailable: the system keychain is not ready";
+    }
     if text == "event batch rejected; valid events retained" {
         return "event_batch_rejected: server refused records; queued records will retry";
     }
@@ -166,6 +170,14 @@ mod tests {
             let reason=cause(&*boxed(raw));assert!(!reason.contains("synthetic"));assert!(!reason.contains("private.invalid"));
             assert!(!reason.starts_with("event_batch_rejected"));assert!(!reason.starts_with("completion_batch_rejected"));
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn keychain_diagnostic_is_exact_and_never_echoes_detail() {
+        assert!(cause(&*boxed("device keychain unavailable")).starts_with("device_keychain_unavailable:"));
+        let detail = cause(&*boxed("device keychain unavailable: synthetic-secret"));
+        assert!(!detail.contains("synthetic-secret") && !detail.contains("device_keychain_unavailable"));
     }
 
     #[test]

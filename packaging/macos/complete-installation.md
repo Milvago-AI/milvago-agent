@@ -24,13 +24,15 @@ installation with no native TLS hosts. Admission against the real signed policy,
 installation context and selected hosts happens later; preflight parsing grants
 no context, CA issuance, system trust or publication authority.
 
-The original thirty-second deadline starts before stdin and native observation.
-The current protected executable runs in the existing independent worker/session,
-with a forty-second supervisor and forty-five-second owned-group fallback. The
-new command uses the same group fallback as Finish/Preparation because it can
-spawn bounded service checks and launchctl children. Its 128 MiB file ceiling
-preserves a tighter inherited limit; Bootstrap and the other older profiles keep
-their existing ceilings. CPU, environment and descriptor custody remain bounded.
+The first installation has one 300-second deadline starting before input
+and native observation. Preparation, publication and service startup share
+the remaining time. The supervisor enforces the deadline and arms a fallback
+for the worker group at 305 seconds. The worker has a 180-second CPU limit
+and a 128 MiB file limit. A tighter inherited limit still applies.
+
+The release update and service start repair operations keep their 120-second
+deadline, 125-second fallback and 90-second CPU limit. Signed documents can
+expire earlier. No input field selects a longer budget or renews a deadline.
 Leases do not interrupt an already blocked kernel/native call.
 
 The actual producer sequence is fixed directories, disabled local account,

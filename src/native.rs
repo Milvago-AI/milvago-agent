@@ -278,13 +278,6 @@ pub fn native_message(home: &std::path::Path, request: Value) -> Result<Value> {
             if changed { store.save(&state)?; }
             reply
         }
-        #[cfg(all(target_os = "macos", feature = "hybrid-channel", feature = "safari-page-control"))]
-        "safari_inspect" | "safari_submit" | "safari_confirm" | "safari_cancelled" if safari_context.is_some() => {
-            // The broker takes its own lock and checks this context again under it.
-            drop(state);
-            drop(store);
-            crate::browser_broker::macos::answer_safari(home, &request)
-        }
         "broker_prepare_event" => prepare_event(&store, &mut state, &request),
         "event_complete" | "broker_complete" => complete_exchange(op, &store, &mut state, &request, safari_context.is_some()),
         "event_receipt" => {
@@ -306,7 +299,7 @@ pub fn native_message(home: &std::path::Path, request: Value) -> Result<Value> {
         }
         "policy_v2" | "policy_v3" => policy_reply(&state, safari_context),
         "dlp_enforcement" => {
-            let tool=request["tool"].as_str().filter(|t|crate::shadow::BROWSER_CONTROL_TOOLS.contains(t)).ok_or("invalid DLP browser")?;
+            let tool=request["tool"].as_str().filter(|t|crate::shadow::BROWSER_REQUEST_TOOLS.contains(t)).ok_or("invalid DLP browser")?;
             let key=format!("dlp/{tool}");let now=milvago_browser_agent::Timestamp::now();
             if state.enforcement_attempts.get(&key).is_some_and(|at|*at<=now&&now-*at<time::Duration::seconds(20)){return Err("DLP enforcement cooldown".into());}
             state.enforcement_attempts.insert(key,now);store.save(&state)?;
@@ -449,6 +442,26 @@ pub(crate) fn inspect_authorized_request(policy: &crate::shadow::ShadowPolicy, r
 }
 fn inspect_request_inner(policy: &crate::shadow::ShadowPolicy, request: &Value, _lease_authorized:bool) -> Result<Value> {
             if request["tool"] == "safari" { return Err("Safari request enforcement unavailable".into()); }
+    evaluate_browser_text(policy,request,_lease_authorized)
+}
+
+// Only the macOS broker can construct this proof after it has rechecked
+// the Safari enrollment under the store lock. No network model decision
+// or request-level authority is available through the page adapter.
+#[cfg(all(target_os="macos", feature="hybrid-channel", feature="safari-page-control"))]
+pub(crate) fn inspect_safari_page(
+    policy:&crate::shadow::ShadowPolicy, request:&Value,
+    _page:&crate::browser_broker::macos::VerifiedSafariPage,
+) -> Result<Value> {
+    if request["tool"]!="safari" || request["op"]!="inspect" || request["check_model"]!=false
+        || !request["model"].is_null() || !request["platform_id"].is_null()
+    {
+        return Err("Safari page inspection context refused".into());
+    }
+    evaluate_browser_text(policy,request,false)
+}
+
+fn evaluate_browser_text(policy: &crate::shadow::ShadowPolicy, request: &Value, _lease_authorized:bool) -> Result<Value> {
             let text = request["text"].as_str().ok_or("missing inspection text")?;
             let provider = request["provider"].as_str().ok_or("missing provider")?;
             #[cfg_attr(not(feature = "model-control"), allow(unused_mut))]

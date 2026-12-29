@@ -61,9 +61,10 @@ pins, sign its bundle, then derive the Agent's protected browser authority profi
 from the resulting producer hashes. Follow the repository's release consistency
 checks before manufacturing any package. No native package has been qualified.
 
-The compatible JavaScript source now has its own `extension/safari-entry.js`,
-private native transport, policy/document fences, passive collector and four-language
-popup. `extension/safari-package.js` projects an edition's source manifest into a
+The native verifier checks the manifest and all 33 extension assets in order.
+The persistent background starts in `safari-entry.js`. The page guard stays
+separate from the isolated content scripts and the privileged background.
+`extension/safari-package.js` projects an edition's source manifest into a
 macOS-only Safari manifest and declares the closed resource inventory. It does not
 write or sign a package. Do not use the Chromium build output as Safari resources.
 
@@ -376,13 +377,14 @@ sandbox. Fault injection covers late receipt writes, syncs, link/interrupt and
 close errors. Darwin ACL tests mock the API contract; they do not qualify APFS,
 App Sandbox, signing, browser loading or any native Safari behavior.
 
-## Page control (test builds only)
+## Page control in native macOS builds
 
-The Cargo feature `safari-page-control` keeps a site open under DLP control instead of
-closing it. It is off by default and is an explicit choice in
-`packaging/macos/native-build-profile.json`:
-`"agent_features":["portable-proxy","safari-browser","safari-page-control"]`.
-Without it, or without `hybrid-channel`, a controlled site stays closed as before.
+The native macOS profile in `packaging/macos/native-build-profile.json` enables
+`safari-page-control` by default. The release builder adds `hybrid-channel` when
+channel inputs are supplied. Safari can keep a supported site open under DLP
+control only with both features. Without either feature the site stays closed.
+Safari still requires extension activation and site access. The standalone
+network trial is excluded from the native profile.
 
 - `capture.js` holds, masks, asks for confirmation and controls pastes, as elsewhere.
 - `safari-page-guard.js` runs in the page's own world. It holds `fetch`, `XMLHttpRequest`

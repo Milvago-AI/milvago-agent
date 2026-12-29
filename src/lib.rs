@@ -537,6 +537,10 @@ impl Store {
     }
 
     pub(crate) fn lock_existing(dir: &Path, exclusive: bool) -> Result<Self> {
+        Self::lock_existing_for(dir, exclusive, Duration::ZERO)
+    }
+
+    fn existing_lock_file(dir: &Path) -> Result<File> {
         for name in ["state.lock", "state.key", "state.bin"] {
             for part in dir.join(name).ancestors() {
                 let metadata = fs::symlink_metadata(part)?;
@@ -548,12 +552,29 @@ impl Store {
                 }
             }
         }
-        let lock = open_regular(&dir.join("state.lock"))?;
-        if exclusive {
-            fs2::FileExt::try_lock_exclusive(&lock)?;
-        } else {
-            fs2::FileExt::try_lock_shared(&lock)?;
-        }
+        open_regular(&dir.join("state.lock"))
+    }
+
+    // Retry only contention on the advisory lock, never an I/O error while
+    // opening the files, unwrapping the key, or processing a request.
+    fn lock_existing_for(dir: &Path, exclusive: bool, budget: Duration) -> Result<Self> {
+        let started = std::time::Instant::now();
+        let lock = loop {
+            let lock = Self::existing_lock_file(dir)?;
+            let result = if exclusive {
+                fs2::FileExt::try_lock_exclusive(&lock)
+            } else {
+                fs2::FileExt::try_lock_shared(&lock)
+            };
+            let Err(error) = result else { break lock };
+            drop(lock);
+            let left = budget.saturating_sub(started.elapsed());
+            if error.kind() != std::io::ErrorKind::WouldBlock || left.is_zero() {
+                return Err(error.into());
+            }
+            std::thread::sleep(left.min(Duration::from_millis(10)));
+            if started.elapsed() >= budget { return Err(error.into()); }
+        };
         let mut decoded = os_wrap(&read_regular(&dir.join("state.key"), 4096)?, false)?;
         let key = decoded.as_slice().try_into().map_err(|_| "invalid state key")?;
         decoded.zeroize();

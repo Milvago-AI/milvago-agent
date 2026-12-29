@@ -207,8 +207,8 @@ test('restored approvals cannot cross installation or full policy identity',asyn
   }finally{first.close();}
   await new Promise(resolve=>setTimeout(resolve,10));
   assert.ok(session.approvals?.length,'the test must start with real saved approvals');
-  if(change==='configuration')first.setPolicy(policyFor({...masking.config,protection:{block_uploads:true}}));
-  if(change==='version')first.setPolicy({...masking,version:2});
+  if(change==='configuration'){first.setPolicy(policyFor({...masking.config,protection:{block_uploads:true}}));}
+  if(change==='version'){first.setPolicy({...masking,version:2});}
   const next=worker({session,...(change==='installation'?{}:{bridge:first.bridge})});
   try{await next.start();
    assert.equal(next.allowed(next.metadata()),false,change+' must invalidate paste custody');
@@ -225,7 +225,7 @@ test('legacy saved approvals without an authority binding are discarded',async()
  }finally{first.close();}
  await new Promise(resolve=>setTimeout(resolve,10));
  assert.ok(session.approvals?.length);
- for(const entry of session.approvals)delete entry.binding;
+ for(const entry of session.approvals){delete entry.binding;}
  const next=worker({session,bridge:first.bridge});
  try{await next.start();assert.equal(next.allowed(next.metadata()),false);}
  finally{next.close();}
@@ -309,7 +309,7 @@ test('a durable acknowledgement cannot publish an old inspection as a new policy
   release();assert.equal((await send).ok,false,'old authorization cannot become a new-revision approval');await refresh;
   const details=state.metadata({},{url:'https://chatgpt.com/backend-api/f/conversation',requestBody:json({messages:[{content:{parts:[text]}}]})});
   assert.equal(state.allowed(details),false,'no network proof survives under the stronger policy');
- }finally{release?.();if(send)await send;if(refresh)await refresh;state.close();}
+ }finally{release?.();if(send){await send;}if(refresh){await refresh;}state.close();}
 });
 
 test('warning cancellation sends the authenticated browser identity to the broker',async()=>{

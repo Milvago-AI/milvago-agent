@@ -61,7 +61,7 @@ pub fn journal(policy: &ShadowPolicy) -> bool {
 
 pub fn report(state: &crate::State, request: &Value) -> Result<()> {
     let policy=super::cached(state)?;
-    let tool=request["tool"].as_str().filter(|s|super::BROWSER_CONTROL_TOOLS.contains(s)).ok_or("invalid DLP browser")?;
+    let tool=request["tool"].as_str().filter(|s|super::BROWSER_REQUEST_TOOLS.contains(s)).ok_or("invalid DLP browser")?;
     if policy.version<4 || request["fingerprint"]!=policy.config["dlp_fingerprint"] || request["channel"]!="browser"
         || request["mechanism"]!="browser-request" || request["status"]!="unavailable" {return Err("unqualified DLP coverage report".into());}
     // Loading the engine and sealing a browser transport are separate facts. The
@@ -97,7 +97,7 @@ pub fn event(policy: &ShadowPolicy, catalog_revision: u64, input: Value, trace: 
     if narrow.config["collection"]["enabled"]!=true {
         narrow.config["collection"]=json!({"enabled":true,"store_content":false,"store_file_names":false});
     }
-    let mut event=super::browser_event(&narrow,catalog_revision,input)?;
+    let mut event=super::checked_browser_event(&narrow,catalog_revision,input,Some(&trace))?;
     event.dlp=Some(trace);
     Ok(event)
 }

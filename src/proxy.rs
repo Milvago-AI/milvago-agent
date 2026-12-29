@@ -125,6 +125,12 @@ mod service_startup;
 pub fn begin_service_startup(uid:&std::ffi::OsStr,gid:&std::ffi::OsStr)->crate::Result<()>{service_startup::begin(uid,gid)}
 #[cfg(target_os="macos")]
 pub fn verify_service_startup()->crate::Result<()>{service_startup::verify()}
+#[cfg(target_os="macos")]
+pub fn before_first_refresh(home:&std::path::Path,stop:&std::sync::atomic::AtomicBool){
+    if service_startup::before_watch(home,stop).is_err(){
+        crate::log::info("startup coordination unavailable, proceeding with policy refresh");
+    }
+}
 #[cfg(any(target_os="macos",all(test,unix)))]
 pub(crate) mod service_health;
 #[cfg(any(target_os="macos",all(test,unix)))]

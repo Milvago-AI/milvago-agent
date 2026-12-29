@@ -17,7 +17,10 @@ qualification; scoped portable renewal tests pass. CA rotation and scheduling
 remain pending; this fresh-only issuance command is unchanged.
 
 Production selection uses `VerifiedInputs::observe_binding` with the Mac anchor
-and `RoutingScope::installed` for the actual OS. Only native bindings that are
+and `RoutingScope::installed_tls_hosts` for the actual OS. Page rules alone
+need no native TLS hosts when native inspection is disabled. Other native
+requirements still require qualified routes. Flow admission always checks
+the full network scope separately. Only native bindings that are
 not statically blocked, need inspection/capture and have a matching compiled
 codec host enter the sorted, deduplicated set. Browsers are excluded. An empty
 set refuses before generation or an intent. Community's current native hooks

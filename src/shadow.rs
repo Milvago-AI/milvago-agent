@@ -714,8 +714,10 @@ pub fn report_enforcement(state: &State, report: &Value) -> Result<()> {
 /// value outside it is dropped here rather than sent and refused.
 // Reporting a browser does not qualify its request enforcement transport.
 pub const BROWSER_TOOLS: [&str; 8] = ["chrome", "edge", "firefox", "chromium", "brave", "safari", "vivaldi", "arc"];
+// Only these channels can report request enforcement to the server.
+pub const BROWSER_REQUEST_TOOLS: [&str; 5] = ["chrome", "edge", "firefox", "chromium", "brave"];
 #[cfg(not(feature = "safari-page-control"))]
-pub const BROWSER_CONTROL_TOOLS: [&str; 5] = ["chrome", "edge", "firefox", "chromium", "brave"];
+pub const BROWSER_CONTROL_TOOLS: [&str; 5] = BROWSER_REQUEST_TOOLS;
 #[cfg(feature = "safari-page-control")]
 pub const BROWSER_CONTROL_TOOLS: [&str; 6] = ["chrome", "edge", "firefox", "chromium", "brave", "safari"];
 
@@ -1040,7 +1042,14 @@ fn inspect_content(p: &ShadowPolicy, event: &mut ShadowEvent) -> Result<()> {
     }
     Ok(())
 }
-pub(crate) fn browser_event(p: &ShadowPolicy, catalog_revision: u64, mut input: Value) -> Result<ShadowEvent> {
+pub(crate) fn browser_event(p: &ShadowPolicy, catalog_revision: u64, input: Value) -> Result<ShadowEvent> {
+    checked_browser_event(p, catalog_revision, input, None)
+}
+
+fn checked_browser_event(
+    p: &ShadowPolicy, catalog_revision: u64, mut input: Value,
+    inspection: Option<&dlp_transport::Trace>,
+) -> Result<ShadowEvent> {
     if !p.config["collection"]["enabled"].as_bool().unwrap_or(false) { return Err("collection is disabled".into()); }
     let object = input.as_object_mut().ok_or("event must be an object")?;
     if ["dlp", "id", "occurred_at", "delivery_intent", "delivery_format"].iter().any(|key| object.contains_key(*key)) {
@@ -1064,7 +1073,21 @@ pub(crate) fn browser_event(p: &ShadowPolicy, catalog_revision: u64, mut input: 
     }
     // Detection can report a visit independently of request custody. It must
     // never turn a caller's claim into evidence of preventing a prompt.
-    if !BROWSER_CONTROL_TOOLS.contains(&event.tool.as_str())
+    // Keep an inspected page refusal in the local journal. A generic
+    // observation or completion cannot supply this attribution.
+    let page_refusal = cfg!(all(target_os = "macos", feature = "safari-page-control", feature = "hybrid-channel"))
+        && event.tool == "safari" && event.kind == "prompt" && event.action == "blocked"
+        && event.decision_reason.is_none() && event.prompt.is_none() && event.files.is_empty()
+        && inspection.is_some_and(|trace| trace.action == "block" && trace.delivery == "not_sent");
+    if page_refusal {
+        // Only the local inspection path can attribute a refusal to the page.
+        // Never promote it to a network observation or a request guarantee.
+        if event.detector.is_some() {
+            return Err("unexpected Safari refusal detector".into());
+        }
+        event.detector = Some("dom".into());
+    }
+    if !BROWSER_REQUEST_TOOLS.contains(&event.tool.as_str()) && !page_refusal
         && ((event.kind != "navigation" && event.action != "observed")
             || event.decision_reason.as_deref().is_some_and(|reason|
                 !matches!(reason, "service_blocked" | "service_redirected")))
@@ -1249,8 +1272,11 @@ impl ShadowCompletion {
     /// the rule identical in every place a completion lands is what makes a replay
     /// harmless wherever it arrives.
     fn supports_event(&self, event: &ShadowEvent) -> bool {
+        if event.tool == "safari" && event.kind == "prompt" && event.action == "blocked" {
+            return false;
+        }
         self.decision_reason.is_none() || event.source != "browser"
-            || BROWSER_CONTROL_TOOLS.contains(&event.tool.as_str())
+            || BROWSER_REQUEST_TOOLS.contains(&event.tool.as_str())
     }
     pub fn apply(&self, event: &mut ShadowEvent) {
         if !self.supports_event(event) { return; }

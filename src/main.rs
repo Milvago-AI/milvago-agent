@@ -217,6 +217,8 @@ fn run_service(home: &Path, stop: Arc<AtomicBool>) -> Result<()> {
         }
         result
     });
+    #[cfg(all(feature="portable-proxy",target_os="macos"))]
+    milvago_browser_agent::proxy::before_first_refresh(home,&stop);
     run_watch(home, &stop);
     #[cfg(all(feature="portable-proxy",any(windows,target_os="macos",target_os="linux")))]
     milvago_browser_agent::proxy::stop_for_service();

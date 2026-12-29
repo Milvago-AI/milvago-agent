@@ -65,7 +65,7 @@ test('contextual DLP requires the complete exact text, including whitespace',()=
  const decision=(texts,proofs,groups=[texts])=>requestDecision(details,p,{route:{method:'POST'},readable:true,texts,groups,body:{}},proofs);
  const approved={text:'SECRET\nPUBLIC'};
  assert.equal(decision(['SECRET\nPUBLIC'],[approved])?.allow,true);
- for(const text of ['SECRET','PUBLIC','SECRET\n\nPUBLIC',' SECRET\nPUBLIC','SECRET\r\nPUBLIC'])assert.equal(decision([text],[approved])?.reason,'control_unavailable',text);
+ for(const text of ['SECRET','PUBLIC','SECRET\n\nPUBLIC',' SECRET\nPUBLIC','SECRET\r\nPUBLIC']){assert.equal(decision([text],[approved])?.reason,'control_unavailable',text);}
  assert.equal(decision(['SECRET','PUBLIC'],[{text:'SECRET'},{text:'PUBLIC'}])?.reason,'control_unavailable','separate approvals do not authorize their combination');
  assert.equal(decision(['SECRET','PUBLIC'],[approved],[['SECRET'],['PUBLIC']])?.reason,'control_unavailable','separate groups have no qualified whole-text binding');
  const attachment=['SECRET\nPUBLIC'];attachment.attachment=true;
@@ -84,7 +84,7 @@ test('a recognized DLP send without inspectable text never borrows an empty-text
  const p=policy(),details={url:'https://chatgpt.com/fixture/prompt',initiator:'https://chatgpt.com',method:'POST',type:'xmlhttprequest',requestBody:{}};
  for(const extras of [{prose:false},{},{prose:false,draft:true}]){
   const wire={route:{method:'POST'},readable:true,texts:[],groups:[],body:{},...extras};
-  for(const approvals of [[],[{text:''}],[{text:'Previously approved'}]])assert.equal(requestDecision(details,p,wire,approvals)?.reason,'control_unavailable');
+  for(const approvals of [[],[{text:''}],[{text:'Previously approved'}]]){assert.equal(requestDecision(details,p,wire,approvals)?.reason,'control_unavailable');}
  }
  p.config.dlp_control.enabled=false;p.config.privacy.enabled=true;
  assert.equal(requestDecision(details,p,{route:{method:'POST'},readable:true,texts:[],groups:[],body:{},prose:false},[])?.reason,undefined,'legacy empty-route behavior remains unchanged');

@@ -58,6 +58,42 @@ test('page control opens only a build and site that support it',async()=>{
   assert.ok(!off.calls.some(call=>call.op==='safari_inspect'));
  }
 });
+function observingPolicy(){
+ const p=policy();
+ Object.assign(p.config.browser_control,{content_services:[],dlp_services:[],dlp_inspection_services:[],target_flags:[]});
+ p.config.dlp_control.enabled=false;
+ return p;
+}
+test('an observing Safari tab checks the Agent before sending across a policy transition',async()=>{
+ const active=observingPolicy(),page=await background(active);
+ assert.equal(page.bound.page_control,undefined);
+ assert.deepEqual(page.registered[0].matches,['https://chatgpt.com/*']);
+ const request={type:'safari-passive',binding:page.bound.binding};
+ assert.equal((await page.controller.handle(request,sender())).allow,true);
+ for(const message of [{...request,binding:ROW},{...request,text:'synthetic'},{...request,body:{kind:'none'}}]){
+  assert.equal((await page.controller.handle(message,sender())).ok,false);
+ }
+ assert.equal((await page.controller.handle(request,{...sender(),frameId:2})).ok,false);
+ Object.assign(active,policy(),{revision:2});
+ assert.equal((await page.controller.handle(request,sender())).ok,false);
+ await settle();
+ assert.deepEqual(page.reloaded,[7,7]);
+ const next=await page.controller.handle({type:'safari-policy'},sender());
+ assert.equal(next.page_control,true);
+ assert.equal((await page.controller.handle({...request,binding:next.binding},sender())).ok,false);
+ Object.assign(active,observingPolicy(),{revision:3});
+ await page.controller.refresh();await settle();
+ assert.deepEqual(page.reloaded,[7,7,7]);
+ const off=await page.controller.handle({type:'safari-policy'},sender());
+ assert.equal((await page.controller.handle(request,sender())).ok,false);
+ assert.equal((await page.controller.handle({...request,binding:off.binding},sender())).allow,true);
+ assert.ok(!page.calls.some(call=>call.op==='safari_inspect'||call.op==='safari_submit'));
+});
+test('a passive gate refuses changed controls even with the same revision',async()=>{
+ const active=observingPolicy(),page=await background(active);
+ Object.assign(active,policy());
+ assert.equal((await page.controller.handle({type:'safari-passive',binding:page.bound.binding},sender())).ok,false);
+});
 test('a send leaves only with its approved text, once',async()=>{
  const page=await background();
  assert.equal((await page.chat('never inspected')).allow,false);
@@ -100,17 +136,42 @@ test('an unreadable or oversized conversation body is refused',async()=>{
  }
 });
 
-function page(verdict){
+function page(verdict,inspect=true){
  const dom=new JSDOM('<!doctype html><body></body>',{url:'https://chatgpt.com/',runScripts:'outside-only'}),win=dom.window,sent=[],asked=[];
  win.fetch=async request=>{sent.push(['fetch',typeof request==='string'?request:request.url]);return 'response';};
  win.Request=Request;win.ReadableStream=ReadableStream;
  win.XMLHttpRequest.prototype.send=function(body){sent.push(['xhr',body]);};
  win.navigator.sendBeacon=()=>{sent.push(['beacon']);return true;};
  win.eval(readFileSync(new URL('./safari-page-guard.js',import.meta.url),'utf8'));
+ if(inspect){win.document.addEventListener('milvago-page-inspecting',event=>event.preventDefault());}
  win.document.addEventListener('milvago-page-request',event=>{const request=JSON.parse(event.detail);asked.push(request);const allow=verdict(request);
   if(allow!==undefined){win.document.dispatchEvent(new win.CustomEvent('milvago-page-verdict',{detail:JSON.stringify({id:request.id,allow})}));}});
  return {win,sent,asked};
 }
+test('the installed page scripts hold the first send after the Agent switches from observation to control',async()=>{
+ const active=observingPolicy(),runtime=await background(active);
+ const guard=page(()=>undefined,false),{win}=guard;
+ try{
+  win.eval(readFileSync(new URL('./safari-control.js',import.meta.url),'utf8'));
+  const bridge=win.MilvagoSafariControlFactory(win.document,win.location,message=>runtime.controller.handle(structuredClone(message),sender()));
+  assert.equal(bridge.accept(runtime.bound),false);
+  const send=()=>win.fetch(CHAT,{method:'POST',body:'synthetic'});
+  assert.equal(await send(),'response');
+  Object.assign(active,policy(),{revision:2});
+  await assert.rejects(send(),/Load failed/);
+  assert.deepEqual(guard.sent,[['fetch',CHAT]]);
+  assert.ok(guard.asked.every(item=>item.passive===true&&!Object.hasOwn(item,'body')));
+  assert.ok(!JSON.stringify(runtime.calls).includes('synthetic'));
+ }finally{win.close();}
+});
+test('the observing gate sends no URL or body through the document',async()=>{
+ const guard=page(()=>true,false);
+ await guard.win.fetch(CHAT,{method:'POST',body:'synthetic'});
+ const xhr=new guard.win.XMLHttpRequest();xhr.open('POST','/x');xhr.send('synthetic');
+ guard.win.navigator.sendBeacon('/beacon','synthetic');await settle();
+ assert.equal(guard.asked.length,3);
+ for(const item of guard.asked){assert.deepEqual(item,{id:item.id,passive:true});}
+});
 test('the page guard holds fetch, XHR and beacons until a verdict',async()=>{
  const denied=page(()=>false);
  await assert.rejects(denied.win.fetch(CHAT,{method:'POST',body:'secret'}),/Load failed/);
@@ -151,12 +212,29 @@ function bridge(replies){
  return {win,control,sent,verdicts,ask,capture:()=>capture};
 }
 test('sends asked before the policy wait for it, and are refused without one',async()=>{
- const observing=bridge(()=>({ok:true}));observing.ask('a');assert.deepEqual(observing.verdicts,[]);
- assert.equal(observing.control.accept({ok:true}),false);assert.deepEqual(observing.verdicts,[{id:'a',allow:true}]);
+ const observing=bridge(()=>({ok:true,allow:true}));observing.ask('a');assert.deepEqual(observing.verdicts,[]);
+ assert.equal(observing.control.accept({ok:true,binding:D}),false);await settle();
+ assert.deepEqual(structuredClone(observing.sent),[{type:'safari-passive',binding:D}]);
+ assert.deepEqual(observing.verdicts,[{id:'a',allow:true}]);
  const lost=bridge(()=>({ok:true}));lost.ask('b');lost.control.refuse();assert.deepEqual(lost.verdicts,[{id:'b',allow:false}]);
  const controlled=bridge(message=>message.type==='safari-control'?{ok:true,allow:message.message.url===CHAT}:{ok:true});
  controlled.ask('c');assert.equal(controlled.control.accept({ok:true,page_control:true,binding:D}),true);await settle();
  assert.deepEqual(controlled.verdicts,[{id:'c',allow:true}]);
+});
+test('a passive gate refuses a missing or invalid answer',async()=>{
+ for(const reply of [()=>{throw Error('offline');},()=>undefined,()=>({ok:true}),()=>({allow:true}),()=>({ok:true,allow:'true'})]){
+  const tab=bridge(reply);
+  tab.control.accept({ok:true,binding:D});tab.ask('pending');await settle();
+  assert.deepEqual(tab.verdicts,[{id:'pending',allow:false}]);
+  tab.win.close();
+ }
+});
+test('a late passive reply never releases a send after the document changes mode',async()=>{
+ let complete;
+ const p=bridge(message=>message.type==='safari-passive'?new Promise(resolve=>{complete=resolve;}):{ok:true});
+ p.control.accept({ok:true,binding:D});p.ask('old');
+ p.control.accept({ok:true,page_control:true,binding:ROW});complete({ok:true,allow:true});await settle();
+ assert.deepEqual(p.verdicts,[{id:'old',allow:false}]);
 });
 test('no draft is inspected while the page guard is absent',async()=>{
  const page=bridge(message=>message.type==='safari-control'?{ok:true,action:'observe'}:{ok:true});

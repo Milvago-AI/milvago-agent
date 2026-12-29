@@ -69,6 +69,63 @@ test('Firefox reopens an updated add-on once on the next browser start, never on
  }
 });
 
+// Chrome can return normally from addListener while refusing its blocking
+// permission. The native pin authenticates the agent, not the browser install.
+for(const [scenario,installType,granted,expected] of [
+ ['unpacked','development',true,false],['ordinary','normal',true,false],
+ ['missing grant','admin',false,false],['unknown grant','admin',null,false],
+ ['permission error','admin','error',false],['missing install API',null,true,false],
+ ['managed','admin',true,true],['Firefox','firefox',true,true],
+]){
+ test('MV3 network capability: '+scenario,async t=>{
+  t.after(()=>{delete globalThis.chrome;});
+  const active={...policy,config:{...policy.config,privacy:{enabled:true}}};
+  const bridge=managedBridge({...policyHandlers,browser_policy:()=>({online:true,policy:active})});
+  const storage={},rules=[],api=fakeChrome(bridge,storage,{rules,dnr:dnrStore(rules)});
+  api.runtime.getManifest=()=>({manifest_version:3,version:'0.7.57',content_scripts:[]});
+  api.runtime.getURL=path=>(installType==='firefox'?'moz-extension://example/':'chrome-extension://example/')+path;
+  if(installType&&installType!=='firefox'){api.management={async getSelf(){return {installType};}};}
+  api.permissions={async contains(){if(granted==='error'){throw new Error('unavailable');}return granted;}};
+  globalThis.chrome=api;
+  await import('./background.js?capability='+encodeURIComponent(scenario));
+  await settled(storage);
+  assert.equal(storage.status?.connected,true);
+  assert.equal(storage.status.content_control_reason,expected?'unverified_web_transport':'managed_extension_required');
+  for(const key of ['requestDomains','initiatorDomains']){
+   assert.equal(rules.some(r=>r.priority===100&&r.action.type==='block'&&r.condition[key]?.includes('claude.ai')),!expected);
+  }
+ });
+}
+
+test('MV3 network capability: recheck grants and remove fallback when the policy is withdrawn',{timeout:15000},async t=>{
+ t.after(()=>{delete globalThis.chrome;});
+ let listener,grant=true,enabled=true;
+ const storage={},rules=[],writes=[];
+ const bridge=managedBridge({...policyHandlers,browser_policy:()=>({online:true,policy:{
+  ...policy,revision:enabled?4:5,config:{...policy.config,privacy:{enabled}},
+ }})});
+ const api=fakeChrome(bridge,storage,{rules,onMessage:fn=>{listener=fn;},dnr:async update=>{
+  await dnrStore(rules)(update);writes.push(rules.map(r=>r.id));
+ }});
+ api.runtime.getURL=path=>'chrome-extension://example/'+path;
+ api.management={async getSelf(){return {installType:'admin'};}};
+ api.permissions={async contains(query){return query.permissions.includes('webRequestBlocking')&&grant;}};
+ globalThis.chrome=api;
+ await import('./background.js?capability=refresh');
+ await settled(storage);
+ const refresh=()=>new Promise(resolve=>listener({type:'refresh'},{},resolve));
+ assert.equal(storage.status?.content_control_reason,'unverified_web_transport');
+ grant=false;
+ assert.equal((await refresh()).ok,true);
+ assert.ok(writes.some(ids=>ids.includes(20000)&&ids.includes(20001)));
+ assert.equal(storage.status.content_control_reason,'managed_extension_required');
+ assert.ok(rules.some(r=>r.id===10000));
+ enabled=false;
+ assert.equal((await refresh()).ok,true);
+ assert.equal(storage.status.content_control,'off');
+ assert.ok(!rules.some(r=>[10000,10001,20000,20001].includes(r.id)));
+});
+
 // A DNR that keeps its rules and rejects an already-present id, like the real one: this
 // is the rejection that two simultaneous seals used to trigger.
 function dnrStore(rules){

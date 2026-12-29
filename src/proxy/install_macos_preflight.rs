@@ -101,7 +101,7 @@ fn observe_installed(path: &std::path::Path, expected: &Expected, request: Optio
         // Every fact comes from installed readers; the request only limits
         // which exact observation the original Root operation will accept.
         let facts=measure_inputs(expected,&base,account,&machine,request.map(|request| &request.expected),inputs,deadline,
-            |inputs|crate::proxy::routing_scope::RoutingScope::installed(inputs).map(|scope|scope.native_tls_hosts()).map_err(|_|"macOS routing requirements unavailable".into()))?;
+            |inputs|crate::proxy::routing_scope::RoutingScope::installed_tls_hosts(inputs).map_err(|_|"macOS routing requirements unavailable".into()))?;
         if Account::installed(uid)?!=account{return Err("macOS service account changed".into());}
         crate::proxy::runtime::verify_preflight(jobs)?;expected.check(&base)?;remaining(deadline)?;observed=Some(facts);Ok(())
     });

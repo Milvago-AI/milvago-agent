@@ -100,6 +100,15 @@ fn macos_complete_install_root_clock_is_fixed_bounded_and_not_selectable_by_call
     let complete=BootstrapBudget::complete().unwrap();assert_eq!(complete.limit(),Duration::from_secs(120));
     assert!(BootstrapBudget::capture(Duration::from_secs(46)).is_err());
     assert!(BootstrapBudget::capture(Duration::from_secs(120)).is_err());
+    let setup=BootstrapBudget::first_setup().unwrap();
+    assert_eq!(setup.limit(),Duration::from_secs(300));
+    for seconds in [121,299,300,301] {
+        assert!(BootstrapBudget::capture(Duration::from_secs(seconds)).is_err());
+        let synthetic=BootstrapBudget{started:setup.started,deadline:setup.started+Duration::from_secs(seconds)};
+        assert_eq!(synthetic.check().is_ok(),seconds==300);
+    }
+    assert!(complete_spent(121).check().is_ok());
+    assert!(complete_spent(300).check().is_err());
     assert!(BootstrapBudget::capture(Duration::ZERO).is_err());
     let now=Instant::now();let legacy:BootstrapBudget=(now-Duration::from_secs(31)).into();assert!(legacy.check().is_err());
     let future:BootstrapBudget=(now+Duration::from_secs(1)).into();assert!(future.check().is_err());
@@ -108,7 +117,7 @@ fn macos_complete_install_root_clock_is_fixed_bounded_and_not_selectable_by_call
 }
 
 fn complete_spent(seconds:u64)->BootstrapBudget{
-    let limit=BootstrapBudget::complete().unwrap().limit();let started=Instant::now()-Duration::from_secs(seconds);
+    let limit=BootstrapBudget::first_setup().unwrap().limit();let started=Instant::now()-Duration::from_secs(seconds);
     BootstrapBudget{started,deadline:started+limit}
 }
 
@@ -116,19 +125,19 @@ fn complete_spent(seconds:u64)->BootstrapBudget{
 fn macos_complete_install_root_retains_full_origin_beyond_thirty_seconds_through_tls_and_startup(){
     for tls in [false,true]{
         let f=CompleteFixture::new();let manager=StartManager::new(&f.enrollment.fixture);
-        let budget=complete_spent(31);let checks=FlowChecks::default();let ctl=CompleteCtl::default();
+        let budget=complete_spent(121);let checks=FlowChecks::default();let ctl=CompleteCtl::default();
         f.run(&manager,&preparation_input(tls),tls,CoCtl::default(),checks.clone(),ctl.clone(),budget).unwrap();
         assert_eq!(f.enrollment.requests().len(),3);assert_eq!(*manager.calls.borrow(),StartJob::ALL);
         finish_check_phases(&checks,3);assert!(ctl.returned.get());assert_eq!(ctl.late_calls.get(),0);
-        assert!(budget.remaining().unwrap()<Duration::from_secs(89));
-        assert_eq!(budget.deadline,budget.started+Duration::from_secs(120));
+        assert!(budget.remaining().unwrap()<Duration::from_secs(179));
+        assert_eq!(budget.deadline,budget.started+Duration::from_secs(300));
     }
 }
 
 #[test]#[ignore="isolated Root expired complete installation before all effects"]
 fn macos_complete_install_root_expired_full_origin_never_creates_or_contacts(){
     let f=CompleteFixture::new();let manager=StartManager::new(&f.enrollment.fixture);let stages=CoCtl::default();
-    assert!(f.run(&manager,&preparation_input(false),false,stages.clone(),FlowChecks::default(),CompleteCtl::default(),complete_spent(121)).is_err());
+    assert!(f.run(&manager,&preparation_input(false),false,stages.clone(),FlowChecks::default(),CompleteCtl::default(),complete_spent(301)).is_err());
     assert!(f.host.borrow().calls.is_empty());assert!(f.enrollment.requests().is_empty());
     assert!(stages.steps.borrow().is_empty()&&manager.calls.borrow().is_empty());
     assert!(!preparation_intent(&f.enrollment.fixture).exists());

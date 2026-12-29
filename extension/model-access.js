@@ -207,8 +207,8 @@ function covering(groups,approvals,strict=false){
  // Contextual NOT/XOR rules are not monotone: neither a fragment nor a
  // whitespace-normalized or independently approved composition is proof.
  if(strict){
-  if(groups.length!==1||groups[0].attachment)return null;
-  const text=groups[0].join('');if(!text)return null;
+  if(groups.length!==1||groups[0].attachment){return null;}
+  const text=groups[0].join('');if(!text){return null;}
   const digest=exactTextDigest(text),hit=approvals.find(a=>a.kind==='send'&&a.exact===digest);
   return hit?[hit.ref]:null;
  }

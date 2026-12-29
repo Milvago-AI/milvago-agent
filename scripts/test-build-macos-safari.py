@@ -68,7 +68,7 @@ class SafariBuilder(unittest.TestCase):
         for key,value in [('com.apple.application-identifier','AAAAAAAAAA.ai.milvago.'+fixture.settings()[1]['edition']+'.safari-extension'),('com.apple.developer.team-identifier','AAAAAAAAAA'),('application-identifier','AAAAAAAAAA.ai.milvago.'+fixture.settings()[1]['edition']+'.safari-extension')]:
             mutant=dict(expected);mutant[key]=value
             with self.assertRaises(b.Refused):b.plist_data(plistlib.dumps(mutant),{},expected)
-        self.assertEqual(len(self.files)+1,32)
+        self.assertEqual(len(self.files)+1,38)
     def test_safari_input_is_never_treated_as_authenticated(self):
         for flag in ('signed','installable','source_to_signed_artifact_verified','global_release_availability_verified','agent_pins_authenticated'):self.assertIs(self.receipt[flag],False)
         self.assertIs(self.receipt['needs_authenticated_agent_pins'],True)
@@ -101,8 +101,8 @@ class SafariBuilder(unittest.TestCase):
         record=self.export()
         with self.assertRaises(ValueError):self.verify(record,binding=binding)
         with self.assertRaises(ValueError):self.verify(record,binding=binding,digest=b.sha(b.canonical(binding)))
-    def test_safari_complete_transport_verifies_thirty_two_files(self):
-        values,summary=self.verify(self.export());self.assertEqual(len(values),32)
+    def test_safari_complete_transport_verifies_all_files(self):
+        values,summary=self.verify(self.export());self.assertEqual(len(values),38)
         self.assertEqual(summary['safari']['sha256'],b.sha(self.binary));self.assertEqual(summary['safari_input_sha256'],self.binding_sha)
         self.assertIs(summary['agent_pins_authenticated'],False)
     def test_safari_cannot_be_reinterpreted_as_any_other_role(self):
@@ -133,8 +133,8 @@ class SafariBuilder(unittest.TestCase):
         self.assertEqual(result.returncode,0,result.stderr);self.assertEqual(json.loads(result.stdout)['status'],'unsigned_safari_extension_phase_built')
         if os.environ.get('SAFARI_EXPORT_ROOT'):
             with b.root_directory(os.environ['SAFARI_EXPORT_ROOT'])as output:carriers={name:b.read_file(output,name,worker.ARTIFACT_LIMIT)for name in ('agent.bin','resources.json')}
-            self.assertEqual(len(json.loads(carriers['resources.json'])['files']),33)
-            print('FIXTURE_CARRIERS:'+json.dumps({'files':{name:{'bytes':len(raw),'sha256':b.sha(raw)}for name,raw in carriers.items()},'candidate_files':32,'source_provenance_verified':False}))
+            self.assertEqual(set(json.loads(carriers['resources.json'])['files']),set(self.files))
+            print('FIXTURE_CARRIERS:'+json.dumps({'files':{name:{'bytes':len(raw),'sha256':b.sha(raw)}for name,raw in carriers.items()},'candidate_files':len(self.files)+1,'source_provenance_verified':False}))
 
 
 if __name__=='__main__':

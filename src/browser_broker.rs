@@ -529,6 +529,7 @@ pub mod macos {
         labels: Value,
         trace: Option<crate::shadow::dlp_transport::Trace>,
         transformed: bool,
+        recheck: bool,
         confirmed: bool,
         issued: std::time::Instant,
         wall: std::time::SystemTime,
@@ -563,10 +564,44 @@ pub mod macos {
         Ok(table)
     }
 
-    fn inspect(parsed: &Parsed, pin: &cache::Pin, policy: &ShadowPolicy) -> Result<Value> {
+    #[cfg(feature = "safari-page-control")]
+    pub(crate) struct VerifiedSafariPage(());
+
+    enum Inspection {
+        Socket,
+        #[cfg(feature = "safari-page-control")]
+        Page(VerifiedSafariPage),
+    }
+    impl Inspection {
+        fn evaluate(&self, policy: &ShadowPolicy, request: &Value) -> Result<Value> {
+            match self {
+                Self::Socket => crate::native::inspect_request(policy, request),
+                #[cfg(feature = "safari-page-control")]
+                Self::Page(page) => crate::native::inspect_safari_page(policy, request, page),
+            }
+        }
+    }
+
+    fn inspect(parsed: &Parsed, pin: &cache::Pin, policy: &ShadowPolicy, route: &Inspection) -> Result<Value> {
         let request = &parsed.request;
         let inspection = request.inspection();
-        let mut reply = crate::native::inspect_request(policy, &inspection)?;
+        let mut reply = route.evaluate(policy, &inspection)?;
+        // A rewritten draft already has a preview. Bind its original decision
+        // to that preview instead of losing attribution on the clean text.
+        // Never use this receipt to skip inspection of the rewritten draft.
+        let recheck = reply["ok"] == true && reply["confirmation"] != true
+            && matches!(reply["action"].as_str(), Some("observe" | "review"))
+            && request.upload == Some(false) && request.observation != Some(true)
+            && request.check_model.is_none() && request.model.is_none() && request.platform_id.is_none()
+            && reply["text"] != inspection["text"] && crate::shadow::dlp_transport::journal(policy)
+            && reply["dlp"].as_array().is_some_and(|rows| rows.iter().any(|d|
+                d["mode"] == "active" && d["outcome"] == "prepared"
+                && matches!(d["consequence"].as_str(), Some("mask" | "replace"))));
+        if recheck {
+            reply["action"] = json!("review");
+            reply["confirmation"] = json!(true);
+            reply["reason"] = json!("Review the transformed text before sending.");
+        }
         if reply["confirmation"] != true || request.observation == Some(true) {
             return Ok(reply);
         }
@@ -596,6 +631,7 @@ pub mod macos {
             labels: reply["labels"].clone(),
             trace,
             transformed: reply["text"] != inspection["text"],
+            recheck,
             confirmed: false,
             issued: std::time::Instant::now(),
             wall: std::time::SystemTime::now(),
@@ -685,7 +721,7 @@ pub mod macos {
         Ok(table.swap_remove(at))
     }
 
-    fn submit(state: &mut crate::State, pin: &cache::Pin, policy: &ShadowPolicy, parsed: &Parsed, key: String)
+    fn submit(state: &mut crate::State, pin: &cache::Pin, policy: &ShadowPolicy, parsed: &Parsed, key: String, route: &Inspection)
         -> Result<(Value, bool)>
     {
         let request = &parsed.request;
@@ -704,9 +740,15 @@ pub mod macos {
             if let Some(trace) = &mut row.trace {
                 trace.action = if row.transformed { "transform" } else { "observe" }.into();
             }
-            (json!({"ok":true,"action":"observe","text":inspection["text"],"labels":row.labels}), row.trace)
+            if row.recheck {
+                let mut checked = route.evaluate(policy, &inspection)?;
+                checked["labels"] = row.labels;
+                (checked, row.trace)
+            } else {
+                (json!({"ok":true,"action":"observe","text":inspection["text"],"labels":row.labels}), row.trace)
+            }
         } else {
-            let reply = crate::native::inspect_request(policy, &inspection)?;
+            let reply = route.evaluate(policy, &inspection)?;
             let trace = crate::shadow::dlp_transport::Trace::inspection(&reply, &inspection["text"]);
             (reply, trace)
         };
@@ -816,7 +858,7 @@ pub mod macos {
     }
 
     fn exchange(
-        state: &mut crate::State, pin: &cache::Pin, parsed: &Parsed, policy: &ShadowPolicy,
+        state: &mut crate::State, pin: &cache::Pin, parsed: &Parsed, policy: &ShadowPolicy, route: &Inspection,
     ) -> Result<(Value, bool)> {
         let request = &parsed.request;
         if request.op == "browser_health" {
@@ -825,7 +867,7 @@ pub mod macos {
         let delivery_id = &request.delivery_id;
         let key = delivery(parsed, pin)?;
         match request.op.as_str() {
-            "browser_submit" => submit(state, pin, policy, parsed, key),
+            "browser_submit" => submit(state, pin, policy, parsed, key, route),
             "browser_confirm" | "browser_cancelled" => decide(state, pin, parsed, policy),
             "browser_event" => {
                 let input = request.event.clone().ok_or("browser event absent")?;
@@ -857,7 +899,7 @@ pub mod macos {
         }
     }
 
-    /// The socket selects the account. Only mutations take a nonblocking
+    /// The socket selects the account. Only mutations take an
     /// exclusive lock, before loading the state. Nothing creates a store here.
     pub(crate) fn answer(home: &Path, peer: &UnixStream, frame: &Value) -> Result<Value> {
         let parsed = macos_peer(frame, peer)?;
@@ -871,7 +913,8 @@ pub mod macos {
     /// signature and written the peer's uid; the reply returns through that same channel,
     /// so it is not signed again. Decisions, reviews and receipts stay those of `answer`.
     #[cfg(feature = "safari-page-control")]
-    pub(crate) fn answer_safari(home: &Path, request: &Value) -> Result<Value> {
+    pub(crate) fn answer_safari(home: &Path, page: crate::browser_macos::SafariPage<'_>) -> Result<Value> {
+        let request = page.request();
         let op = match request["op"].as_str() {
             Some("safari_inspect") => "browser_inspect",
             Some("safari_submit") => "browser_submit",
@@ -896,22 +939,30 @@ pub mod macos {
     }
 
     fn answer_locked(home: &Path, parsed: Parsed, write: bool, safari: Option<&str>) -> Result<Value> {
-        let store = crate::Store::lock_existing(home, write)?;
+        // A service refresh can briefly own the same file. Wait only before
+        // reading state. Never retry a decision, confirmation or commit.
+        let store = crate::Store::lock_existing_for(home, write, std::time::Duration::from_millis(150))?;
         let mut state = store.load()?;
         let identity = state.managed_browser.as_ref().ok_or("managed browser not provisioned")?;
         let pin = identity.pin(&state)?;
-        match safari {
-            Some(context) if crate::native::safari_browser_context(&state)? == context => {}
+        let route = match safari {
+            #[cfg(feature = "safari-page-control")]
+            Some(context) if parsed.request.tool == "safari" && crate::native::safari_browser_context(&state)? == context => {
+                Inspection::Page(VerifiedSafariPage(()))
+            }
             Some(_) => return Err("Safari browser context changed".into()),
-            None => check_macos_pin(&parsed, &pin)?,
-        }
+            None => {
+                check_macos_pin(&parsed, &pin)?;
+                Inspection::Socket
+            }
+        };
         let policy = policy(&state)?;
         let (reply, changed) = match parsed.request.op.as_str() {
             "browser_policy" => (json!({"ok":true, "policy":crate::native::browser_policy(&policy),
                                       "online":state.shadow_online,"restoration":true}), false),
             "browser_catalog" => (crate::detection::browser(&state), false),
             "browser_inspect" => {
-                let reply = inspect(&parsed, &pin, &policy)?;
+                let reply = inspect(&parsed, &pin, &policy, &route)?;
                 if !blocked_attempt(&parsed, &policy, &reply) {
                     (reply, false)
                 } else if !write {
@@ -923,7 +974,7 @@ pub mod macos {
                     record_block(&mut state, &parsed, &pin, &policy, reply)?
                 }
             }
-            _ => exchange(&mut state, &pin, &parsed, &policy)?,
+            _ => exchange(&mut state, &pin, &parsed, &policy, &route)?,
         };
         if changed {
             if !write || policy.expires_at <= milvago_browser_agent::Timestamp::now() {
