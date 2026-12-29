@@ -70,12 +70,18 @@ mod tests{
         let mut calls=0;
         super::wait_for_checks(&writer,||{calls+=1;calls==2}).unwrap();
         assert_eq!(calls,2);
+        // Keep duplicates alive as a parallel child would between fork and exec.
+        let _installer_copy=installer.try_clone().unwrap();
+        let _maintenance_copy=maintenance.try_clone().unwrap();
+        fs2::FileExt::unlock(&installer).unwrap();
         drop(installer);
-        assert!(fs2::FileExt::try_lock_exclusive(&writer).is_err());
+        assert_eq!(fs2::FileExt::try_lock_exclusive(&writer).unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+        fs2::FileExt::unlock(&maintenance).unwrap();
         drop(maintenance);
         super::wait_for_checks(&writer,||{calls+=1;calls>4}).unwrap();
         assert_eq!(calls,3);
-        assert!(fs2::FileExt::try_lock_shared(&reader()).is_err());
+        assert_eq!(fs2::FileExt::try_lock_shared(&reader()).unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+        fs2::FileExt::unlock(&writer).unwrap();
         super::super::tls_policy_mailbox::close(writer).unwrap();
         fs2::FileExt::try_lock_shared(&reader()).unwrap();
         assert_eq!(std::fs::read(path).unwrap(),b"unchanged");
