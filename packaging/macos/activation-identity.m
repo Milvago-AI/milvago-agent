@@ -66,7 +66,7 @@ static BOOL grants(CFDictionaryRef info, NSDictionary *expected) {
     return YES;
 }
 static NSData *codeInfo(SecStaticCodeRef code, NSString *path, NSString *identifier, NSString *release,
-    NSString *team, NSDictionary *expected) {
+    NSDictionary *expected) {
     CFDictionaryRef info = NULL; NSData *result = nil;
     if (SecCodeCopySigningInformation(code, kSecCSSigningInformation, &info) != errSecSuccess || !info) return nil;
     @try {
@@ -89,7 +89,7 @@ static NSData *codeInfo(SecStaticCodeRef code, NSString *path, NSString *identif
 }
 
 @interface MLVActivationIdentity ()
-+ (nullable instancetype)openForRetirement:(BOOL)retirement;
++ (nullable instancetype)openForRetirement:(BOOL)retirement check:(MLVActivationCheck *)check;
 - (BOOL)checkContext;
 @end
 
@@ -123,15 +123,23 @@ static NSData *codeInfo(SecStaticCodeRef code, NSString *path, NSString *identif
         if (!requirement || ![self checkContext] || SecStaticCodeCreateWithPath((__bridge CFURLRef)[NSURL fileURLWithPath:path], kSecCSDefaultFlags, &code) != errSecSuccess
             || SecStaticCodeCheckValidity(code, kSecCSStrictValidate | kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSRestrictSymlinks, requirement) != errSecSuccess) return nil;
         NSString *leaf = role == 0 ? @"milvago-safari-app" : role == 1 ? @"milvago-safari-extension" : @"milvago-network-proxy";
-        hash = codeInfo(code, [path stringByAppendingFormat:@"/Contents/MacOS/%@", leaf], identifier, release, _team, entitlements(_team, _edition, role));
+        hash = codeInfo(code, [path stringByAppendingFormat:@"/Contents/MacOS/%@", leaf], identifier, release, entitlements(_team, _edition, role));
         if (![self checkContext]) hash = nil;
     } @finally { if (code) CFRelease(code); if (requirement) CFRelease(requirement); }
     return hash;
 }
-+ (instancetype)open { return [self openForRetirement:NO]; }
-+ (instancetype)openForRetirement { return [self openForRetirement:YES]; }
-+ (instancetype)openForRetirement:(BOOL)retirement {
++ (instancetype)openWithCheck:(MLVActivationCheck *)check {
+    return [self openForRetirement:NO check:check];
+}
++ (instancetype)openForRetirement {
+    MLVActivationCheck unused;
+    return [self openForRetirement:YES check:&unused];
+}
++ (instancetype)openForRetirement:(BOOL)retirement check:(MLVActivationCheck *)check {
+    if (!check) return nil;
+    *check = MLVCheckProcess;
     MLVActivationIdentity *value = [self new];
+    if (!value) return nil;
     value->_retirement = retirement;
     @try {
         value->_team = @MILVAGO_ACTIVATION_TEAM; value->_release = @MILVAGO_ACTIVATION_RELEASE; value->_edition = @MILVAGO_ACTIVATION_EDITION;
@@ -146,28 +154,36 @@ static NSData *codeInfo(SecStaticCodeRef code, NSString *path, NSString *identif
         value->_providerPath = [value->_appPath stringByAppendingFormat:@"/Contents/Library/SystemExtensions/%@.systemextension", value->_providerIdentifier];
         char process[PROC_PIDPATHINFO_MAXSIZE] = {0}; int length = proc_pidpath(getpid(), process, sizeof(process));
         NSString *expected = [value->_appPath stringByAppendingString:@"/Contents/MacOS/milvago-safari-app"];
-        if (length <= 0 || length >= sizeof(process) || !memchr(process, 0, sizeof(process)) || strcmp(process, expected.UTF8String)) return nil;
+        if (length <= 0 || (size_t)length >= sizeof(process) || !memchr(process, 0, sizeof(process)) || strcmp(process, expected.UTF8String)) return nil;
+        *check = MLVCheckAnchor;
         value->_anchor = mlv_application_open(edition);
         const struct mach_header *header = _dyld_get_image_header(0);
         if (!value->_anchor || !header) return nil;
+        *check = MLVCheckRuntime;
         int32_t admitted = retirement
             ? mlv_identity_application_retirement_open(edition, value->_team.UTF8String, value->_release.UTF8String,
                 (uint32_t)header->cputype, &value->_expectedInput, &value->_expected)
             : mlv_identity_application_expected_open(edition, value->_team.UTF8String, value->_release.UTF8String,
                 (uint32_t)header->cputype, &value->_expectedInput, &value->_expected);
         if (admitted != 0) return nil;
+        *check = MLVCheckInstalled;
         mlv_identity_observation installed[3] = {0};
         if (mlv_identity_application_installed_open(&value->_expected.application, &value->_installed, installed) != 0) return nil;
+        *check = MLVCheckContext;
         value->_appRequirement = [value requirement:value->_appIdentifier];
         if (!value->_anchor || !value->_appRequirement || SecCodeCopySelf(kSecCSDefaultFlags, &value->_running) != errSecSuccess || ![value checkContext]) return nil;
+        *check = MLVCheckSignature;
         NSData *disk = [value checkBundle:value->_appPath identifier:value->_appIdentifier release:value->_release role:0];
-        NSData *live = codeInfo((SecStaticCodeRef)value->_running, expected, value->_appIdentifier, value->_release, value->_team, entitlements(value->_team, value->_edition, 0));
+        NSData *live = codeInfo((SecStaticCodeRef)value->_running, expected, value->_appIdentifier, value->_release, entitlements(value->_team, value->_edition, 0));
         if (!disk || ![disk isEqual:live] || ![disk isEqual:[NSData dataWithBytes:value->_expected.application.cdhashes[0] length:20]]) return nil;
+        *check = MLVCheckSafari;
         NSString *safari = [value->_appPath stringByAppendingString:@"/Contents/PlugIns/Milvago Safari.appex"];
         NSData *safariHash = [value checkBundle:safari identifier:[value->_appIdentifier stringByAppendingString:@".safari-extension"] release:value->_release role:1];
         if (![safariHash isEqual:[NSData dataWithBytes:value->_expected.application.cdhashes[1] length:20]]) return nil;
+        *check = MLVCheckProvider;
         value->_providerHash = [value checkBundle:value->_providerPath identifier:value->_providerIdentifier release:value->_release role:2];
         if (![value->_providerHash isEqual:[NSData dataWithBytes:value->_expected.application.cdhashes[2] length:20]] || ![value checkContext]) return nil;
+        *check = MLVCheckNone;
         return value;
     } @catch (NSException *exception) { (void)exception; return nil; }
 }

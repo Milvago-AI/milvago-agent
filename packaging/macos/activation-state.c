@@ -1,6 +1,12 @@
 #include "activation-state.h"
 #include <stddef.h>
 
+unsigned mlv_activation_diagnostic(const MLVActivationState *state, MLVActivationCheck check) {
+    if (!state || state->stage != MLVActivationFailed || !state->generation
+        || check < MLVCheckProcess || check > MLVCheckAuthorization) return 0;
+    return (unsigned)check;
+}
+
 int mlv_activation_pending(const MLVActivationState *state) {
     return state && state->stage >= MLVActivationValidating && state->stage <= MLVActivationStarting;
 }

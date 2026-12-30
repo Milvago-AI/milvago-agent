@@ -9,6 +9,7 @@
 @end
 @implementation MLVActivationController {
     MLVActivationState _state;
+    MLVActivationCheck _check;
     MLVNetworkLifecycle *_lifecycle;
     uint64_t _lease;
     MLVActivationIdentity *_identity;
@@ -40,6 +41,13 @@
             return @"networkChecking";
     }
     return _state.stage >= 0 && _state.stage < MLVActivationStageCount ? keys[_state.stage] : @"networkInvalid";
+}
+- (NSString *)statusText {
+    NSString *key = [self statusKey];
+    NSString *text = NSLocalizedString(key, nil);
+    unsigned code = mlv_activation_diagnostic(&_state, _check);
+    if (!code || ![key isEqualToString:@"networkInvalid"]) return text;
+    return [text stringByAppendingFormat:@" (MA-%02u)", code];
 }
 - (BOOL)mayBegin {
     return _lifecycle.available && !_checking && !_preferences && !_request && !_submissionUncertain && _state.generation != UINT64_MAX
@@ -81,7 +89,7 @@
 - (BOOL)check:(uint64_t)generation stage:(MLVActivationStage)stage {
     if (!NSThread.isMainThread || generation != _state.generation || _state.stage != stage
         || ![_lifecycle owns:MLVNetworkActivation ticket:_lease]) return NO;
-    if (![_identity recheck]) { [self fail:generation]; return NO; }
+    if (![_identity recheck]) { _check = MLVCheckRecheck; [self fail:generation]; return NO; }
     return YES;
 }
 - (void)authorize:(uint64_t)generation stage:(MLVActivationStage)stage initial:(BOOL)initial next:(void (^)(void))next {
@@ -109,17 +117,23 @@
     _connection = nil; _manager = nil; _identity = nil;
     uint64_t generation = mlv_activation_begin(&_state);
     if (!generation) { (void)[_lifecycle release:MLVNetworkActivation ticket:_lease]; _lease = 0; return; }
+    _check = MLVCheckNone;
     _checking = YES; [self notify];
     __weak MLVActivationController *weak = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        MLVActivationIdentity *identity = [MLVActivationIdentity open];
+        MLVActivationCheck check = MLVCheckNone;
+        MLVActivationIdentity *identity = [MLVActivationIdentity openWithCheck:&check];
         dispatch_async(dispatch_get_main_queue(), ^{
             MLVActivationController *owner = weak;
             if (!owner || owner->_state.generation != generation) return;
             owner->_checking = NO;
             if (owner->_state.stage != MLVActivationValidating) { [owner notify]; return; }
             owner->_identity = identity;
-            if (!identity || ![identity recheck]) { [owner fail:generation]; return; }
+            if (!identity || ![identity recheck]) {
+                owner->_check = identity ? MLVCheckRecheck : check;
+                [owner fail:generation]; return;
+            }
+            owner->_check = MLVCheckAuthorization;
             [owner authorize:generation stage:MLVActivationValidating initial:YES next:^{
                 if ([owner apply:MLVActivationValidated generation:generation]) [owner submit:generation properties:NO];
             }];

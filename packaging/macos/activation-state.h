@@ -24,6 +24,14 @@ typedef struct {
     MLVActivationStage stage;
     uint32_t connection_observed;
 } MLVActivationState;
+/* Local support codes. These identify checks, never OS errors or consent. */
+typedef enum {
+    MLVCheckNone = 0, MLVCheckProcess = 1, MLVCheckAnchor = 2,
+    MLVCheckRuntime = 3, MLVCheckInstalled = 4, MLVCheckContext = 5,
+    MLVCheckSignature = 6, MLVCheckSafari = 7, MLVCheckProvider = 8,
+    MLVCheckRecheck = 9, MLVCheckAuthorization = 10
+} MLVActivationCheck;
+unsigned mlv_activation_diagnostic(const MLVActivationState *state, MLVActivationCheck check);
 uint64_t mlv_activation_begin(MLVActivationState *state);
 int mlv_activation_apply(MLVActivationState *state, uint64_t generation, MLVActivationEvent event);
 int mlv_activation_pending(const MLVActivationState *state);

@@ -1,9 +1,10 @@
 #import <Foundation/Foundation.h>
+#import "activation-state.h"
 @class OSSystemExtensionProperties;
 NS_ASSUME_NONNULL_BEGIN
 @interface MLVActivationIdentity : NSObject
 @property(readonly) NSString *providerIdentifier;
-+ (nullable instancetype)open;
++ (nullable instancetype)openWithCheck:(MLVActivationCheck *)check;
 + (nullable instancetype)openForRetirement;
 - (BOOL)recheck;
 - (BOOL)recheckRetirement;

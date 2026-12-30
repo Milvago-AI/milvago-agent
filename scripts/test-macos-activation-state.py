@@ -41,10 +41,18 @@ int main(int argc,char **argv) {
         for(int e=0;e<MLVActivationEventCount;e++)assert(!mlv_activation_apply(&s,1,e));
     }else if(test==2){
         assert(mlv_activation_begin(&s)==1);assert(mlv_activation_apply(&s,1,MLVActivationError));
-        assert(s.stage==MLVActivationFailed);assert(mlv_activation_begin(&s)==2);
+        assert(s.stage==MLVActivationFailed);
+        for(unsigned i=1;i<=10;i++)assert(mlv_activation_diagnostic(&s,i)==i);
+        assert(!mlv_activation_diagnostic(NULL,MLVCheckRuntime));
+        assert(!mlv_activation_diagnostic(&s,MLVCheckNone));
+        assert(!mlv_activation_diagnostic(&s,11));
+        assert(!mlv_activation_diagnostic(&s,(MLVActivationCheck)-1));
+        assert(mlv_activation_begin(&s)==2);
+        assert(!mlv_activation_diagnostic(&s,MLVCheckRuntime));
         for(int e=0;e<MLVActivationEventCount;e++)assert(!mlv_activation_apply(&s,1,e));
         assert(s.stage==MLVActivationValidating);assert(mlv_activation_apply(&s,2,MLVActivationValidated));
         assert(mlv_activation_apply(&s,2,MLVActivationError));assert(s.stage==MLVActivationReconcile);
+        assert(!mlv_activation_diagnostic(&s,MLVCheckAuthorization));
         assert(!mlv_activation_begin(&s));
     }else if(test==3){
         for(int stage=0;stage<MLVActivationStageCount;stage++){

@@ -48,7 +48,7 @@
     [self.window center]; [self.window makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES];
 }
 - (void)refresh {
-    self.status.stringValue = NSLocalizedString(self.activation.statusKey,nil);
+    self.status.stringValue = self.activation.statusText;
     self.activate.enabled = !self.deactivation.hasBegun && self.activation.mayBegin;
     self.retireStatus.stringValue = NSLocalizedString(self.deactivation.statusKey,nil);
     self.retire.enabled = self.deactivation.mayBegin;

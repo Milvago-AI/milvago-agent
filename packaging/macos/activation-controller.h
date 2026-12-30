@@ -5,7 +5,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)init NS_UNAVAILABLE;
 - (instancetype)initWithLifecycle:(MLVNetworkLifecycle *)lifecycle;
 @property(copy, nullable) void (^changed)(void);
-@property(readonly) NSString *statusKey;
+@property(readonly) NSString *statusText;
 @property(readonly) BOOL mayBegin;
 - (void)begin;
 @end
