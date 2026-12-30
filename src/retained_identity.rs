@@ -10,6 +10,14 @@ pub(crate) fn preflight() -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn check_initial_keychain() -> Result<()> {
+    if PIN.is_some() {
+        machine::check_install_keychain()?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn first_install(
     policy: &crate::proxy::peer::MacPeerPolicy,
     deadline: std::time::Instant,

@@ -13,6 +13,7 @@ impl account_create::Backend for CompleteHost<'_>{
     fn create_user(&mut self,a:Account)->Result<()>{account_create::Backend::create_user(&mut &mut *self.inner,a)}
 }
 impl bootstrap::Host for CompleteHost<'_>{
+    fn check_initial_keychain(&mut self)->Result<()>{bootstrap::Host::check_initial_keychain(&mut &mut *self.inner)}
     fn identity(&mut self)->Result<(String,String)>{
         if self.control.returned.get(){self.control.late_calls.set(self.control.late_calls.get()+1);return Err("fixture callback after publication evidence closed".into());}
         let identity=bootstrap::Host::identity(&mut &mut *self.inner)?;

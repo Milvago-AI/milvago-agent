@@ -35,6 +35,7 @@ impl Request{
 }
 
 pub(super) trait Host:account_create::Backend{
+    fn check_initial_keychain(&mut self)->Result<()>;
     fn identity(&mut self)->Result<(String,String)>;
     fn account(&mut self,expected:Account)->Result<Account>;
 }
@@ -96,7 +97,13 @@ fn prepare<H:Host>(parent:RootDirectory,request:&Request,budget:BootstrapBudget,
     let result=(||->Result<ReadyState>{
         held.check(&mut *host.borrow_mut())?;
         let resumed=held.private.has_entry("root-enrollment.intent.json")?;
-        if !resumed{provision::fresh(&request.provision.0)?;}
+        if !resumed{
+            provision::fresh(&request.provision.0)?;
+            // Avoid leaving an account and runtime behind on a locked store.
+            // Resumption still depends on the original enrollment witnesses.
+            host.borrow_mut().check_initial_keychain()?;
+            held.check(&mut *host.borrow_mut())?;
+        }
         if held.public.has_entry("runtime.json")?||held.private.has_entry("runtime-bootstrap.json")?{
             held.creator=Some(account_create::Prepared::capture(&held.private,&request.account,&held.machine)?);
         }else{
@@ -228,6 +235,11 @@ impl<B:account_create::Backend> account_create::Backend for Native<B>{
     }
 #[cfg(target_os="macos")]
 impl<B:account_create::Backend> Host for Native<B>{
+        fn check_initial_keychain(&mut self)->Result<()>{
+            #[cfg(feature="hybrid-channel")]
+            crate::hybrid::retained::check_initial_keychain()?;
+            Ok(())
+        }
         fn identity(&mut self)->Result<(String,String)>{Ok((format!("macos|{}",crate::macos::platform_uuid().ok_or_else(denied)?),crate::macos::hostname().ok_or_else(denied)?))}
         fn account(&mut self,a:Account)->Result<Account>{Account::installed(a.uid)}
     }

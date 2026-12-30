@@ -59,9 +59,11 @@ impl std::fmt::Display for KeychainFailure {
 impl std::error::Error for KeychainFailure {}
 
 #[cfg(any(target_os = "macos", test))]
-fn require_keychain_status(result: i32, status: u32, required: u32) -> Result<()> {
+fn require_keychain_status(result: i32, status: u32, writing: bool) -> Result<()> {
     const UNLOCKED: u32 = 1;
     const READABLE: u32 = 2;
+    const WRITABLE: u32 = 4;
+    let required = UNLOCKED | READABLE | if writing { WRITABLE } else { 0 };
     if result == 0 && status & required == required {
         return Ok(());
     }
@@ -83,31 +85,40 @@ fn read_device_key(path: &std::path::Path) -> Result<Zeroizing<Vec<u8>>> {
 }
 
 #[cfg(target_os = "macos")]
-fn access_device_key(
-    path: &std::path::Path,
-    create_lease: Option<&dyn Fn() -> Result<()>>,
-) -> Result<Zeroizing<Vec<u8>>> {
+fn check_keychain_access(keychain: &SecKeychain, writing: bool) -> Result<()> {
     use core_foundation::base::{CFTypeRef, TCFType};
     unsafe extern "C" {
         fn SecKeychainGetStatus(keychain: CFTypeRef, status: *mut u32) -> i32;
     }
-    const UNLOCKED: u32 = 1;
-    const READABLE: u32 = 2;
-    const WRITABLE: u32 = 4;
+    let mut status = 0;
+    // SAFETY: the live keychain owns a non-null reference and status
+    // is a writable SecKeychainStatus (UInt32) until this call returns.
+    let result = unsafe { SecKeychainGetStatus(keychain.as_CFTypeRef(), &mut status) };
+    require_keychain_status(result, status, writing)
+}
+
+#[cfg(all(target_os = "macos", feature = "portable-proxy"))]
+pub(super) fn check_install_keychain() -> Result<()> {
+    // This is only an early refusal. An existing item may require read access
+    // alone. Recheck access at every lookup or creation under its own lease.
+    with_keychain_ui_disabled(|| {
+        let keychain = SecKeychain::open(std::path::Path::new(SYSTEM_KEYCHAIN))?;
+        check_keychain_access(&keychain, false)
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn access_device_key(
+    path: &std::path::Path,
+    create_lease: Option<&dyn Fn() -> Result<()>>,
+) -> Result<Zeroizing<Vec<u8>>> {
     const ITEM_NOT_FOUND: i32 = -25300;
     const SERVICE: &str = "ai.milvago.device-key.v1";
     with_keychain_ui_disabled(|| {
         let keychain = SecKeychain::open(path)?;
-        let check = |required: u32| -> Result<()> {
-            let mut status = 0;
-            // SAFETY: the live keychain owns a non-null reference and status
-            // is a writable SecKeychainStatus (UInt32) until this call returns.
-            let result = unsafe { SecKeychainGetStatus(keychain.as_CFTypeRef(), &mut status) };
-            require_keychain_status(result, status, required)
-        };
         // A lookup can implicitly request an unlock. Refuse locked stores
         // before asking for the item, with UI disabled during both operations.
-        check(UNLOCKED | READABLE)?;
+        check_keychain_access(&keychain, false)?;
         let lookup = || keychain.find_generic_password(SERVICE, super::EDITION);
         let (secret, _) = match lookup() {
             Ok(item) => item,
@@ -119,12 +130,12 @@ fn access_device_key(
                 crate::fill_random(&mut *key);
                 device_cipher(&*key)?;
                 lease()?;
-                check(UNLOCKED | READABLE | WRITABLE)?;
+                check_keychain_access(&keychain, true)?;
                 // Add only. A concurrent creator or a denied read must never
                 // lead to changing an existing item's password or its ACL.
                 keychain.add_generic_password(SERVICE, super::EDITION, &*key)?;
                 lease()?;
-                check(UNLOCKED | READABLE)?;
+                check_keychain_access(&keychain, false)?;
                 let item = lookup()?;
                 if item.0.as_ref() != key.as_slice() {
                     return Err("device key confirmation failed".into());
@@ -153,7 +164,7 @@ fn keychain_status_requires_access_before_lookup() {
             for extra in [0, !7u32] {
                 for code in [0, -123456, i32::MIN, i32::MAX] {
                     let required = if creating { 7 } else { 3 };
-                    let result = require_keychain_status(code, flags | extra, required);
+                    let result = require_keychain_status(code, flags | extra, creating);
                     assert_eq!(result.is_ok(), code == 0 && flags & required == required);
                     if let Err(error) = result {
                         assert_eq!(error.to_string(), "device keychain unavailable");

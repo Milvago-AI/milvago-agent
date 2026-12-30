@@ -1,5 +1,5 @@
 // Included alongside the real bounded enrollment loopback server.
-struct BootstrapHost{account:Option<Account>,present:account_create::Presence,calls:Vec<&'static str>,parent:std::path::PathBuf,locks:usize,ca:String,active:bool,fail_key:bool,key_reached:bool,complete:usize,tamper_at:Option<usize>}
+struct BootstrapHost{account:Option<Account>,present:account_create::Presence,calls:Vec<&'static str>,parent:std::path::PathBuf,locks:usize,ca:String,active:bool,fail_key:bool,key_reached:bool,complete:usize,tamper_at:Option<usize>,locked:bool}
 impl account_create::Backend for &mut BootstrapHost{
     fn inspect(&mut self,a:Account)->Result<account_create::Presence>{
         if self.account.is_some_and(|value|value!=a){return Err("fixture account changed".into());}Ok(self.present)
@@ -12,6 +12,10 @@ impl account_create::Backend for &mut BootstrapHost{
     }
 }
 impl bootstrap::Host for &mut BootstrapHost{
+    fn check_initial_keychain(&mut self)->Result<()>{
+        if self.locked{return Err("fixture keychain locked".into());}
+        Ok(())
+    }
     fn identity(&mut self)->Result<(String,String)>{
         let root=self.parent.join("Milvago").join(crate::extension_update::EDITION);
         // Fixture trust is provisioned only after the retained fresh layout and
@@ -76,7 +80,7 @@ impl BootstrapFixture{
         let parent=enrollment.fixture.root.path().to_owned();
         fs::remove_dir_all(parent.join("Milvago")).unwrap();
         for name in [".milvago-directories.intent.json",".milvago-directories.prepared.json",".milvago-directories.complete.json",".milvago-directories.lock"]{fs::remove_file(parent.join(name)).unwrap();}
-        Self{enrollment,wire,host:BootstrapHost{account:None,present:account_create::Presence::Empty,calls:Vec::new(),parent,locks:0,ca:tls.ca_pem,active:false,fail_key:false,key_reached:false,complete:0,tamper_at:None}}
+        Self{enrollment,wire,host:BootstrapHost{account:None,present:account_create::Presence::Empty,calls:Vec::new(),parent,locks:0,ca:tls.ca_pem,active:false,fail_key:false,key_reached:false,complete:0,tamper_at:None,locked:false}}
     }
     fn run_at(&mut self,budget:BootstrapBudget)->Result<()>{
         let request=bootstrap::Request::parse(&serde_json::to_vec(&self.wire)?)?;
@@ -92,6 +96,27 @@ fn bootstrap_action(stage:bootstrap::Stage,action:impl FnOnce()->Result<()>+'sta
 }
 fn bootstrap_recreate(path:std::path::PathBuf)->Result<()>{
     let original=path.with_extension("original");fs::rename(&path,&original)?;fs::copy(original,&path)?;Ok(())
+}
+
+#[test]#[ignore="isolated Root initial bootstrap"]
+fn macos_bootstrap_root_locked_keychain_stops_before_account_and_allows_retry(){
+    let mut f=BootstrapFixture::new();
+    f.host.locked=true;
+    for _ in 0..2{
+        assert!(f.run().is_err());
+        assert!(f.host.calls.is_empty()&&f.host.account.is_none());
+        f.no_network();
+        let root=f.enrollment.fixture.path();
+        for path in ["installation/service-account.intent.json","installation/service-account.complete.json",
+            "runtime.json","installation/runtime-bootstrap.json","installation/provision.json",
+            "installation/registration/state.key","installation/root-enrollment.intent.json"]{
+            assert!(!root.join(path).try_exists().unwrap(),"{path}");
+        }
+    }
+    f.host.locked=false;
+    f.run().unwrap();
+    assert_eq!(f.host.calls,["group","user"]);
+    assert_eq!(f.enrollment.requests().iter().filter(|r|r.path=="/v2/install").count(),1);
 }
 
 #[test]#[ignore="isolated Root initial bootstrap"]
