@@ -29,7 +29,7 @@ impl Request{
 pub(super) fn perform(parent:RootDirectory,bytes:&[u8],budget:BootstrapBudget,host:impl bootstrap::Host,
     finish:impl FnOnce(&Source,&[u8],&mut dyn FnMut()->Result<(Account,String)>)->Result<flow::Completed>)->Result<()>{
     let result=(||->Result<()>{budget.check()?;let request=Request::parse(bytes)?;run(parent,&request,budget,host,finish)})();
-    result.map_err(|_|denied())
+    result.map_err(|error|crate::proxy::install_operation::initial::redact(error,denied))
 }
 fn run(parent:RootDirectory,request:&Request,budget:BootstrapBudget,host:impl bootstrap::Host,
     finish:impl FnOnce(&Source,&[u8],&mut dyn FnMut()->Result<(Account,String)>)->Result<flow::Completed>)->Result<()>{
@@ -52,6 +52,8 @@ pub(super) fn installed()->Result<()>{
                 let (completed,retained)=package::installed(source,&package,observe,|guard|flow::installed_retained(source,input,guard))?;
                 package_budget=Some(retained);Ok(completed)
             });
-        let closed=package.close();result.and(closed).and(package_budget.map_or(Ok(()),|retained|retained.check())).and(budget.check())
-    })();result.map_err(|_|denied())
+        // A cleanup error or an elapsed budget takes precedence over a diagnostic.
+        let closed=package.close();
+        closed.and(package_budget.map_or(Ok(()),|retained|retained.check())).and(budget.check()).and(result)
+    })();result.map_err(|error|crate::proxy::install_operation::initial::redact(error,denied))
 }

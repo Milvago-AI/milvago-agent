@@ -232,6 +232,18 @@ fn macos_complete_install_root_corrupt_final_never_falls_back_to_producers_or_ne
     assert_eq!(fs::read(receipt).unwrap(),b"corrupt-final-preserve");assert_eq!(fs::read(f.enrollment.fixture.registration().join("state.bin")).unwrap(),state);
 }
 
+#[test]#[ignore="isolated Root complete keychain refusal"]
+fn macos_complete_install_root_private_keychain_error_is_redacted_before_effects(){
+    let mut f=BootstrapFixture::new();
+    f.host.locked=true;
+    let bytes=complete_wire(&f.wire,&preparation_input(true));
+    let error=complete::perform(RootDirectory::fixture(&f.host.parent,false).unwrap(),&bytes,
+        CompleteFixture::fresh_budget(),&mut f.host,|_,_,_|panic!("reached finish")).unwrap_err();
+    assert_eq!(error.to_string(),"initial device keychain check unavailable");
+    assert!(f.host.calls.is_empty()&&f.host.account.is_none());
+    f.no_network();
+}
+
 #[test]#[ignore="isolated Root complete malformed input before effects"]
 fn macos_complete_install_root_bad_ca_and_outer_images_create_no_transaction_or_account(){
     let mut f=BootstrapFixture::new();let valid=preparation_input(true);assert!(preparation::validate_request(&valid).is_ok());

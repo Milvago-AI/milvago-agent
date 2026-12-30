@@ -101,7 +101,8 @@ fn prepare<H:Host>(parent:RootDirectory,request:&Request,budget:BootstrapBudget,
             provision::fresh(&request.provision.0)?;
             // Avoid leaving an account and runtime behind on a locked store.
             // Resumption still depends on the original enrollment witnesses.
-            host.borrow_mut().check_initial_keychain()?;
+            host.borrow_mut().check_initial_keychain()
+                .map_err(crate::proxy::install_operation::initial::classify)?;
             held.check(&mut *host.borrow_mut())?;
         }
         if held.public.has_entry("runtime.json")?||held.private.has_entry("runtime-bootstrap.json")?{
@@ -166,7 +167,7 @@ fn prepare<H:Host>(parent:RootDirectory,request:&Request,budget:BootstrapBudget,
     match result{
         Ok(state)=>Ok(Ready{held,host,state}),
         Err(error)=>{held.close()?;Err(error)}
-    }.map_err(|_|denied())
+    }.map_err(|error|crate::proxy::install_operation::initial::redact(error,denied))
 }
 fn post_enrollment_progress(public:&RootDirectory,private:&RootDirectory)->Result<bool>{
     for name in ["anchor.json",".anchor.pending","state",".state.pending"]{if public.has_entry(name)?{return Ok(true);}}

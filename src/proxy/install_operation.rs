@@ -2,6 +2,9 @@
 //! check; neither its argument nor a successful exit is an activation receipt.
 use std::{ffi::OsStr,time::{Duration,Instant}};
 
+#[path="install_initial_refusal.rs"]
+pub(super) mod initial;
+
 #[cfg(target_os="macos")]
 const INSPECT_UPDATED: &str = "inspect-installed-release";
 #[cfg(target_os="macos")]
@@ -739,6 +742,11 @@ pub(super) fn run(operation:Operation)->crate::Result<()>{
         }
         return Ok(());
     }
+    if operation == Operation::Complete {
+        let status = run_command_status(&[OsStr::new(WORKER), OsStr::new(operation.name())], operation.stdin(), deadline)
+            .map_err(|_| refused)?;
+        return initial::check(status, refused);
+    }
     run_command(&[OsStr::new(WORKER),OsStr::new(operation.name())],operation.stdin(),deadline)
         .map_err(|_| refused.into())
 }
@@ -772,16 +780,21 @@ fn run_update(deadline:Instant)->Result<Option<Inspection>,Error>{
 
 #[cfg(target_os="macos")]
 fn run_command(arguments:&[&OsStr],input:bool,deadline:Instant)->Result<(),Error>{
+    if run_command_status(arguments,input,deadline)?.success(){Ok(())}else{Err(Error::Operation)}
+}
+
+#[cfg(target_os="macos")]
+fn run_command_status(arguments:&[&OsStr],input:bool,deadline:Instant)->Result<std::process::ExitStatus,Error>{
         identity(unsafe{libc::getuid()},unsafe{libc::geteuid()})?;signal_policy()?;
         let executable=std::env::current_exe().map_err(|_|Error::Preparation)?;
         let retained=crate::protected_unix::verify(&executable,crate::protected_unix::Leaf::Executable).map_err(|_|Error::Preparation)?;
         let before=native::file_identity(&retained)?;
         if Instant::now()>=deadline{return Err(Error::Expired);}
         let child=native::spawn(&executable,arguments,input)?;
-        supervise(child,deadline,||{
+        supervise_exit(child,deadline,||{
             let current=crate::protected_unix::verify(&executable,crate::protected_unix::Leaf::Executable).map_err(|_|Error::Preparation)?;
             if native::file_identity(&current)?!=before||native::file_identity(&retained)?!=before{return Err(Error::Preparation);}Ok(())
-        })
+        },Instant::now)
 }
 
 /// Re-exec only this protected executable, with one fixed worker verb and no
@@ -884,6 +897,11 @@ pub(super) fn worker(name:&OsStr)->crate::Result<()>{
         Operation::PrepareMaintenance=>install::prepare_tls_maintenance(),Operation::Maintain=>install::maintain_tls(),
         Operation::Upstreams=>install::import_upstreams(),Operation::Profile=>install::export_tls_profile(),Operation::Policy=>install::refresh_tls_policy(),
     };
+    if operation == Operation::Complete {
+        if let Some(code) = result.as_ref().err().and_then(initial::exit_code) {
+            std::process::exit(code);
+        }
+    }
     result.map_err(|_|"macOS installation worker requires reconciliation".into())
 }
 
