@@ -310,6 +310,23 @@ fn managed_browser_receipts_survive_retry_but_do_not_authorize_sends() -> crate:
     writer.join().unwrap();
     assert_eq!(answer?, success);
     assert_eq!(sealed, bytes()?);
+    // A policy refresh may keep the writer for several hundred milliseconds.
+    // A read must see the current policy after release, never cached authority.
+    let poll = json!({"op":"browser_policy","protocol":2,"tool":"firefox",
+        "expected_authority":broker::authority_hash(&pin)?,
+        "challenge":STANDARD.encode([17u8;32])});
+    let held = crate::Store::open(&home)?;
+    let start = std::time::Instant::now();
+    assert!(send(&poll).is_err());
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        drop(held);
+    });
+    let refreshed = send(&poll);
+    writer.join().unwrap();
+    assert_eq!(refreshed?["ok"], true);
+    assert_eq!(sealed, bytes()?);
     event["challenge"] = json!(STANDARD.encode([8u8;32]));
     assert_eq!(send(&event)?, success);
     assert_eq!(send(&lookup)?, success);
@@ -354,7 +371,14 @@ fn managed_browser_receipts_survive_retry_but_do_not_authorize_sends() -> crate:
     assert_eq!(send(&resend)?, success);
     assert!(crate::Store::read_existing(&home)?.load()?.shadow_queue.is_empty());
     shadow::revoke_authorization(&mut held);
-    crate::Store::open(&home)?.save(&held)?;
+    let update = crate::Store::open(&home)?;
+    let revoke = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        update.save(&held).unwrap();
+    });
+    let denied = send(&poll);
+    revoke.join().unwrap();
+    assert_eq!(denied.unwrap_err().to_string(), "managed browser not provisioned");
     assert!(send(&lookup).is_err());
     Ok(())
 }

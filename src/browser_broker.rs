@@ -906,7 +906,7 @@ pub mod macos {
         let write = matches!(parsed.request.op.as_str(),
             "browser_event" | "browser_submit" | "browser_complete" | "browser_health"
             | "browser_confirm" | "browser_cancelled");
-        answer_locked(home, parsed, write, None)
+        answer_locked(home, parsed, write, None, std::time::Instant::now())
     }
 
     /// Safari's page control. The XPC adapter has already authenticated the extension's
@@ -935,13 +935,18 @@ pub mod macos {
         let raw = zeroize::Zeroizing::new(serde_json::to_vec(&body)?);
         let (request, hash, _) = decode(&json!({"protocol":PROTOCOL,"op":"browser_request","body":STANDARD.encode(&*raw)}))?;
         let parsed = Parsed { request, hash, user, principal: format!("uid:{uid}") };
-        answer_locked(home, parsed, op != "browser_inspect", Some(context))
+        answer_locked(home, parsed, op != "browser_inspect", Some(context), std::time::Instant::now())
     }
 
-    fn answer_locked(home: &Path, parsed: Parsed, write: bool, safari: Option<&str>) -> Result<Value> {
-        // A service refresh can briefly own the same file. Wait only before
-        // reading state. Never retry a decision, confirmation or commit.
-        let store = crate::Store::lock_existing_for(home, write, std::time::Duration::from_millis(150))?;
+    fn answer_locked(
+        home: &Path, parsed: Parsed, write: bool, safari: Option<&str>, started: std::time::Instant,
+    ) -> Result<Value> {
+        // A service refresh may hold the writer for several hundred milliseconds.
+        // Share one wait budget with the exclusive recheck of a blocked inspection.
+        // With no time left only an immediate acquisition is possible. Never retry
+        // a decision, confirmation or commit after an error.
+        let remaining = std::time::Duration::from_millis(650).saturating_sub(started.elapsed());
+        let store = crate::Store::lock_existing_for(home, write, remaining)?;
         let mut state = store.load()?;
         let identity = state.managed_browser.as_ref().ok_or("managed browser not provisioned")?;
         let pin = identity.pin(&state)?;
@@ -969,7 +974,7 @@ pub mod macos {
                     // Recheck identity, policy and the decision under the writer
                     // lock. Never upgrade a shared lock or save a stale snapshot.
                     drop(store);
-                    return answer_locked(home, parsed, true, safari);
+                    return answer_locked(home, parsed, true, safari, started);
                 } else {
                     record_block(&mut state, &parsed, &pin, &policy, reply)?
                 }
