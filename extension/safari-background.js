@@ -201,9 +201,13 @@ export function startSafariBackground(api){
  const detection=detectionRuntime(api,detectionRequest,'safari',policy,async()=>{await ensure();return policy();},undefined,authorityReader);
  const control=safariControl(api,native,detection);
  // The guard is registered before the rules that open its sites are installed.
- let armed='',controlledPages=new Set();
- async function armPages(pages){
-  const key=[...pages].sort((a,b)=>a.localeCompare(b)).join('|');if(key===armed){return {key,reload:new Set()};}
+ let armed='',controlledPages=new Set(),retry=null;
+ const siteKey=sites=>[...sites].sort().join('|');
+ async function armPages(pages,mode){
+  const key=siteKey(pages);
+  if(retry&&retry.key===key&&retry.mode===mode){return {key,reload:pages,ids:retry.ids};}
+  retry=null;
+  if(key===armed){return {key,reload:new Set()};}
   // Only a published rule set can finish arming. After an interrupted
   // replacement, recheck WebKit and reload even if the old policy returns.
   armed=null;
@@ -215,11 +219,37 @@ export function startSafariBackground(api){
   return {key,reload:pages};
  }
  // A document opened before its guard existed has unguarded sends: start it again.
- async function reloadPages(pages){
+ async function reloadPages(pages,key,mode,ids,receipt,snapshot){
   if(!pages.size){return;}
-  for(const tab of await api.tabs.query({})){
-   let host;try{host=hostOf(new URL(tab.url));}catch{continue;}
-   if(pages.has(host)){await api.tabs.reload(tab.id);}
+  // A mode change can reuse the registration. Until it commits, a rollback
+  // must also revisit documents that have already switched to the new mode.
+  armed=null;
+  const targeted=tab=>{try{return pages.has(hostOf(new URL(tab.url)));}catch{return false;}};
+  let live=true,timer;
+  const current=()=>live&&dnrTicket===receipt&&cache.current()===snapshot;
+  async function reload(){
+   const tabs=await api.tabs.query({});
+   if(!current()){throw refused();}
+   // A closed tab must not prevent the other documents from receiving their guard.
+   // Keep only unresolved tab IDs in memory while this registration stays in place.
+   const pending=new Set(tabs.filter(tab=>ids?ids.has(tab.id):targeted(tab)).map(tab=>tab.id));
+   retry={key,mode,ids:pending};
+   await Promise.all([...pending].map(async id=>{
+    try{
+     if(!Number.isSafeInteger(id)||id<0){return;}
+     const tab=await api.tabs.get(id);
+     if(!current()||tab.id!==id||!targeted(tab)||tab.pendingUrl&&tab.pendingUrl!==tab.url){return;}
+     await api.tabs.reload(id);
+     if(live){pending.delete(id);}
+    }catch{/* Reconcile against a fresh tab list below. */}
+   }));
+   if(!current()){throw refused();}
+   if(pending.size&&(await api.tabs.query({})).some(tab=>pending.has(tab.id)&&(!tab.url||targeted(tab)))){throw refused();}
+  }
+  try{
+   await Promise.race([reload(),new Promise((_,reject)=>{timer=setTimeout(()=>reject(refused()),4000);})]);
+  }finally{
+   live=false;clearTimeout(timer);
   }
  }
  async function install(previous,unique){
@@ -401,16 +431,19 @@ export function startSafariBackground(api){
     const {rules,routes}=safariNetworkRules(api,snapshot.policy,domains);
     rules.push(...closedRules(domains));
     const passive=passiveDomains(snapshot,pages);
-    const {key,reload}=await armPages(new Set([...pages,...passive]));
+    const mode=siteKey(pages);
+    const {key,reload,ids}=await armPages(new Set([...pages,...passive]),mode);
     for(const host of pages){if(!controlledPages.has(host)){reload.add(host);}}
     for(const host of controlledPages){if(passive.has(host)){reload.add(host);}}
-    const receipt=await replace(rules,{snapshot});await cache.requireCurrent(snapshot);
+    const receipt=await replace(rules,{snapshot});
+    await reloadPages(reload,key,mode,ids,receipt,snapshot);
+    retry=null;
+    await cache.requireCurrent(snapshot);
     if(dnrTicket!==receipt){throw refused();}
     knownDomains=candidateDomains;publishedRoutes=routes;published=snapshot;armDeadline(snapshot);
     platformRules=rules.filter(keptWhenSealed);
     void applyTabs(platformRules.length?snapshot.policy.config.blocked_platforms:null).catch(()=>{});
     controlledPages=pages;armed=key;
-    void reloadPages(reload).catch(()=>{if(armed===key){armed=null;}});
     status(snapshot);observeLater();return snapshot;
    }catch{
     // A late refusal can follow a confirmed local seal. Do not report

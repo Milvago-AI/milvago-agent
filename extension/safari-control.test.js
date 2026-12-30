@@ -14,7 +14,7 @@ function policy({page=true,model=false}={}){
   model_access:model?[{platform_id:'chatgpt',channel:'browser',mode:'denylist',models:['synthetic']}]:[],
   dlp_control:{enabled:true,journal:true,fingerprint:A},browser_control:{schema:1,tool:'safari',request_custody:false,content_services:[0],dlp_services:[0],dlp_inspection_services:[0],target_flags:[[0,'3']],...(page?{page_control:true}:{})}}};
 }
-async function background(initial=policy(),inspect=text=>({ok:true,action:'observe',text,labels:[]})){
+async function background(initial=policy(),inspect=text=>({ok:true,action:'observe',text,labels:[]}),tabs={}){
  const calls=[],registered=[],reloaded=[],told=[];let rules=[],session={},failGuard=false;
  const none={addListener(){}};
  const api={runtime:{id:'synthetic-extension',getURL:path=>'safari-web-extension://synthetic-extension/'+path.replace(/^\//,''),getManifest:()=>({version:'0.7.44',content_scripts:[]}),onMessage:none,
@@ -31,7 +31,7 @@ async function background(initial=policy(),inspect=text=>({ok:true,action:'obser
   }},
   storage:{local:{async get(){return {};},async set(){}},session:{async setAccessLevel(){},async get(){return structuredClone(session);},async set(value){Object.assign(session,structuredClone(value));}}},
   webNavigation:{async getFrame(){return {documentId:D,url:sender().url};},onCommitted:none},
-  tabs:{onRemoved:none,async query(){return [{id:7,url:sender().url},{id:8,url:'https://unrelated.example.invalid/'}];},async reload(id){reloaded.push(id);},async sendMessage(id,message){told.push(message);}},
+  tabs:{onRemoved:none,async query(){return [{id:7,url:sender().url},{id:8,url:'https://unrelated.example.invalid/'}];},async get(id){return {id,url:sender().url};},async reload(id){reloaded.push(id);},async sendMessage(id,message){told.push(message);},...tabs},
   alarms:{onAlarm:none,create(){}},webRequest:{onBeforeRequest:none,onHeadersReceived:none,onErrorOccurred:none},
   scripting:{async getRegisteredContentScripts(){return [];},async unregisterContentScripts(){},async executeScript(){},async registerContentScripts(rows){if(failGuard){throw Error('world unavailable');}registered.push(...rows);}},
   declarativeNetRequest:{async getDynamicRules(){return structuredClone(rules);},async updateDynamicRules(update){rules=rules.filter(rule=>!update.removeRuleIds.includes(rule.id));rules.push(...structuredClone(update.addRules));}},
@@ -88,6 +88,97 @@ test('an observing Safari tab checks the Agent before sending across a policy tr
  assert.equal((await page.controller.handle(request,sender())).ok,false);
  assert.equal((await page.controller.handle({...request,binding:off.binding},sender())).allow,true);
  assert.ok(!page.calls.some(call=>call.op==='safari_inspect'||call.op==='safari_submit'));
+});
+function openTabs(){
+ const urls=new Map([[7,sender().url],[8,'https://unrelated.example.invalid/'],[9,sender().url]]);
+ const attempts=[];
+ return {urls,attempts,tabs:{
+  async query(){return [...urls].map(([id,url])=>({id,url}));},
+  async get(id){if(!urls.has(id)){throw Error('closed');}return {id,url:urls.get(id)};},
+  async reload(id){attempts.push(id);},
+ }};
+}
+test('closing a Safari tab during reload does not strand another open document',async()=>{
+ const {tabs,urls,attempts}=openTabs();
+ tabs.reload=async id=>{attempts.push(id);if(id===7){urls.delete(id);throw Error('closed');}};
+ const page=await background(policy(),undefined,tabs);
+ assert.deepEqual(attempts,[7,9]);
+ assert.equal(page.bound.page_control,true);
+ await page.controller.refresh();await settle();
+ assert.deepEqual(attempts,[7,9]);
+});
+test('Safari does not reload a tab that has left the controlled site',async()=>{
+ const {tabs,urls,attempts}=openTabs(),get=tabs.get;
+ tabs.get=async id=>{if(id===7){urls.set(id,urls.get(8));}return get(id);};
+ const page=await background(policy(),undefined,tabs);
+ assert.deepEqual(attempts,[9]);
+ assert.equal(page.bound.page_control,true);
+});
+test('Safari holds publication on a persistent reload failure and retries only the affected tab',async()=>{
+ const {tabs,attempts}=openTabs();
+ let unavailable=true;
+ tabs.reload=async id=>{attempts.push(id);if(id===7&&unavailable){throw Error('unavailable');}};
+ const page=await background(policy(),undefined,tabs);
+ assert.equal(await page.controller.ready,false);
+ assert.equal(page.bound.ok,false);
+ assert.equal(closed(page.rules(),'chatgpt.com'),true);
+ assert.equal(attempts.filter(id=>id===9).length,1);
+ unavailable=false;
+ await page.controller.refresh();
+ assert.equal((await page.controller.handle({type:'safari-policy'},sender())).page_control,true);
+ assert.equal(attempts.at(-1),7);
+ assert.equal(attempts.filter(id=>id===9).length,1);
+ assert.equal(closed(page.rules(),'chatgpt.com'),false);
+});
+test('a failed mode change cannot skip the other tab when Safari rolls back',async()=>{
+ const {tabs,attempts}=openTabs(),active=observingPolicy();
+ let pending=false;
+ const get=tabs.get;
+ tabs.get=async id=>({...await get(id),...(pending&&id===7?{pendingUrl:'https://unrelated.example.invalid/'}:{})});
+ const page=await background(active,undefined,tabs);
+ pending=true;
+ Object.assign(active,policy(),{revision:2});
+ await assert.rejects(page.controller.refresh());
+ assert.deepEqual(attempts,[7,9,9]);
+ assert.equal(closed(page.rules(),'chatgpt.com'),true);
+ pending=false;
+ Object.assign(active,observingPolicy(),{revision:3});
+ await page.controller.refresh();
+ assert.deepEqual(attempts,[7,9,9,7,9]);
+ assert.equal((await page.controller.handle({type:'safari-policy'},sender())).page_control,undefined);
+});
+test('a late tab lookup cannot reload after Safari has sealed the sites',async()=>{
+ const {tabs,attempts}=openTabs(),active=observingPolicy();
+ const get=tabs.get;
+ let release,stall=false;
+ tabs.get=id=>stall&&id===7?new Promise(resolve=>{release=()=>resolve(get(id));}):get(id);
+ const page=await background(active,undefined,tabs);
+ stall=true;
+ Object.assign(active,policy(),{revision:2});
+ await assert.rejects(page.controller.refresh());
+ assert.equal(closed(page.rules(),'chatgpt.com'),true);
+ assert.deepEqual(attempts,[7,9,9]);
+ stall=false;
+ await page.controller.refresh();
+ release();await settle();
+ assert.deepEqual(attempts,[7,9,9,7]);
+});
+test('a confirmed Safari review cannot be spent under a new revision in either tab',async()=>{
+ const {tabs,attempts}=openTabs(),active=policy();
+ const page=await background(active,()=>({ok:true,action:'review',text:'[EMAIL]',labels:['email'],confirmation:true,dlp_receipt:RECEIPT,reason:'Synthetic'}),tabs);
+ const review=await page.ask({type:'inspect',text:'a@example.invalid',upload:false});
+ assert.equal((await page.ask({type:'dlp-confirmed',receipt:review.dlp_receipt})).applied,true);
+ active.revision++;
+ await page.controller.refresh();
+ assert.deepEqual(attempts,[7,9]);
+ for(const id of [9,7]){
+  const from={...sender(),tab:{id}},next=await page.controller.handle({type:'safari-policy'},from);
+  assert.equal(next.page_control,true);
+  assert.notEqual(next.binding,page.bound.binding);
+  const message={type:'submit',text:review.text,approval_id:RECEIPT,upload:false,event:{kind:'prompt',action:'observed',characters:review.text.length,labels:[],url:from.url}};
+  assert.equal((await page.controller.handle({type:'safari-control',binding:next.binding,message},from)).ok,false);
+ }
+ assert.equal(page.calls.some(request=>request.op==='safari_submit'),false);
 });
 test('a passive gate refuses changed controls even with the same revision',async()=>{
  const active=observingPolicy(),page=await background(active);
