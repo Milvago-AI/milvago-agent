@@ -432,6 +432,17 @@ where
     before.into_iter().filter(|id| !remaining.contains(id)).collect()
 }
 
+#[derive(Debug)]
+pub(crate) struct RetryDeferred;
+
+impl std::fmt::Display for RetryDeferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("synchronization deferred after failed network attempt")
+    }
+}
+
+impl std::error::Error for RetryDeferred {}
+
 /// The state one network attempt works on, with the attempt already recorded; `None` when
 /// the previous one is recent enough. The store closes here: HTTP runs without its lock.
 fn reserve_attempt(home: &std::path::Path, policy: bool, legacy: bool, cooldown: time::Duration) -> Result<Option<State>> {
@@ -442,7 +453,7 @@ fn reserve_attempt(home: &std::path::Path, policy: bool, legacy: bool, cooldown:
     // A date ahead of the clock (a clock that jumped forward and back) is no reason to wait.
     if last.is_some_and(|last| last <= now && now - last < cooldown) {
         if policy && !state.shadow_online {
-            return Err("synchronization deferred after failed network attempt".into());
+            return Err(RetryDeferred.into());
         }
         if policy && !legacy { cached(&state)?; }
         if policy && legacy { crate::cached_policy(&state)?; }

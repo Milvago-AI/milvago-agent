@@ -24,6 +24,8 @@ pub use server_root::rotate_server_root;
 pub(crate) use server_root::ServerRootChange;
 #[path = "machine_identity.rs"]
 mod machine;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use machine::KeychainFailure;
 #[path = "certificate_recovery.rs"]
 mod recovery;
 #[cfg(all(feature = "portable-proxy", any(target_os = "macos", all(test, unix))))]

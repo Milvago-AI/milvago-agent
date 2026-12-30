@@ -37,6 +37,46 @@ fn with_keychain_ui_disabled<T>(read: impl FnOnce() -> Result<T>) -> Result<T> {
 #[cfg(target_os = "macos")]
 const SYSTEM_KEYCHAIN: &str = "/Library/Keychains/System.keychain";
 
+// Keep the classification from the failing call. A probe in another process
+// or even a subsequent status check can observe a different keychain state.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum KeychainFailure {
+    StatusCheck,
+    Locked,
+    Unreadable,
+    ReadOnly,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl std::fmt::Display for KeychainFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("device keychain unavailable")
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl std::error::Error for KeychainFailure {}
+
+#[cfg(any(target_os = "macos", test))]
+fn require_keychain_status(result: i32, status: u32, required: u32) -> Result<()> {
+    const UNLOCKED: u32 = 1;
+    const READABLE: u32 = 2;
+    if result == 0 && status & required == required {
+        return Ok(());
+    }
+    let failure = if result != 0 {
+        KeychainFailure::StatusCheck
+    } else if status & UNLOCKED == 0 {
+        KeychainFailure::Locked
+    } else if status & READABLE == 0 {
+        KeychainFailure::Unreadable
+    } else {
+        KeychainFailure::ReadOnly
+    };
+    Err(failure.into())
+}
+
 #[cfg(target_os = "macos")]
 fn read_device_key(path: &std::path::Path) -> Result<Zeroizing<Vec<u8>>> {
     access_device_key(path, None)
@@ -63,10 +103,7 @@ fn access_device_key(
             // SAFETY: the live keychain owns a non-null reference and status
             // is a writable SecKeychainStatus (UInt32) until this call returns.
             let result = unsafe { SecKeychainGetStatus(keychain.as_CFTypeRef(), &mut status) };
-            if result != 0 || status & required != required {
-                return Err("device keychain unavailable".into());
-            }
-            Ok(())
+            require_keychain_status(result, status, required)
         };
         // A lookup can implicitly request an unlock. Refuse locked stores
         // before asking for the item, with UI disabled during both operations.
@@ -107,6 +144,33 @@ fn access_device_key(
 fn machine_key() -> Result<Zeroizing<Vec<u8>>> {
     // All ordinary reads and recovery operations are strictly read-only.
     read_device_key(std::path::Path::new(SYSTEM_KEYCHAIN))
+}
+
+#[test]
+fn keychain_status_requires_access_before_lookup() {
+    for creating in [false, true] {
+        for flags in 0..8 {
+            for extra in [0, !7u32] {
+                for code in [0, -123456, i32::MIN, i32::MAX] {
+                    let required = if creating { 7 } else { 3 };
+                    let result = require_keychain_status(code, flags | extra, required);
+                    assert_eq!(result.is_ok(), code == 0 && flags & required == required);
+                    if let Err(error) = result {
+                        assert_eq!(error.to_string(), "device keychain unavailable");
+                        let reason = crate::watch::cause(&*error);
+                        let expected = match (code, flags) {
+                            (0, 0 | 2 | 4 | 6) => "locked",
+                            (0, 1 | 5) => "read permission missing",
+                            (0, 3) => "write permission missing",
+                            (0, _) => unreachable!(),
+                            _ => "status check failed",
+                        };
+                        assert_eq!(reason, format!("device_keychain_unavailable: {expected}"));
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(all(target_os = "macos", any(test, feature = "portable-proxy")))]

@@ -58,6 +58,19 @@ fn transport(chain: &str) -> &'static str {
 /// A coarse explanation of a failed pass, with the remedy when there is one.
 /// Transport detail, URLs and credentials never reach the console.
 pub fn cause(error: &(dyn std::error::Error + Send + Sync + 'static)) -> &'static str {
+    if error.is::<shadow::RetryDeferred>() {
+        return "waiting to retry the previous synchronization attempt";
+    }
+    #[cfg(all(feature = "hybrid-channel", any(target_os = "macos", test)))]
+    if let Some(failure) = error.downcast_ref::<crate::hybrid::KeychainFailure>() {
+        use crate::hybrid::KeychainFailure;
+        return match failure {
+            KeychainFailure::StatusCheck => "device_keychain_unavailable: status check failed",
+            KeychainFailure::Locked => "device_keychain_unavailable: locked",
+            KeychainFailure::Unreadable => "device_keychain_unavailable: read permission missing",
+            KeychainFailure::ReadOnly => "device_keychain_unavailable: write permission missing",
+        };
+    }
     const UNAUTHORIZED: &str =
         "this device is no longer authorized; ask your administrator to approve it";
     if let Some(http) = error.downcast_ref::<reqwest::Error>() {
@@ -135,6 +148,11 @@ pub fn observe(home: &Path, previous: Status, outcome: Result<()>) -> Status {
         .ok()
         .is_some_and(|state| shadow::cached(&state).is_ok());
     let health = if cached { Health::Deferred } else { Health::Blocked };
+    // A skipped attempt has no new cause. Recheck authorization first and
+    // never interpolate the public Status fields into a new log entry.
+    if error.is::<shadow::RetryDeferred>() && previous.health == health && previous.cause.is_some() {
+        return previous;
+    }
     let reason = cause(&*error);
     let current = Status { health, cause: Some(reason) };
     if current == previous {
@@ -243,6 +261,39 @@ mod tests {
             assert!(!reason.contains("certificate"), "{url}: {reason}");
             assert!(!reason.contains("authorized"), "{url}: {reason}");
         }
+    }
+
+    #[test]
+    fn retry_wait_preserves_cause_but_rechecks_cached_authorization() {
+        let _serial = crate::log::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("state");
+        std::fs::create_dir_all(&home).unwrap();
+        crate::config::invalidate();
+        crate::log::open(&home);
+        let state = crate::State {
+            shadow_online: false,
+            shadow_synced_at: Some(crate::Timestamp::now()),
+            ..Default::default()
+        };
+        Store::open(&home).unwrap().save(&state).unwrap();
+        let wait = || shadow::refresh_home(&home, time::Duration::minutes(1)).map(|_| ());
+        let first = observe(&home, Status::default(), Err(boxed("installation authorization refused")));
+        assert_eq!(first.health, Health::Blocked);
+        assert_eq!(observe(&home, first, wait()), first);
+        assert_ne!(cause(&*boxed(&shadow::RetryDeferred.to_string())), cause(&shadow::RetryDeferred));
+        let path = crate::log::directory(&home).join("agent.log");
+        assert_eq!(std::fs::read_to_string(&path).unwrap().matches("synchronization failed").count(), 1);
+
+        // A cooldown cannot prolong authorization or turn caller-supplied text into a log line.
+        let prior = Status { health: Health::Deferred, cause: Some("synthetic-secret") };
+        let expired = observe(&home, prior, wait());
+        assert_eq!(expired.health, Health::Blocked);
+        assert_eq!(expired.cause, Some("waiting to retry the previous synchronization attempt"));
+        assert_eq!(observe(&home, Status::default(), wait()), expired);
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(!written.contains("synthetic-secret"));
+        assert_eq!(observe(&home, expired, Ok(())), Status::default());
     }
 
     #[test]
