@@ -13,10 +13,24 @@ static int fake_sysctl(int *mib,unsigned count,void *output,size_t *bytes,void *
     if(mode==3){*bytes=1;return 0;}
     struct kinfo_proc *rows=output;rows[0].kp_proc.p_pid=0;rows[1].kp_proc.p_pid=42;*bytes=2*sizeof(*rows);return 0;
 }
+static int fake_task_info(uint32_t name,int flavor,task_info_t out,mach_msg_type_number_t *count){
+    assert(name==77&&flavor==MACH_TASK_BASIC_INFO&&*count==MACH_TASK_BASIC_INFO_COUNT);
+    if(mode==37)return 1;
+    if(mode==38)(*count)--;
+    if(mode==39)out->suspend_count=1;
+    if(mode==40)out->suspend_count=-1;
+    return KERN_SUCCESS;
+}
 static int fake_pidinfo(int pid,int flavor,uint64_t argument,void *output,int size){
     (void)argument;assert(pid==42);
     if(flavor==PROC_PIDTBSDINFO){
         struct proc_bsdinfo *p=output;assert(size==(int)sizeof(*p));bsd_calls++;p->pbi_pid=42;p->pbi_start_tvsec=100;p->pbi_start_tvusec=7;p->pbi_uid=p->pbi_ruid=p->pbi_svuid=501;
+        p->pbi_status=SRUN;
+        if(mode==30||(mode==31&&bsd_calls==2))p->pbi_status=SSLEEP;
+        if(mode==32||(mode==33&&bsd_calls==2))p->pbi_status=SSTOP;
+        if(mode==34)p->pbi_status=SIDL;
+        if(mode==35)p->pbi_status=99;
+        if(mode==36&&bsd_calls==2)p->pbi_flags=PROC_FLAG_PA_SUSP;
         if(mode==4&&bsd_calls==2)p->pbi_start_tvusec++;
         if(mode==5&&bsd_calls==2)p->pbi_uid++;
         if(mode==6)return size-1;
@@ -53,6 +67,11 @@ int main(void){
     for(int m=1;m<=3;m++){mode=m;count=99;assert(mlv_host_pids(values,8,&count)!=(int)1&&count==0&&values[0]==0);}
     reset();assert(mlv_host_process(42,&process)==1&&process.identity[1]==501&&process.seconds==100);
     for(int m=4;m<=9;m++){reset();mode=m;memset(&process,1,sizeof(process));assert(mlv_host_process(42,&process)==0&&process.seconds==0);}
+    reset();assert(mlv_host_update_unsuspended(42,77)==1&&bsd_calls==2);
+    assert(!mlv_host_update_unsuspended(0,77)&&!mlv_host_update_unsuspended(42,0)&&!mlv_host_update_unsuspended(42,UINT32_MAX));
+    for(int m=4;m<=8;m++){reset();mode=m;assert(!mlv_host_update_unsuspended(42,77));}
+    for(int m=30;m<=40;m++){reset();mode=m;assert(mlv_host_update_unsuspended(42,77)==(m<=31));}
+    reset();mode=32;assert(mlv_host_process(42,&process)==1&&!mlv_host_update_unsuspended(42,77));
     reset();assert(mlv_host_fds(42,values,8,&count)==1&&count==1&&values[0]==8);
     for(int m=10;m<=12;m++){mode=m;assert(mlv_host_fds(42,values,8,&count)!=1&&count==0);}
     mode=13;errno=EPERM;assert(mlv_host_fds(42,values,8,&count)==1&&count==0);

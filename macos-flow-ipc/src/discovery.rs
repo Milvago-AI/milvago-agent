@@ -13,6 +13,7 @@ mod native{
     unsafe extern "C"{
         fn mlv_host_pids(output:*mut i32,capacity:u32,count:*mut u32)->i32;
         fn mlv_host_process(pid:i32,output:*mut RawProcess)->i32;
+        fn mlv_host_update_unsuspended(pid: i32, task_name: u32) -> i32;
         fn mlv_host_fds(pid:i32,output:*mut i32,capacity:u32,count:*mut u32)->i32;
         fn mlv_host_socket(pid:i32,fd:i32,output:*mut Socket)->i32;
     }
@@ -28,6 +29,11 @@ mod native{
         let size=output.path.iter().position(|b|*b==0).ok_or(ReadError::Unavailable)?;
         Ok(Process{seconds:output.seconds,microseconds:output.microseconds,identity:output.identity,path:output.path[..size].to_vec()})
     }
+    /// Veto only. The caller must retain and authenticate the task name for this
+    /// PID across the observation. Success does not establish UI responsiveness.
+    pub fn update_unsuspended(pid: i32, task_name: u32) -> bool {
+        unsafe { mlv_host_update_unsuspended(pid, task_name) == 1 }
+    }
     pub fn fds(pid:i32)->Result<Vec<i32>,ReadError>{
         let mut output=vec![0;4097];let mut count=0;
         let status=unsafe{mlv_host_fds(pid,output.as_mut_ptr(),output.len()as u32,&mut count)};
@@ -39,7 +45,7 @@ mod native{
     }
 }
 #[cfg(target_os="macos")]
-pub use native::{pids,process,fds,socket};
+pub use native::{pids,process,fds,socket,update_unsuspended};
 #[cfg(not(target_os="macos"))]
 pub fn pids()->Result<Vec<i32>,ReadError>{Err(ReadError::Unavailable)}
 #[cfg(not(target_os="macos"))]

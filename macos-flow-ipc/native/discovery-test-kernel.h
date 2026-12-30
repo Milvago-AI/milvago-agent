@@ -8,7 +8,20 @@
 #define CTL_KERN 1
 #define KERN_PROC 14
 #define KERN_PROC_ALL 0
+#define SIDL 1
+#define SRUN 2
+#define SSLEEP 3
+#define SSTOP 4
 #define SZOMB 5
+#define PROC_FLAG_PA_SUSP 0x1000
+#define MACH_TASK_BASIC_INFO 20
+#define MACH_TASK_BASIC_INFO_COUNT 1
+#define KERN_SUCCESS 0
+typedef struct { int32_t suspend_count; } mach_task_basic_info_data_t;
+typedef uint32_t mach_msg_type_number_t;
+typedef mach_task_basic_info_data_t *task_info_t;
+static int fake_task_info(uint32_t,int,task_info_t,mach_msg_type_number_t *);
+#define task_info fake_task_info
 #define PROC_FLAG_INEXIT 4
 #define PROC_PIDTBSDINFO 3
 #define PROC_PIDLISTFDS 1

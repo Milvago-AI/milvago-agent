@@ -11,6 +11,7 @@
 #include <sys/sysctl.h>
 #include <sys/proc.h>
 #include <libproc.h>
+#include <mach/mach.h>
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -53,6 +54,20 @@ static int same(const struct proc_bsdinfo *a,const struct proc_bsdinfo *b){
     return a->pbi_pid==b->pbi_pid&&a->pbi_start_tvsec==b->pbi_start_tvsec&&a->pbi_start_tvusec==b->pbi_start_tvusec
         &&a->pbi_uid==b->pbi_uid&&a->pbi_ruid==b->pbi_ruid&&a->pbi_svuid==b->pbi_svuid
         &&a->pbi_gid==b->pbi_gid&&a->pbi_rgid==b->pbi_rgid&&a->pbi_svgid==b->pbi_svgid;
+}
+/* An idle GUI may be sleeping normally. A stopped GUI cannot take part in
+ * retirement. Keep this veto separate from general inventory observations. */
+static int update_state(const struct proc_bsdinfo *p){
+    return (p->pbi_status==SRUN||p->pbi_status==SSLEEP)&&!(p->pbi_flags&PROC_FLAG_PA_SUSP);
+}
+int mlv_host_update_unsuspended(int32_t pid,uint32_t task_name){
+    struct proc_bsdinfo first,last;
+    if(!task_name||task_name==UINT32_MAX||!bsd(pid,&first)||!update_state(&first))return 0;
+    mach_task_basic_info_data_t info={0};
+    mach_msg_type_number_t count=MACH_TASK_BASIC_INFO_COUNT;
+    if(task_info(task_name,MACH_TASK_BASIC_INFO,(task_info_t)&info,&count)!=KERN_SUCCESS
+        ||count!=MACH_TASK_BASIC_INFO_COUNT||info.suspend_count!=0)return 0;
+    return bsd(pid,&last)&&same(&first,&last)&&update_state(&last);
 }
 int mlv_host_process(int32_t pid,struct mlv_host_process *output){
     if(!output)return 0;

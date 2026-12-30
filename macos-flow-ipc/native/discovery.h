@@ -18,6 +18,7 @@ struct mlv_host_socket {
 /* 1 = exact result, 2 = saturated, 3 = not a TCP listener, 0 = unavailable. */
 int mlv_host_pids(int32_t *, uint32_t, uint32_t *);
 int mlv_host_process(int32_t, struct mlv_host_process *);
+int mlv_host_update_unsuspended(int32_t pid, uint32_t task_name);
 int mlv_host_fds(int32_t, int32_t *, uint32_t, uint32_t *);
 int mlv_host_socket(int32_t, int32_t, struct mlv_host_socket *);
 #endif

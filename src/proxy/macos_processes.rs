@@ -38,10 +38,28 @@ impl TaskName{
         local(fresh(deadline))?;Ok(values)
     }
     fn check(&self,deadline:Instant)->crate::Result<()>{if self.read(deadline)?!=self.audit{return Err(denied());}Ok(())}
+    fn check_update_participant(&self, deadline: Instant) -> crate::Result<()> {
+        self.check(deadline)?;
+        let name = self.port.ok_or_else(denied)?;
+        if !milvago_macos_flow_ipc::discovery::update_unsuspended(self.pid as i32, name) {
+            return Err(denied());
+        }
+        self.check(deadline)
+    }
     fn close(mut self)->crate::Result<()>{
         if let Some(port)=self.port.take(){if unsafe{mach_port_deallocate(task(),port)}!=0{return Err(denied());}}Ok(())
     }
 }
+#[cfg(test)]
+#[test]
+fn update_participant_checks_own_retained_task_and_deadline() {
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    let own = TaskName::open(std::process::id(), deadline).unwrap();
+    own.check_update_participant(deadline).unwrap();
+    assert!(own.check_update_participant(Instant::now()).is_err());
+    own.close().unwrap();
+}
+
 impl Drop for TaskName{fn drop(&mut self){if let Some(port)=self.port.take(){unsafe{mach_port_deallocate(task(),port);}}}}
 // Observation only. Callers supply their WNOWAIT-owned child, the exact
 // parent/self, or an inspected socket peer, never a request PID.
@@ -196,6 +214,7 @@ pub(in crate::proxy) fn update_apps(
         guard()?;
         let task = TaskName::open(pid.try_into().map_err(|_| denied())?, deadline)?;
         let result = (|| -> crate::Result<()> {
+            task.check_update_participant(deadline)?;
             let peer = local(inspect_lifecycle_app(task.audit, &policy, deadline))?;
             let uid = peer.uid();
             if first.identity[..4] != [task.pid, uid, uid, uid]
@@ -209,7 +228,7 @@ pub(in crate::proxy) fn update_apps(
                 || after.uid() != uid || after.process_digest() != peer.process_digest() {
                 return Err(denied());
             }
-            task.check(deadline)?;
+            task.check_update_participant(deadline)?;
             apps.push((uid, guid));
             Ok(())
         })();
