@@ -2,7 +2,25 @@
     use milvago_browser_agent::installed_input::RootDocument;
     use std::path::{Path,PathBuf};
     const MAX_DOCUMENT:usize=65_536;use std::{fs,os::unix::fs::{MetadataExt,PermissionsExt,symlink}};
-    fn fixture()->(tempfile::TempDir,PathBuf){let root=tempfile::tempdir().unwrap();let p=root.path().join("document");fs::write(&p,b"first").unwrap();fs::set_permissions(&p,fs::Permissions::from_mode(0o600)).unwrap();(root,p)}
+    // RootDocument checks the metadata of every ancestor around each ACL read.
+    // Creating or dropping a sibling directory changes the shared TMPDIR.
+    struct Fixture {
+        root: tempfile::TempDir,
+        // Fields drop in declaration order. Keep the guard through cleanup.
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+    impl Fixture {
+        fn path(&self) -> &Path { self.root.path() }
+    }
+    fn fixture() -> (Fixture, PathBuf) {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("document");
+        fs::write(&path, b"first").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        (Fixture { root, _guard: guard }, path)
+    }
     fn administrator(path:&Path)->bool{fs::metadata(path).unwrap().uid()==0}
     #[test]fn installed_input_limits_paths_and_unprivileged_documents_are_refused(){
         let(_root,path)=fixture();
