@@ -174,6 +174,52 @@ impl<const N:usize> Inspector for Scope<N>{
     }
 }
 
+// A PID and path only select candidates. Preserve the task right through the
+// directory lookup and recheck the selected running code on the same audit
+// token. Return only account incarnations, never an authenticated IPC caller.
+pub(in crate::proxy) fn update_apps(
+    pins: &Pins, executable: &std::path::Path, deadline: Instant,
+    guard: &dyn Fn() -> crate::Result<()>,
+    owner: &dyn Fn(u32) -> crate::Result<uuid::Uuid>,
+) -> crate::Result<Vec<(u32, uuid::Uuid)>> {
+    use milvago_macos_flow_ipc::discovery::process;
+    use std::os::unix::ffi::OsStrExt;
+    guard()?;
+    pins.validate()?;
+    let policy = pins.app_policy()?;
+    let mut apps = Vec::new();
+    let pids = milvago_macos_flow_ipc::process_snapshot().map_err(|_| denied())?;
+    for pid in pids {
+        local(fresh(deadline))?;
+        let Ok(first) = process(pid) else { continue };
+        if first.path != executable.as_os_str().as_bytes() { continue; }
+        guard()?;
+        let task = TaskName::open(pid.try_into().map_err(|_| denied())?, deadline)?;
+        let result = (|| -> crate::Result<()> {
+            let peer = local(inspect_lifecycle_app(task.audit, &policy, deadline))?;
+            let uid = peer.uid();
+            if first.identity[..4] != [task.pid, uid, uid, uid]
+                || local(kernel_audit_real_uid(task.audit))? != uid { return Err(denied()); }
+            let guid = owner(uid)?;
+            guard()?;
+            let after = local(inspect_lifecycle_app(task.audit, &policy, deadline))?;
+            let last = process(pid).map_err(|_| denied())?;
+            if first.seconds != last.seconds || first.microseconds != last.microseconds
+                || first.identity != last.identity || first.path != last.path
+                || after.uid() != uid || after.process_digest() != peer.process_digest() {
+                return Err(denied());
+            }
+            task.check(deadline)?;
+            apps.push((uid, guid));
+            Ok(())
+        })();
+        result.and(task.close())?;
+    }
+    local(fresh(deadline))?;
+    guard()?;
+    Ok(apps)
+}
+
 pub(in crate::proxy) fn observe(pins:&Pins,peer:ConnectedPeer,uid:u32,deadline:Instant,check:&dyn Fn()->crate::Result<()>)->crate::Result<[u8;32]>{
     check()?;let scope=Scope::capture(pins,peer,deadline)?;
     let result=crate::proxy::process_inventory::observe(&scope,scope.exclusions(),uid,check);

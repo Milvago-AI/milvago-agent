@@ -24,6 +24,15 @@ impl coordinator_freeze::Manager for ParentRetirement<'_>{
     fn processes(&self,p:&lifecycle_wire::Pins,u:u32,d:Instant,c:&dyn Fn()->Result<()>)->Result<[u8;32]>{coordinator_freeze::Manager::processes(&self.freeze,p,u,d,c)}
 }
 impl release_retirement::Driver for ParentRetirement<'_>{
+    fn update_apps(&self, _: &Identity, pins: &lifecycle_wire::Pins, deadline: Instant) -> Result<Vec<(u32, uuid::Uuid)>> {
+        assert_eq!(pins, &self.pins);
+        assert!(Instant::now() < deadline);
+        assert!(self.retire.calls.borrow().is_empty());
+        assert!(!retire_marker(self.f).exists());
+        if self.fail.get() == 10 { self.live.set(false); }
+        if self.fail.get() == 11 { return Err(refused()); }
+        Ok(self.owners.iter().map(|&(uid, byte)| (uid, uuid::Uuid::from_bytes([byte; 16]))).collect())
+    }
     fn guard(&self)->Result<()>{if self.live.get(){Ok(())}else{Err(refused())}}
     fn poll(&self,relay:&retirement_relay::Retained<'_>,check:&dyn Fn()->Result<()>)->Result<bool>{
         use lifecycle_wire::Kind;check()?;let phase=self.polls.get();
@@ -57,6 +66,32 @@ fn parent_retirement_originals(f:&Fixture)->Vec<(std::path::PathBuf,u64,Vec<u8>)
         .into_iter().map(|p|{let inode=fs::metadata(&p).unwrap().ino();let bytes=fs::read(&p).unwrap();(p,inode,bytes)}).collect()
 }
 fn parent_retirement_unchanged(before:&[(std::path::PathBuf,u64,Vec<u8>)]){for(p,inode,bytes)in before{assert_eq!(fs::metadata(p).unwrap().ino(),*inode);assert_eq!(&fs::read(p).unwrap(),bytes);}}
+#[test]
+#[ignore = "isolated failed App preflight preserves the running installation and allows another admission"]
+fn macos_release_retirement_root_parent_preserves_services_on_app_preflight_failure() {
+    for failure in [0, 10, 11, 12] {
+        let (f, parts) = parent_retirement_fixture();
+        let mut driver = ParentRetirement::new(&f);
+        driver.fail.set(failure);
+        if failure == 0 { driver.owners.clear(); }
+        if failure == 12 {
+            coordinator_owner(&driver.inspector, 501, 6);
+            coordinator_activate_owner(&f, &driver.retire, &driver.inspector);
+        }
+        let before = parent_retirement_originals(&f);
+        let journal = fs::read(lifecycle_path(&f, false)).ok();
+        let held = parent_retirement_hold(&f, parts);
+        assert!(held.retire(launchd_directory(&f), &driver).is_err());
+        assert!(driver.retire.calls.borrow().is_empty());
+        assert_eq!((driver.polls.get(), driver.freeze.calls.get()), (0, 0));
+        assert!(!retire_marker(&f).exists());
+        assert!(!f.installation().join(files::retirement_relay::NAME).exists());
+        assert_eq!(fs::read(lifecycle_path(&f, false)).ok(), journal);
+        parent_retirement_unchanged(&before);
+        retained_retirement_locks(&f, false);
+        f.source().unwrap().finish().unwrap();
+    }
+}
 #[test]#[ignore="isolated actual retained old parent serves GUI retirement, closes relay, then freezes without replacing originals"]
 fn macos_release_retirement_root_parent_runs_complete_pre_mutation_phase(){
     use std::os::fd::AsRawFd;let(f,parts)=parent_retirement_fixture();let before=parent_retirement_originals(&f);let driver=ParentRetirement::new(&f);let source=f.source().unwrap();let descriptors=[source._enrollment_lock.as_raw_fd(),source._state_lock.as_raw_fd()];let held=retain_release(&f,source,parts,&mut|_,_,_,_,_,_,_|Ok(())).unwrap();

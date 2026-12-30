@@ -4,6 +4,7 @@ use crate::proxy::{lifecycle_service::Pins,service_launchd::Job};
 
 pub(super) trait Driver:retirement::Manager+coordinator_freeze::Manager{
     fn guard(&self)->Result<()>;
+    fn update_apps(&self, identity: &Identity, pins: &Pins, deadline: Instant) -> Result<Vec<(u32, uuid::Uuid)>>;
     fn poll(&self,relay:&retirement_relay::Retained<'_>,check:&dyn Fn()->Result<()>)->Result<bool>;
     fn providers_absent(&self,pins:&Pins,budget:BootstrapBudget,check:&dyn Fn()->Result<()>)->Result<()>;
 }
@@ -46,6 +47,19 @@ pub(super) fn perform(identity:&Identity,global:&RootDirectory,budget:BootstrapB
     if coordinator_freeze::Manager::boot_session(&manager)?!=boot{return Err(refused());}
     let peers=identity.runtime_binding.lifecycle_peers()?;let context=network_lifecycle::Context::capture(identity)?;
     let pins=network_coordinator::pins(&peers,context)?;
+    // Do not withdraw either service if there is nobody to answer the relay.
+    // This snapshot cannot authorize retirement or stand in for its observation.
+    let journal = files::network_lifecycle::capture(&identity.installation, &identity._enrollment_lock, context, &pure)?;
+    let preflight = (|| -> Result<()> {
+        journal.check(&identity.installation, &identity._enrollment_lock, context)?;
+        check()?;
+        let apps = driver.update_apps(identity, &pins, budget.deadline)?;
+        check()?;
+        journal.state().require_update_apps(context, &apps)?;
+        journal.check(&identity.installation, &identity._enrollment_lock, context)
+    })();
+    preflight.and(journal.close())?;
+    check()?;
     let observe=||coordinator_freeze::Manager::observe(&manager,identity.account.uid);
     retirement::perform_retained(identity,global,budget,observe,&manager)?;check()?;
     provider_retirement::perform_retained(identity,global,budget,observe,&manager)?;check()?;
@@ -115,6 +129,12 @@ impl coordinator_freeze::Manager for Native<'_>{
 }
 #[cfg(target_os="macos")]
 impl Driver for Native<'_>{
+    fn update_apps(&self, identity: &Identity, pins: &Pins, deadline: Instant) -> Result<Vec<(u32, uuid::Uuid)>> {
+        let app = identity.runtime_binding.installed_application()?;
+        let executable = app.path().join("Contents/MacOS/milvago-safari-app");
+        crate::proxy::macos::processes::update_apps(pins, &executable, deadline,
+            &|| self.guard(), &|uid| local_account::lifecycle_owner(uid, deadline))
+    }
     fn guard(&self)->Result<()>{self.pure()?;(self.external)()?;self.successor.check_owned_child()?;self.pure()}
     fn poll(&self,relay:&retirement_relay::Retained<'_>,check:&dyn Fn()->Result<()>)->Result<bool>{relay.poll(self,&||{self.guard()?;check()})}
     fn providers_absent(&self,pins:&Pins,budget:BootstrapBudget,check:&dyn Fn()->Result<()>)->Result<()>{

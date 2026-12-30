@@ -218,6 +218,20 @@ impl State {
     pub(super) fn retiring(&self) -> bool { matches!(self.mode,Mode::Retiring|Mode::Sealed) }
     pub(super) fn sealed(&self) -> bool { self.mode==Mode::Sealed }
     pub(super) fn pending(&self) -> bool { self.request.as_ref().is_some_and(|r| r.phase == Phase::Pending) }
+    // A preflight veto only. Even an installation with no known activations
+    // still needs one App to report the actual local network configuration.
+    pub(super) fn require_update_apps(&self, context: Context, apps: &[(u32, uuid::Uuid)]) -> Result<()> {
+        self.validate(context)?;
+        let owners = self.owners.as_ref().ok_or_else(denied)?;
+        if self.retiring() || self.pending() || owners.untracked_history
+            || apps.is_empty() || apps.len() > OWNERS_LIMIT
+            || apps.iter().any(|&(uid, guid)| !(Owner { uid, guid }).valid())
+            || owners.known.iter().any(|owner| !apps.contains(&(owner.uid, owner.guid)))
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
     pub(super) fn require_retirement_settled(&self,context:Context,boot:uuid::Uuid)->Result<()>{
         self.validate(context)?;
         if !nonce(boot)||!self.retiring()||!self.request.as_ref().is_some_and(|r|r.operation==Operation::Retirement&&matches!(r.phase,Phase::Settled|Phase::Observed)&&r.boot==boot){return Err(denied());}

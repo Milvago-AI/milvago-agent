@@ -4,6 +4,37 @@ fn boot()->uuid::Uuid{uuid::Uuid::from_bytes([8;16])}
 fn caller(uid:u32,incarnation:u8)->Caller{Caller::fixture_owner([incarnation as u32;8],[incarnation;32],uid,uuid::Uuid::from_bytes([incarnation;16]))}
 fn activate(state:&State,who:Caller)->State{let t=uuid::Uuid::new_v4();state.grant(context(),Operation::Activation,who,t,boot()).unwrap().settle(context(),who,t,boot()).unwrap()}
 fn observed(state:&State,who:Caller)->State{let t=uuid::Uuid::new_v4();state.grant(context(),Operation::Retirement,who,t,boot()).unwrap().observe_retirement(context(),who,t,boot()).unwrap()}
+#[test]
+fn proxy_network_owners_update_needs_an_app_even_without_activation() {
+    let active = State::initial(context()).unwrap();
+    let app = (501, uuid::Uuid::from_bytes([9; 16]));
+    assert!(active.require_update_apps(context(), &[]).is_err());
+    assert!(active.require_update_apps(context(), &[(501, uuid::Uuid::nil())]).is_err());
+    assert!(active.require_update_apps(context(), &[(u32::MAX, app.1)]).is_err());
+    assert!(active.require_update_apps(context(), &[app; OWNERS_LIMIT + 1]).is_err());
+    assert!(active.require_update_apps(Context::fixture([1; 32]), &[app]).is_err());
+    active.require_update_apps(context(), &[app]).unwrap();
+    assert!(active.require_retirement_observed(context(), boot()).is_err());
+}
+
+#[test]
+fn proxy_network_owners_update_needs_each_incarnation_and_settled_history() {
+    let a = (501, uuid::Uuid::from_bytes([9; 16]));
+    let b = (502, uuid::Uuid::from_bytes([10; 16]));
+    let initial = State::initial(context()).unwrap();
+    let pending = initial.grant(context(), Operation::Activation, caller(501, 9), uuid::Uuid::new_v4(), boot()).unwrap();
+    assert!(pending.require_update_apps(context(), &[a]).is_err());
+    let active = activate(&activate(&initial, caller(501, 9)), caller(502, 10));
+    for apps in [vec![a], vec![a, a], vec![a, (502, a.1)], vec![a, (503, b.1)]] {
+        assert!(active.require_update_apps(context(), &apps).is_err());
+    }
+    active.require_update_apps(context(), &[b, a]).unwrap();
+    assert!(active.fence(context()).unwrap().require_update_apps(context(), &[a, b]).is_err());
+    let mut unknown = active;
+    unknown.owners.as_mut().unwrap().untracked_history = true;
+    assert!(unknown.require_update_apps(context(), &[a, b]).is_err());
+}
+
 #[test]fn proxy_network_owners_activation_is_recorded_before_any_settlement(){
     let who=caller(501,9);let ticket=uuid::Uuid::new_v4();let old=State::initial(context()).unwrap();
     let granted=old.grant(context(),Operation::Activation,who,ticket,boot()).unwrap();
