@@ -337,7 +337,7 @@ impl RootFlowWindow{
     }
     pub(in crate::proxy) fn decide(&self,metadata:&crate::proxy::flow_protocol::Metadata,tcp:bool)->Result<bool,Error>{
         if self.started.swap(true,std::sync::atomic::Ordering::AcqRel){self.cancel();return Err(Error::Closed);}
-        let channel=RootChannel::connect(&self.request)?;
+        let channel=RootChannel::connect(&self.request).map_err(|(_,error)|error)?;
         if !tcp{return channel.block_flow(metadata).map(|()|false);}
         match channel.open_tcp(metadata,self.reply_active.clone())?{
             Some(carrier)=>{self.remaining()?;self.carrier.set(carrier).map_err(|_|Error::Closed)?;self.remaining()?;Ok(true)},
@@ -428,26 +428,39 @@ pub(in crate::proxy) struct RootChannel{
     stream:UnixStream,upstream:UnixStream,audit:[u32;8],token:ControlToken,window:RootWindow,
     _slot:crate::proxy::transport::SessionSlot,
 }
+// Keep the failed step local to this attempt. Concurrent application flows
+// must never overwrite the routing query's diagnostic.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(in crate::proxy) enum ConnectStep { Window, Pins, Capacity, Lookup, Hello, Identity, Reply, Sockets }
 impl RootChannel{
-    pub(in crate::proxy) fn connect(window:&RootWindow)->Result<Self,Error>{
-        let deadline=window.deadline;let source=window.source;window.remaining()?;
+    pub(in crate::proxy) fn connect(window:&RootWindow)->Result<Self,(ConnectStep,Error)>{
+        let deadline=window.deadline;let source=window.source;
+        window.remaining().map_err(|error|(ConnectStep::Window,error))?;
+        let mut step=ConnectStep::Pins;
         let result=(||{
         let pins=crate::proxy::root_pins::installed().map_err(|_|Error::Closed)?;
+        step=ConnectStep::Capacity;
         static BUDGET:std::sync::OnceLock<Result<crate::proxy::transport::SessionBudget,crate::proxy::transport::SessionError>>=std::sync::OnceLock::new();
         let budget=BUDGET.get_or_init(||crate::proxy::transport::SessionBudget::new(16)).as_ref().map_err(|_|Error::Closed)?;
         let slot=budget.reserve().map_err(|_|Error::Capacity)?;
+        step=ConnectStep::Lookup;
         let(destination,slot)=super::rendezvous::lookup_flow(deadline,slot)?;
         window.remaining()?;
+        step=ConnectStep::Hello;
         let request=Request::send(destination,deadline,source)?;
+        step=ConnectStep::Identity;
         let receipt=milvago_macos_flow_ipc::query_identity(pins.names().authentication(),&pins.agent().message_requirement(),request.token(),&request.query_deadline()?).map_err(|_|Error::Closed)?;
+        step=ConnectStep::Reply;
         let parcel=request.receive(&receipt)?;let token=parcel.token;let audit=parcel.audit;
+        step=ConnectStep::Sockets;
         let(stream,upstream)=parcel.streams()?;fresh_token(token,deadline)?;
         Ok(Self{stream,upstream,audit,token,window:window.retained(),_slot:slot})
         })();
         // A lower layer may already have observed expiry before UTC rolls
         // back. Fail the whole attempt closed instead of resampling it open.
-        if result.is_err(){window.continuous.close();return result;}
-        window.remaining()?;result
+        let channel=result.map_err(|error|{window.continuous.close();(step,error)})?;
+        window.remaining().map_err(|error|(ConnectStep::Window,error))?;
+        Ok(channel)
     }
     fn open_tcp(mut self,metadata:&crate::proxy::flow_protocol::Metadata,active:Arc<std::sync::atomic::AtomicBool>)->Result<Option<RootCarrier>,Error>{
         let result=(||{

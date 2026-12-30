@@ -30,10 +30,25 @@ static atomic_bool attempted;
 static atomic_bool entered;
 
 static NSError *unavailable(uint32_t status) {
-    NSString *message = status == 1 ? @"Application qualification required" : @"Network provider unavailable";
+    // Never expose arbitrary status values, error text or routing metadata.
+    NSString *message = @"Network provider unavailable";
+    if (status == 1) message = @"Application qualification required";
+    else if (status >= 10 && status <= 23) {
+        message = [NSString stringWithFormat:@"Network provider unavailable (MP%u)", (unsigned)status];
+    }
+    if (status != 1 && status != 3) status = 2;
     return [NSError errorWithDomain:@"ai.milvago.network-provider" code:status
                           userInfo:@{NSLocalizedDescriptionKey:message}];
 }
+#ifdef MILVAGO_NATIVE_TESTS
+int mlv_test_provider_error(uint32_t value, int expected, const char *description) {
+    @autoreleasepool {
+        NSError *error = unavailable(value);
+        return error.code == expected && [error.domain isEqualToString:@"ai.milvago.network-provider"]
+            && strcmp(error.localizedDescription.UTF8String, description) == 0;
+    }
+}
+#endif
 static NSError *flow_error(uint32_t status) {
     return [NSError errorWithDomain:NSPOSIXErrorDomain code:status == 1 ? EACCES : status == 3 ? ECANCELED : ECONNREFUSED userInfo:nil];
 }
@@ -517,7 +532,7 @@ static NSData *flow_metadata(NEAppProxyFlow *flow, nw_endpoint_t endpoint) {
     if (!group) { if (completion) completion(unavailable(3)); return; }
     uint32_t prepared = prepare_query(); // Capture a new query's clocks before queueing.
     if (prepared != 0) {
-        if (initial) request_stop(); [self finishLoad:unavailable(prepared == 3 ? 3 : 2) completion:completion group:group generation:generation]; return;
+        if (initial) request_stop(); [self finishLoad:unavailable(prepared == 3 ? 3 : 19) completion:completion group:group generation:generation]; return;
     }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @autoreleasepool {
@@ -526,23 +541,24 @@ static NSData *flow_metadata(NEAppProxyFlow *flow, nw_endpoint_t endpoint) {
             NSMutableArray<NENetworkRule *> *rules = nil;
             @try {
                 status = query_scope();
+                if (status != 1 && status != 3 && status != 4 && (status < 10 || status > 18)) status = 2;
                 rows = [NSMutableArray array]; rules = [NSMutableArray array];
                 uint32_t count = status == 4 ? route_count() : 0;
-                if (count > 32) status = 2;
+                if (count > 32) status = 20;
                 else if (status == 4) for (uint32_t i = 0; i < count; i++) {
                     uint8_t hash[20] = {0}, host[254] = {0}; size_t size = route_at(i, hash, host, sizeof(host));
-                    if (size < 1 || size > 253 || host[size] != 0) { status = 2; break; }
+                    if (size < 1 || size > 253 || host[size] != 0) { status = 20; break; }
                     NSString *name = [[NSString alloc] initWithBytes:host length:size encoding:NSASCIIStringEncoding];
-                    if (!name) { status = 2; break; }
+                    if (!name) { status = 20; break; }
                     nw_endpoint_t endpoint = nw_endpoint_create_host((char *)host, "443");
                     NENetworkRule *rule = [[NENetworkRule alloc] initWithDestinationHostEndpoint:endpoint protocol:NENetworkRuleProtocolAny];
-                    if (!rule) { status = 2; break; }
+                    if (!rule) { status = 20; break; }
                     [rows addObject:@{@"hash":[NSData dataWithBytes:hash length:20], @"host":name}]; [rules addObject:rule];
                 }
-            } @catch (NSException *exception) { (void)exception; status = 2; }
+            } @catch (NSException *exception) { (void)exception; status = 20; }
             @synchronized (self) { if (self.stopped) status = 3; }
             if (status != 4) {
-                if (initial) request_stop(); [self finishLoad:unavailable(status == 1 || status == 3 ? status : 2) completion:completion group:group generation:generation]; return;
+                if (initial) request_stop(); [self finishLoad:unavailable(status) completion:completion group:group generation:generation]; return;
             }
             @try {
                 NETransparentProxyNetworkSettings *settings = nil;
@@ -564,21 +580,21 @@ static NSData *flow_metadata(NEAppProxyFlow *flow, nw_endpoint_t endpoint) {
                                     (void)clearError; @synchronized (self) { self.routing = nil; }
                                 } @catch (NSException *exception) { (void)exception; request_stop(); }
                                 @finally {
-                                    [self finishLoad:unavailable(stopped ? 3 : 2) completion:completion group:group generation:generation];
+                                    [self finishLoad:unavailable(stopped ? 3 : 21) completion:completion group:group generation:generation];
                                 }
                             }];
                         } else {
                             if (!error && initial) [self startRefresh];
-                            [self finishLoad:error ? unavailable(2) : nil completion:completion group:group generation:generation];
+                            [self finishLoad:error ? unavailable(21) : nil completion:completion group:group generation:generation];
                         }
                     } @catch (NSException *exception) {
                         (void)exception; request_stop();
-                        [self finishLoad:unavailable(2) completion:completion group:group generation:generation];
+                        [self finishLoad:unavailable(22) completion:completion group:group generation:generation];
                     }
                 }];
             } @catch (NSException *exception) {
                 (void)exception; if (initial) request_stop();
-                [self finishLoad:unavailable(2) completion:completion group:group generation:generation];
+                [self finishLoad:unavailable(22) completion:completion group:group generation:generation];
             }
         }
     });
@@ -587,7 +603,7 @@ static NSData *flow_metadata(NEAppProxyFlow *flow, nw_endpoint_t endpoint) {
     (void)options;
     if (![self beginAdmission]) { completionHandler(unavailable(3)); return; }
     @try {
-    if (atomic_exchange_explicit(&attempted, true, memory_order_acq_rel)) { completionHandler(unavailable(2)); return; }
+    if (atomic_exchange_explicit(&attempted, true, memory_order_acq_rel)) { completionHandler(unavailable(23)); return; }
     NSObject *completionGate = [NSObject new]; __block BOOL completed = NO;
     void (^complete)(NSError *) = ^(NSError *error) {
         @synchronized (completionGate) { if (completed) return; completed = YES; }

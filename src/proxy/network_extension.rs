@@ -1,6 +1,6 @@
 //! Root system-extension entry. Routing is deny-only; it grants no TLS or
 //! plaintext authority. Every actual flow obtains a fresh authenticated decision.
-use super::mach::{Error,native::flow::{RootWindow,RootChannel,RootFlowWindow}};
+use super::mach::{Error,native::flow::{ConnectStep,RootWindow,RootChannel,RootFlowWindow}};
 use super::flow_protocol::{Metadata,RoutingReply,RoutingEntry};
 use milvago_macos_flow_ipc::provider::{self,QUALIFICATION_REQUIRED,UNAVAILABLE,STOPPED,DENY_READY};
 use std::{collections::BTreeMap,sync::{Arc,Mutex,OnceLock,atomic::{AtomicBool,AtomicU64,Ordering}}};
@@ -32,28 +32,54 @@ extern "C" fn begin()->u32{
     match std::panic::catch_unwind(prepare){Ok(Ok(()))=>0,Ok(Err(_))if STOP.load(Ordering::Acquire)=>STOPPED,
         Ok(Err(_))=>UNAVAILABLE,Err(_)=>{stop();UNAVAILABLE}}
 }
-fn query()->Result<bool,Error>{
+// These private callback values are failures only. The native bridge
+// converts them back to UNAVAILABLE before returning an NSError to macOS.
+enum QueryFailure { Unavailable, Connect(ConnectStep), Routing }
+impl QueryFailure {
+    fn status(self)->u32 {
+        match self {
+            Self::Unavailable=>UNAVAILABLE,
+            Self::Routing=>18,
+            Self::Connect(step)=>match step {
+                ConnectStep::Window=>10, ConnectStep::Pins=>11, ConnectStep::Capacity=>12,
+                ConnectStep::Lookup=>13, ConnectStep::Hello=>14, ConnectStep::Identity=>15,
+                ConnectStep::Reply=>16, ConnectStep::Sockets=>17,
+            },
+        }
+    }
+}
+fn query()->Result<bool,QueryFailure>{
     struct Query;
     impl Drop for Query{fn drop(&mut self){
         if let Some(window)=WINDOW.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take(){window.cancel();}
         QUERYING.store(false,Ordering::Release);
     }}
     let _query=Query;
-    if STOP.load(Ordering::Acquire){return Err(Error::Closed);}
-    let window=WINDOW.lock().map_err(|_|Error::Closed)?.as_ref().cloned().ok_or(Error::Closed)?;
-    match RootChannel::connect(&window)?.query_routing()?{
+    if STOP.load(Ordering::Acquire){return Err(QueryFailure::Unavailable);}
+    let window=WINDOW.lock().map_err(|_|QueryFailure::Unavailable)?.as_ref().cloned().ok_or(QueryFailure::Unavailable)?;
+    let channel=RootChannel::connect(&window).map_err(|(step,_)|QueryFailure::Connect(step))?;
+    match channel.query_routing().map_err(|_|QueryFailure::Routing)?{
         RoutingReply::Unavailable=>Ok(false),
         RoutingReply::DenyOnly(entries)=>{
-            if STOP.load(Ordering::Acquire){return Err(Error::Closed);}
-            *ROUTING.lock().map_err(|_|Error::Closed)?=Some(Arc::new(entries));
-            if STOP.load(Ordering::Acquire){return Err(Error::Closed);}Ok(true)
+            if STOP.load(Ordering::Acquire){return Err(QueryFailure::Unavailable);}
+            *ROUTING.lock().map_err(|_|QueryFailure::Unavailable)?=Some(Arc::new(entries));
+            if STOP.load(Ordering::Acquire){return Err(QueryFailure::Unavailable);}Ok(true)
         },
     }
 }
 extern "C" fn scope()->u32{
     let result=std::panic::catch_unwind(query);
     if STOP.load(Ordering::Acquire){return STOPPED;}
-    match result{Ok(Ok(true))=>DENY_READY,Ok(Ok(false))=>QUALIFICATION_REQUIRED,Ok(Err(_))=>UNAVAILABLE,Err(_)=>{stop();UNAVAILABLE}}
+    match result{Ok(Ok(true))=>DENY_READY,Ok(Ok(false))=>QUALIFICATION_REQUIRED,Ok(Err(failure))=>failure.status(),Err(_)=>{stop();UNAVAILABLE}}
+}
+#[cfg(test)]
+#[test]
+fn routing_connection_diagnostics_are_distinct_from_provider_decisions(){
+    use ConnectStep::*;
+    assert_eq!([Window,Pins,Capacity,Lookup,Hello,Identity,Reply,Sockets].map(|s|QueryFailure::Connect(s).status()),
+               [10,11,12,13,14,15,16,17]);
+    assert_eq!(QueryFailure::Routing.status(),18);
+    assert_eq!(QueryFailure::Unavailable.status(),UNAVAILABLE);
 }
 extern "C" fn routing_count()->u32{
     if STOP.load(Ordering::Acquire){return u32::MAX;}

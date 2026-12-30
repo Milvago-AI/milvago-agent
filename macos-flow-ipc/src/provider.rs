@@ -28,6 +28,25 @@ pub fn run(callbacks:Callbacks)->Result<(),super::Error>{
     }
     #[cfg(not(target_os="macos"))]{let _=callbacks;Err(super::Error::Unavailable)}
 }
+#[cfg(all(test,target_os="macos",feature="native-tests"))]
+#[test]
+fn provider_diagnostics_are_bounded_and_preserve_native_error_codes(){
+    use std::ffi::{CString,c_char};
+    unsafe extern "C" { fn mlv_test_provider_error(value:u32,expected:i32,description:*const c_char)->i32; }
+    let check=|status,code,text:&str|{
+        let text=CString::new(text).unwrap();
+        // The native helper compares the borrowed string synchronously.
+        assert_eq!(unsafe{mlv_test_provider_error(status,code,text.as_ptr())},1);
+    };
+    check(QUALIFICATION_REQUIRED,1,"Application qualification required");
+    check(STOPPED,3,"Network provider unavailable");
+    for status in 10..=23 {
+        check(status,2,&format!("Network provider unavailable (MP{status})"));
+    }
+    for status in [0,UNAVAILABLE,DENY_READY,9,24,u32::MAX] {
+        check(status,2,"Network provider unavailable");
+    }
+}
 #[cfg(all(test,not(target_os="macos")))]
 mod tests{
     use super::*;
