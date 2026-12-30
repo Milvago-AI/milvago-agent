@@ -225,6 +225,7 @@ impl State {
         let owners = self.owners.as_ref().ok_or_else(denied)?;
         if self.retiring() || self.pending() || owners.untracked_history
             || apps.is_empty() || apps.len() > OWNERS_LIMIT
+            || owners.known.len() > retirement_relay::MAX_UPDATE_OWNERS
             || apps.iter().any(|&(uid, guid)| !(Owner { uid, guid }).valid())
             || owners.known.iter().any(|owner| !apps.contains(&(owner.uid, owner.guid)))
         {

@@ -38,9 +38,16 @@ impl release_retirement::Driver for ParentRetirement<'_>{
         use lifecycle_wire::Kind;check()?;let phase=self.polls.get();
         if self.fail.get()==3&&phase==2{return Err(refused());}
         if self.fail.get()==8&&phase==0{retire_replace(&self.f.registration().join("state.key"));return check().map(|_|false);}
-        let(owner,guid)=*self.owners.get(phase/6).ok_or_else(refused)?;coordinator_owner(&self.inspector,owner,guid);
-        if phase>0&&phase%6==0{self.ticket.set(uuid::Uuid::new_v4());}
-        let kind=match phase%6{0|2|4=>Kind::Authenticate,1=>Kind::Retire,3=>Kind::Validate,_=>Kind::ObserveRetirement};
+        // Model the longest successful App path, including both registry queries,
+        // stopping the connection, removing preferences and deactivating the provider.
+        let actions = [Kind::Retire, Kind::Validate, Kind::Validate, Kind::Validate,
+            Kind::Validate, Kind::Validate, Kind::ObserveRetirement];
+        let per_owner = actions.len() * 2;
+        let (owner, guid) = *self.owners.get(phase / per_owner).ok_or_else(refused)?;
+        coordinator_owner(&self.inspector, owner, guid);
+        let step = phase % per_owner;
+        if phase > 0 && step == 0 { self.ticket.set(uuid::Uuid::new_v4()); }
+        let kind = if step.is_multiple_of(2) { Kind::Authenticate } else { actions[step / 2] };
         let client=relay_client(self.f,retained_retirement_request(&self.inspector,kind,(!matches!(kind,Kind::Authenticate)).then_some(self.ticket.get())),self.pins.clone());
         relay_poll(relay,&self.retire,&self.inspector,check,&|_,_|Ok(()))?;client.join().unwrap()?;
         self.polls.set(phase+1);retained_retirement_locks(self.f,true);
@@ -69,7 +76,7 @@ fn parent_retirement_unchanged(before:&[(std::path::PathBuf,u64,Vec<u8>)]){for(p
 #[test]
 #[ignore = "isolated failed App preflight preserves the running installation and allows another admission"]
 fn macos_release_retirement_root_parent_preserves_services_on_app_preflight_failure() {
-    for failure in [0, 10, 11, 12] {
+    for failure in [0, 10, 11, 12, 13] {
         let (f, parts) = parent_retirement_fixture();
         let mut driver = ParentRetirement::new(&f);
         driver.fail.set(failure);
@@ -78,11 +85,18 @@ fn macos_release_retirement_root_parent_preserves_services_on_app_preflight_fail
             coordinator_owner(&driver.inspector, 501, 6);
             coordinator_activate_owner(&f, &driver.retire, &driver.inspector);
         }
+        if failure == 13 {
+            driver.owners = vec![(501, 5), (502, 6), (503, 7), (504, 8), (505, 9)];
+            for &(uid, guid) in &driver.owners {
+                coordinator_owner(&driver.inspector, uid, guid);
+                coordinator_activate_owner(&f, &driver.retire, &driver.inspector);
+            }
+        }
         let before = parent_retirement_originals(&f);
         let journal = fs::read(lifecycle_path(&f, false)).ok();
         let held = parent_retirement_hold(&f, parts);
         assert!(held.retire(launchd_directory(&f), &driver).is_err());
-        assert!(driver.retire.calls.borrow().is_empty());
+        assert!(driver.retire.calls.borrow().is_empty(), "case {failure}, {} relay calls", driver.polls.get());
         assert_eq!((driver.polls.get(), driver.freeze.calls.get()), (0, 0));
         assert!(!retire_marker(&f).exists());
         assert!(!f.installation().join(files::retirement_relay::NAME).exists());
@@ -95,15 +109,15 @@ fn macos_release_retirement_root_parent_preserves_services_on_app_preflight_fail
 #[test]#[ignore="isolated actual retained old parent serves GUI retirement, closes relay, then freezes without replacing originals"]
 fn macos_release_retirement_root_parent_runs_complete_pre_mutation_phase(){
     use std::os::fd::AsRawFd;let(f,parts)=parent_retirement_fixture();let before=parent_retirement_originals(&f);let driver=ParentRetirement::new(&f);let source=f.source().unwrap();let descriptors=[source._enrollment_lock.as_raw_fd(),source._state_lock.as_raw_fd()];let held=retain_release(&f,source,parts,&mut|_,_,_,_,_,_,_|Ok(())).unwrap();
-    let retired=held.retire(launchd_directory(&f),&driver).unwrap();assert_eq!(driver.polls.get(),6);assert_eq!(driver.absence.get(),2);assert_eq!(driver.freeze.calls.get(),1);assert!(!driver.freeze.loaded.get());assert_eq!(*driver.retire.calls.borrow(),[StartJob::Maintenance,StartJob::Agent]);retained_retirement_locks(&f,true);assert!(!f.installation().join(files::retirement_relay::NAME).exists());parent_retirement_unchanged(&before);
+    let retired=held.retire(launchd_directory(&f),&driver).unwrap();assert_eq!(driver.polls.get(),14);assert_eq!(driver.absence.get(),2);assert_eq!(driver.freeze.calls.get(),1);assert!(!driver.freeze.loaded.get());assert_eq!(*driver.retire.calls.borrow(),[StartJob::Maintenance,StartJob::Agent]);retained_retirement_locks(&f,true);assert!(!f.installation().join(files::retirement_relay::NAME).exists());parent_retirement_unchanged(&before);
     retired.phase(&||Ok(()),|identity,view,processes,lease|{view.check(&identity)?;view.close()?;assert_eq!(processes,[88;32]);assert_eq!([identity._enrollment_lock.as_raw_fd(),identity._state_lock.as_raw_fd()],descriptors);assert!(retained_retirement_state(&f,&identity).sealed());lease()?;identity.check()?;identity.finish()}).unwrap();retained_retirement_locks(&f,false);parent_retirement_unchanged(&before);assert!(f.source().is_err());f.identity().unwrap().finish().unwrap();
 }
 #[test]#[ignore="isolated actual old parent preserves multiple owner incarnations until each native request is observed"]
 fn macos_release_retirement_root_parent_requires_all_known_owners(){
-    let(f,parts)=parent_retirement_fixture();let mut driver=ParentRetirement::new(&f);driver.owners=vec![(501,5),(502,6)];
+    let(f,parts)=parent_retirement_fixture();let mut driver=ParentRetirement::new(&f);driver.owners=vec![(501,5),(502,6),(503,7),(504,8)];
     for(uid,guid)in &driver.owners{coordinator_owner(&driver.inspector,*uid,*guid);coordinator_activate_owner(&f,&driver.retire,&driver.inspector);}
-    let retired=parent_retirement_hold(&f,parts).retire(launchd_directory(&f),&driver).unwrap();assert_eq!(driver.polls.get(),12);assert_eq!(driver.absence.get(),2);retired.finish().unwrap();retained_retirement_locks(&f,false);
-    let value:serde_json::Value=serde_json::from_slice(&fs::read(lifecycle_path(&f,false)).unwrap()).unwrap();assert_eq!(value["owners"]["known"],serde_json::json!([]));assert_eq!(value["owners"]["untracked_history"],false);assert_eq!(value["request"]["owner"]["uid"],502);
+    let retired=parent_retirement_hold(&f,parts).retire(launchd_directory(&f),&driver).unwrap();assert_eq!(driver.polls.get(),56);assert_eq!(driver.absence.get(),2);retired.finish().unwrap();retained_retirement_locks(&f,false);
+    let value:serde_json::Value=serde_json::from_slice(&fs::read(lifecycle_path(&f,false)).unwrap()).unwrap();assert_eq!(value["owners"]["known"],serde_json::json!([]));assert_eq!(value["owners"]["untracked_history"],false);assert_eq!(value["request"]["owner"]["uid"],504);
 }
 #[test]#[ignore="isolated an App observation cannot replace actual OS provider absence before sealing"]
 fn macos_release_retirement_root_parent_requires_provider_registry_absence(){

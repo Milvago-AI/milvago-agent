@@ -4,6 +4,13 @@ use crate::proxy::{lifecycle_service::{Delivery,Pins,Reply,Request},service_chec
 use files::retirement_relay::{Endpoint,Located};
 use std::{cell::Cell,os::unix::net::UnixStream,time::{Duration,SystemTime}};
 const MAX_REQUESTS:u16=64;
+// The coordinator authenticates each App action on a separate connection.
+// Reserve the full deactivation path per known owner before stopping services:
+// grant, two registry queries, stop, remove preferences, deactivate, observe.
+// A shorter path cannot be assumed from the activation journal.
+const REQUESTS_PER_OWNER: usize = 2 * 7;
+pub(super) const MAX_UPDATE_OWNERS: usize = MAX_REQUESTS as usize / REQUESTS_PER_OWNER;
+const _: () = assert!(MAX_UPDATE_OWNERS > 0);
 struct LeaseInspector<'a,I>{inner:&'a I,lease:&'a dyn Fn()->Result<()>}
 impl<I:network_coordinator::Inspector> network_coordinator::Inspector for LeaseInspector<'_,I>{
     fn inspect(&self,identity:&Identity,peers:&runtime::LifecyclePeers,request:&Request,deadline:Instant)->Result<Option<network_lifecycle::Caller>>{

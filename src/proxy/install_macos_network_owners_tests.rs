@@ -18,6 +18,20 @@ fn proxy_network_owners_update_needs_an_app_even_without_activation() {
 }
 
 #[test]
+fn proxy_network_owners_update_reserves_relay_capacity_before_withdrawal() {
+    let mut state = State::initial(context()).unwrap();
+    let mut apps = Vec::new();
+    for n in 1..=OWNERS_LIMIT as u8 {
+        let uid = 500 + u32::from(n);
+        apps.push((uid, uuid::Uuid::from_bytes([n; 16])));
+        state = activate(&state, caller(uid, n));
+        assert_eq!(state.require_update_apps(context(), &apps).is_ok(), n <= 4, "{n} owners");
+    }
+    // Unrelated open apps are not additional recorded activation owners.
+    State::initial(context()).unwrap().require_update_apps(context(), &apps).unwrap();
+}
+
+#[test]
 fn proxy_network_owners_update_needs_each_incarnation_and_settled_history() {
     let a = (501, uuid::Uuid::from_bytes([9; 16]));
     let b = (502, uuid::Uuid::from_bytes([10; 16]));
