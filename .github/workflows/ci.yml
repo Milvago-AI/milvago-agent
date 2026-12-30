@@ -116,7 +116,9 @@ jobs:
   # Native macOS code (Objective-C, CoreFoundation, Security) is compiled nowhere else: the other
   # systems build only the portable part of these crates, so an error there stays invisible.
   macos:
-    runs-on: macos-15
+    # Hosted arm64 capacity has repeatedly left dev pushes without a runner.
+    # Test natively on Intel for those pushes and on Apple Silicon for PRs and main.
+    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && 'macos-15-intel' || 'macos-15' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -145,6 +147,13 @@ jobs:
       - name: Build the agent with its macOS features
         run: cargo build --locked --features portable-proxy,safari-browser,safari-page-control
         if: always()
+        env:
+          MILVAGO_EMBED_EXTENSION: '0'
+      - name: Cross-build the agent for Apple Silicon on Intel
+        if: runner.arch == 'X64'
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo build --locked --target aarch64-apple-darwin --features portable-proxy,safari-browser,safari-page-control
         env:
           MILVAGO_EMBED_EXTENSION: '0'
 
