@@ -13,7 +13,7 @@
   },
   "overrides": {
     "source-map-js": "1.2.2",
-    "minimatch": "11.0.13",
+    "minimatch": "11.0.25",
     "undici": "8.12.3",
     "cross-spawn": "7.1.2"
   }
