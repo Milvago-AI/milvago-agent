@@ -981,6 +981,7 @@ fn bare_presence(event: &ShadowEvent) -> bool {
     !(event.kind != "navigation"
         || !matches!(event.action.as_str(), "observed" | "blocked")
         || event.characters != 0
+        || event.body_bytes.is_some()
         || !crate::domain_ok(&event.provider)
         || event.provider.len() > 253
         || event.url.as_deref().is_some_and(|u| !u.is_empty())
@@ -1286,6 +1287,9 @@ impl ShadowCompletion {
     /// the rule identical in every place a completion lands is what makes a replay
     /// harmless wherever it arrives.
     fn supports_event(&self, event: &ShadowEvent) -> bool {
+        if event.detector.as_deref() == Some("presence") {
+            return false;
+        }
         if event.tool == "safari" && event.kind == "prompt" && event.action == "blocked" {
             return false;
         }

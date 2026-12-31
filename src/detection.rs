@@ -1376,6 +1376,10 @@ pub fn completed_delivery(state: &State, request: &Value) -> Result<Option<uuid:
     let Some(row) = matching_delivery(state, request, &json!({}), &key)? else {
         return Ok(None);
     };
+    // A visit may be acknowledged after it leaves the queue, but never enriched.
+    if row.get(5).and_then(Value::as_str) == Some("presence") && request["op"] != "event_receipt" {
+        return Ok(None);
+    }
     Ok(Some(uuid::Uuid::parse_str(
         row[2].as_str().ok_or("invalid delivery receipt")?,
     )?))
@@ -1397,7 +1401,14 @@ pub fn remember_delivery(
                 row[4].as_str().unwrap_or("unknown") == owner).ok_or("receipt owner count changed")?;
             state.detection.event_receipts.remove(oldest);
         }
-        state.detection.event_receipts.push(json!([key, hash, id, "kernel-principal-v1", owner]));
+        // Keep the existing layout for ordinary and legacy receipts. The
+        // optional trailing tag carries no host, URL or conversation data.
+        let receipt = if event["detector"] == "presence" {
+            json!([key, hash, id, "kernel-principal-v1", owner, "presence"])
+        } else {
+            json!([key, hash, id, "kernel-principal-v1", owner])
+        };
+        state.detection.event_receipts.push(receipt);
         let excess = state.detection.event_receipts.len().saturating_sub(4096);
         state.detection.event_receipts.drain(..excess);
     }

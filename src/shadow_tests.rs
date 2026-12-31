@@ -57,6 +57,55 @@ fn blocked_platforms_are_held_to_the_catalogue_grammar() {
     }
 }
 #[test]
+fn discovery_visit_rejects_body_size_and_late_conversation_details() {
+    for tool in ["safari", "chrome", "firefox"] {
+        let mut state = prepared(true);
+        let visit = json!({
+            "kind":"navigation","provider":"mammouth.ai","source":"browser","tool":tool,
+            "action":"observed","characters":0,"labels":[],"detector":"presence"
+        });
+        let policy = verify(state.shadow_policy.as_ref().unwrap(), &state.public_key, 1, Timestamp::now()).unwrap();
+        let event = crate::shadow::browser_event(&policy, 1, visit.clone()).unwrap();
+        let id = event.id;
+        state.shadow_queue.push(event);
+        let before = serde_json::to_value(&state.shadow_queue).unwrap();
+        let change = crate::shadow::ShadowCompletion::parse_for(id, &json!({
+            "conversation_id":"synthetic-visit","model":"example","body_bytes":1234
+        })).unwrap();
+        assert!(!crate::shadow::complete(&mut state, change).unwrap());
+        assert_eq!(serde_json::to_value(&state.shadow_queue).unwrap(), before);
+        for size in [0, 1234] {
+            let mut detailed = visit.clone();
+            detailed["body_bytes"] = json!(size);
+            assert!(crate::shadow::browser_event(&policy, 1, detailed).is_err());
+        }
+        assert_eq!(serde_json::to_value(&state.shadow_queue).unwrap(), before);
+    }
+}
+
+#[test]
+fn discovery_visit_receipt_survives_delivery_without_authorizing_enrichment() {
+    let mut state = prepared(true);
+    let mut request = json!({
+        "op":"event_v2", "tool":"safari", "delivery_id":uuid::Uuid::new_v4(),
+        "browser_authority":"ab".repeat(32), "caller":{"uid":501}
+    });
+    let event = json!({"kind":"navigation","provider":"mammouth.ai","detector":"presence"});
+    let id = uuid::Uuid::new_v4();
+    crate::detection::remember_delivery(&mut state, &request, &event, id).unwrap();
+    assert_eq!(crate::detection::delivery_receipt(&state, &request, &event).unwrap(), Some(id));
+    request["op"] = json!("event_receipt");
+    assert_eq!(crate::detection::completed_delivery(&state, &request).unwrap(), Some(id));
+    request["op"] = json!("event_complete");
+    assert_eq!(crate::detection::completed_delivery(&state, &request).unwrap(), None);
+    request["delivery_id"] = json!(uuid::Uuid::new_v4());
+    let prompt = json!({"kind":"prompt","provider":"chatgpt.com","detector":"dom"});
+    let other = uuid::Uuid::new_v4();
+    crate::detection::remember_delivery(&mut state, &request, &prompt, other).unwrap();
+    assert_eq!(crate::detection::completed_delivery(&state, &request).unwrap(), Some(other));
+}
+
+#[test]
 fn a_presence_record_may_say_the_visit_was_blocked() {
     let mut state = prepared(false);
     let presence = json!({"kind":"navigation","provider":"mammouth.ai","source":"browser","tool":"chrome","action":"blocked","characters":0,"labels":[],"detector":"presence"});
