@@ -2117,6 +2117,29 @@ fn a_fact_sent_twice_by_the_service_is_acknowledged_and_kept_once() {
 
 #[cfg(all(target_os = "macos", feature = "hybrid-channel", feature = "portable-proxy", feature = "safari-page-control"))]
 #[test]
+fn managed_safari_page_policy_read_persists_fresh_presence_without_an_event() -> crate::Result<()> {
+    if crate::hybrid::PIN.is_none() { return Ok(()); }
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let mut state = managed_warning(false, &authority())?;
+    let prior = Timestamp::now() - time::Duration::minutes(4);
+    state.browsers.insert("safari".into(), prior);
+    managed_commit(&home, &mut state)?;
+    broker::macos::prepare(&home)?;
+    let policy = json!({"op":"policy_v3","tool":"safari"});
+    let read = || crate::browser_macos::test_safari_page(&home, policy.clone());
+    assert_eq!(read()?["ok"], true);
+    let saved = crate::Store::open(&home)?.load()?;
+    let seen = saved.browsers["safari"];
+    assert!(seen > prior);
+    assert!(saved.shadow_queue.is_empty());
+    assert_eq!(read()?["ok"], true);
+    assert_eq!(crate::Store::open(&home)?.load()?.browsers["safari"], seen);
+    Ok(())
+}
+
+#[cfg(all(target_os = "macos", feature = "hybrid-channel", feature = "portable-proxy", feature = "safari-page-control"))]
+#[test]
 fn managed_safari_page_masks_before_submit_and_keeps_generic_requests_closed() -> crate::Result<()> {
     safari_page_mask_case(false)
 }

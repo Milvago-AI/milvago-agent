@@ -734,17 +734,20 @@ pub const BROWSER_CONTROL_TOOLS: [&str; 6] = ["chrome", "edge", "firefox", "chro
 
 /// Record that a browser extension just talked to this agent. Liveness only: it
 /// says the extension is running, never what it did. Returns whether the state
-/// changed enough to be worth persisting — the value is liveness at a few minutes'
-/// granularity, and every IPC call would otherwise write the store under its lock.
+/// changed enough to be worth persisting. Writing on every IPC call would
+/// otherwise rewrite the store under its lock.
 pub fn observe_browser(state: &mut State, tool: &str) -> bool {
     if !BROWSER_TOOLS.contains(&tool) {
         return false;
     }
+    // Safari diagnostics expire after three minutes on the server. Keep
+    // room for a delayed policy poll and the next agent heartbeat.
+    let interval = time::Duration::minutes(if tool == "safari" { 1 } else { 5 });
     let now = Timestamp::now();
     if state
         .browsers
         .get(tool)
-        .is_some_and(|seen| *seen <= now && now - *seen < time::Duration::minutes(5))
+        .is_some_and(|seen| *seen <= now && now - *seen < interval)
     {
         return false;
     }
@@ -1826,6 +1829,40 @@ mod delivery_tests {
         }
     }
 
+
+    #[test]
+    fn safari_presence_refreshes_before_the_server_diagnostic_expires() {
+        let mut state = State::default();
+        let prior = Timestamp::now() - time::Duration::seconds(90);
+        for tool in BROWSER_TOOLS {
+            state.browsers.insert(tool.into(), prior);
+            assert_eq!(observe_browser(&mut state, tool), tool == "safari");
+            let seen = state.browsers[tool];
+            assert_eq!(seen > prior, tool == "safari");
+            assert!(!observe_browser(&mut state, tool));
+            assert_eq!(state.browsers[tool], seen);
+        }
+        assert!(!observe_browser(&mut state, "Safari"));
+        assert_eq!(state.browsers.len(), BROWSER_TOOLS.len());
+        state.browsers.insert("safari".into(), Timestamp::now() + time::Duration::hours(1));
+        assert!(observe_browser(&mut state, "safari"));
+        assert!(state.browsers["safari"] <= Timestamp::now());
+    }
+
+    #[test]
+    fn heartbeat_keeps_the_original_safari_timestamp_after_close() {
+        let mut state = authorized();
+        let prior = Timestamp::now() - time::Duration::minutes(4);
+        state.browsers.insert("safari".into(), prior);
+        let (url, server) = http_many(2, move |body| {
+            assert_eq!(body["browsers"], json!([{"tool":"safari","last_seen":prior}]));
+            (200, json!({"ok":true}))
+        });
+        state.server_url = url;
+        heartbeat(&state).unwrap();
+        heartbeat(&state).unwrap();
+        server.join().unwrap();
+    }
 
     #[test]
     fn heartbeat_reports_runtime_and_presence_without_community_collectors() {
